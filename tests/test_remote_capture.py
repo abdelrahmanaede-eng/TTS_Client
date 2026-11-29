@@ -151,6 +151,20 @@ def test_closed_session_flush_uses_original_event_instants(tmp_path: Path) -> No
     assert rows[0]["original_end_epoch"] == BASE + 190
 
 
+def test_segment_is_split_at_server_24_hour_limit(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db)
+    for offset in range(0, 50 * 60 * 60, 60):
+        _record(db, BASE + offset)
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180)
+    session = db.get_active_remote_work_session()
+    assert collector.collect(BASE + 50 * 60 * 60, session) >= 1
+    rows = db.get_due_remote_segment_outbox()
+    assert len(rows) >= 2
+    assert all(row["original_end_epoch"] - row["original_start_epoch"] <= 24 * 60 * 60 for row in rows)
+
+
 def test_config_defaults_do_not_change_for_collection() -> None:
     # Guard: the collector uses the existing local grace period only as a
     # boundary heuristic; it never rewrites local settings.

@@ -29,7 +29,7 @@ Bussma_EA/                      <- workspace root
     ├── assets/                <- icons, official logo, egypt_holidays.json
     ├── docs/                  <- DECISIONS.md, USER_GUIDE.md, test_checklist.md
     ├── scripts/               <- aggregate_reports.py and development/release tools
-    ├── tests/                 <- 28 test files / 335 tests (pytest, fully offline)
+    ├── tests/                 <- 28 test files / 417 tests (pytest, fully offline)
     ├── dist/                  <- built artifacts: TimeTracker\ app folder,
     │                             TimeTracker_Setup.exe, version.json
     ├── build_installer.bat    <- real build script (PyInstaller + Inno Setup 6)
@@ -73,7 +73,7 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 ### Current status
 - Version **1.4.5**.
 - The Desktop scope now follows the reduced TTS Server-controlled client described above.
-- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**411 passed**), and `python scripts/smoke_test.py` (**21/21 checks passed**).
+- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**417 passed**), and `python scripts/smoke_test.py` (**21/21 checks passed**).
 - The installer has not been rebuilt, and the tests do not validate against a live/deployed TTS Server.
 - Previously published test counts and installer artifacts describe earlier revisions only; they do not verify the current source.
 
@@ -239,7 +239,7 @@ a report.
 python -m pytest tests -q
 ```
 
-The suite has **362 tests** and is fully offline: grace model, interval algebra, presence-credit cap, overtime state machine, meeting/break accounting (D1/D2), non-work-day overtime (D3), migrations (including a simulated crash), retention aggregation, holiday import, CSV encoding, projects, updater path safety, pause sessions, i18n key coverage, logging/rotation/crash capture/diagnostics bundles, ERP sign-in/API/SignalR behavior and the dashboard (including `</script>` escaping).
+The suite is fully offline and has grown past older release counts. Run `python -m pytest tests -q` for the current verified count. Coverage includes the grace model, interval algebra, presence-credit cap, overtime state machine, meeting/break accounting (D1/D2), non-work-day overtime (D3), migrations (including a simulated crash), retention aggregation, holiday import, CSV encoding, projects, updater path safety, pause sessions, i18n key coverage, logging/rotation/crash capture/diagnostics bundles, ERP sign-in/API/SignalR behavior and the dashboard (including `</script>` escaping).
 
 A single instance per Windows session is enforced with the `Local\TimeTrackerSingleton` mutex, so a second Windows user (RDP / fast user switching) gets their own instance.
 

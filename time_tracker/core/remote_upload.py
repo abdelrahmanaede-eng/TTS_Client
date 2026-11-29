@@ -124,6 +124,19 @@ class RemoteUploader:
         payloads: list[dict[str, Any]] = []
         valid_rows: list[dict[str, Any]] = []
         for row in rows:
+            attendance_id = str(row.get("attendance_id") or "")
+            snapshot_allowed = (
+                self.db.get_remote_work_session_tracker_allowed(attendance_id)
+                if attendance_id
+                else None
+            )
+            if snapshot_allowed is False:
+                self.db.discard_remote_activity(attendance_id)
+                logger.info(
+                    "Discarded revoked Remote Work Segment %s before upload.",
+                    row.get("segment_id"),
+                )
+                continue
             try:
                 payload = json.loads(row["payload_json"])
             except (TypeError, ValueError):
@@ -303,6 +316,15 @@ class RemoteUploader:
         events: list[dict[str, Any]] = []
         usable: list[dict[str, Any]] = []
         for row in rows:
+            attendance_id = str(row.get("attendance_id") or "")
+            snapshot_allowed = (
+                self.db.get_remote_work_session_tracker_allowed(attendance_id)
+                if attendance_id
+                else None
+            )
+            if snapshot_allowed is False:
+                self.db.discard_remote_activity(attendance_id)
+                continue
             try:
                 events.append(json.loads(row["payload_json"]))
                 usable.append(row)

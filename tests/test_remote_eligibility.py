@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from time_tracker.core.remote_eligibility import (
     OvertimeRequest,
+    evaluate_capture_policy,
     evaluate_capture_eligibility,
     parse_utc,
     shift_window,
@@ -141,3 +142,24 @@ def test_parse_utc_requires_an_explicit_zone() -> None:
     assert parse_utc("2026-11-09T08:00:00+02:00") == datetime(2026, 11, 9, 6, 0, tzinfo=timezone.utc)
     assert parse_utc("2026-11-09T08:00:00") is None
     assert parse_utc(None) is None
+
+
+def test_capture_policy_requires_tracking_and_tracker_allowed() -> None:
+    policy = evaluate_capture_policy(
+        NOW,
+        attendance_active=True,
+        tracking_enabled=False,
+        tracker_allowed=True,
+    )
+    assert policy.eligibility.eligible is True
+    assert policy.capture_allowed is False
+
+    revoked = evaluate_capture_policy(
+        NOW,
+        shift_start_utc=NOW - timedelta(hours=1),
+        shift_end_utc=NOW + timedelta(hours=1),
+        tracking_enabled=True,
+        tracker_allowed=False,
+    )
+    assert revoked.eligibility.eligible is True
+    assert revoked.capture_allowed is False

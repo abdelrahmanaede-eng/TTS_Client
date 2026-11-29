@@ -22,6 +22,7 @@ from time_tracker.core.config import APP_VERSION, Config, get_app_dir
 from time_tracker.core.database import Database
 from time_tracker.core.remote_capture import RemoteSegmentCollector
 from time_tracker.core.remote_eligibility import (
+    evaluate_capture_policy,
     evaluate_capture_eligibility,
     shift_window,
 )
@@ -159,10 +160,12 @@ class TrayApp:
         self.tracker.set_launch_mode(self.launch_mode)
         self.tracker.set_server_eligible(False)
         self.tracker.set_server_tracking_enabled(False)
+        self.tracker.set_server_app_tracking_enabled(False)
         self._server_state_lock = threading.RLock()
         self._server_snapshot: TrackerHelloData | None = None
         self._server_load_state = "loading" if api_client else "not_connected"
         self._hello_received_monotonic: float | None = None
+        self._settings_received_monotonic: float | None = None
         self._attendance_state: TrackerAttendanceState | None = None
         self._attendance_state_status = "loading" if api_client else "not_connected"
         self._attendance_state_received_monotonic: float | None = None
@@ -442,8 +445,12 @@ class TrayApp:
             self._server_snapshot = snapshot
             self._server_load_state = "ready"
             self._hello_received_monotonic = time.monotonic()
+            self._settings_received_monotonic = time.monotonic()
         self.tracker.set_server_tracking_enabled(
             bool(snapshot.settings and snapshot.settings.tracking_enabled)
+        )
+        self.tracker.set_server_app_tracking_enabled(
+            bool(snapshot.settings and snapshot.settings.app_tracking)
         )
         self._sync_remote_work_snapshot(snapshot.session, "hello")
         self._on_server_state_change()
@@ -493,6 +500,13 @@ class TrayApp:
             self._evaluate_capture_eligibility()
             return
 
+        active_attendance_id = None
+        try:
+            active_remote = self.db.get_active_remote_work_session()
+            if active_remote is not None:
+                active_attendance_id = str(active_remote["attendance_id"])
+        except Exception:
+            active_attendance_id = None
         try:
             self.db.clear_active_remote_work_sessions(source=source)
         except Exception as exc:
@@ -506,7 +520,7 @@ class TrayApp:
         if self._had_active_remote_session:
             # Close Segments for the finished session without waiting for the timer.
             self._had_active_remote_session = False
-            self._request_remote_flush()
+            self._request_remote_flush(active_attendance_id)
         self._evaluate_capture_eligibility()
 
     def _on_signalr_day_final(self, payload: dict[str, Any]) -> None:
@@ -622,6 +636,7 @@ class TrayApp:
             attendance_state = self._attendance_state
             attendance_status = self._attendance_state_status
             attendance_received = self._attendance_state_received_monotonic
+            settings_received = getattr(self, "_settings_received_monotonic", None)
         now_monotonic = time.monotonic()
         hello_is_authoritative = (
             snapshot is not None
@@ -635,8 +650,15 @@ class TrayApp:
             and attendance_received is not None
             and now_monotonic - attendance_received <= SERVER_AUTHORITY_MAX_AGE_SECONDS
         )
+        settings_are_authoritative = (
+            snapshot is not None
+            and snapshot.settings is not None
+            and load_state == "ready"
+            and settings_received is not None
+            and now_monotonic - settings_received <= HELLO_REFRESH_SECONDS * 1.5
+        )
         start, end = shift_window(snapshot.shift) if hello_is_authoritative and snapshot else (None, None)
-        result = evaluate_capture_eligibility(
+        policy = evaluate_capture_policy(
             datetime.now(timezone.utc),
             shift_start_utc=start,
             shift_end_utc=end,
@@ -649,7 +671,23 @@ class TrayApp:
             server_overtime_request_id=(
                 attendance_state.overtime_request_id if attendance_is_authoritative and attendance_state else None
             ),
+            tracking_enabled=(
+                snapshot.settings.tracking_enabled
+                if settings_are_authoritative and snapshot and snapshot.settings
+                else False
+            ),
+            app_tracking_enabled=(
+                snapshot.settings.app_tracking
+                if settings_are_authoritative and snapshot and snapshot.settings
+                else False
+            ),
+            tracker_allowed=getattr(
+                self.tracker,
+                "remote_session_collection_allowed",
+                True,
+            ),
         )
+        result = policy.eligibility
         if result.eligible != self.tracker.server_eligible or result.reason != self._last_eligibility_reason:
             logger.info(
                 "Server capture eligibility: eligible=%s reason=%s (shift=%s attendance=%s overtime=%s)",
@@ -660,7 +698,9 @@ class TrayApp:
                 result.overtime_active,
             )
             self._last_eligibility_reason = result.reason
-        self.tracker.set_server_eligible(result.eligible)
+        self.tracker.set_server_eligible(policy.capture_allowed)
+        self.tracker.set_server_tracking_enabled(policy.tracking_enabled)
+        self.tracker.set_server_app_tracking_enabled(policy.app_tracking_enabled)
 
     def _start_eligibility_watch(self) -> None:
         with self._server_state_lock:
@@ -735,23 +775,24 @@ class TrayApp:
         except Exception as exc:
             logger.warning("Remote Work synchronization cycle failed: %s", exc)
 
-    def _request_remote_flush(self) -> None:
+    def _request_remote_flush(self, attendance_id: str | None = None) -> None:
         if self._remote_uploader is None:
             return
         threading.Thread(
             target=self._flush_remote_activity,
+            args=(attendance_id,),
             name="RemoteWorkFlush",
             daemon=True,
         ).start()
 
-    def _flush_remote_activity(self) -> None:
+    def _flush_remote_activity(self, attendance_id: str | None = None) -> None:
         try:
             with self._server_state_lock:
                 snapshot = self._server_snapshot
                 load_state = self._server_load_state
             if self._remote_uploader is not None and load_state == "ready" and snapshot and snapshot.settings:
                 if snapshot.settings.tracking_enabled:
-                    self._remote_collector.flush(int(time.time()))
+                    self._remote_collector.flush(int(time.time()), attendance_id)
                 self._remote_uploader.upload_pending()
         except Exception as exc:
             logger.warning("Could not flush Remote Work Segments: %s", exc)
@@ -762,7 +803,10 @@ class TrayApp:
                 self._server_snapshot = TrackerHelloData(None, settings, None, (), None)
             else:
                 self._server_snapshot = replace(self._server_snapshot, settings=settings)
+            self._settings_received_monotonic = time.monotonic()
         self.tracker.set_server_tracking_enabled(settings.tracking_enabled)
+        self.tracker.set_server_app_tracking_enabled(settings.app_tracking)
+        self._evaluate_capture_eligibility()
 
     def _on_signalr_relogin_required(self, reason: str | None) -> None:
         logger.info("The TTS server requested device reauthentication: %s", reason or "no reason provided")
@@ -843,8 +887,12 @@ class TrayApp:
                 self._server_load_state = "ready"
                 if loaded_hello:
                     self._hello_received_monotonic = time.monotonic()
+                    self._settings_received_monotonic = time.monotonic()
             self.tracker.set_server_tracking_enabled(
                 bool(snapshot.settings and snapshot.settings.tracking_enabled)
+            )
+            self.tracker.set_server_app_tracking_enabled(
+                bool(snapshot.settings and snapshot.settings.app_tracking)
             )
             self._sync_remote_work_snapshot(snapshot.session, "hello" if load_hello else "poll")
             if load_hello and self.signalr_client is not None:

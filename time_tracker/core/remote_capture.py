@@ -27,6 +27,7 @@ from time_tracker.core.remote_segments import RemoteActivitySegment, build_conti
 logger = logging.getLogger(__name__)
 
 CURSOR_SETTING = "remote_segment_cursor_epoch"
+MAX_SEGMENT_SECONDS = 24 * 60 * 60
 
 
 def epoch_from_utc(value: str | None) -> int | None:
@@ -193,31 +194,44 @@ class RemoteSegmentCollector:
             end_epoch = max(int(segment.start_epoch) + 1, int(clip_end_epoch))
         if end_epoch <= segment.start_epoch:
             return False
-        end_utc = (
-            datetime.fromtimestamp(end_epoch, tz=timezone.utc)
-            .isoformat(timespec="milliseconds")
-            .replace("+00:00", "Z")
-        )
-        segment_id = str(uuid.uuid4())
-        payload = segment_wire_payload(
-            segment_id=segment_id,
-            attendance_id=segment.attendance_id,
-            application=segment.application,
-            start_utc=segment.start_utc,
-            end_utc=end_utc,
-        )
-        # Segment and Outbox row commit together, so a crash cannot leave
-        # evidence without its upload intent (or vice versa).
-        self.db.persist_remote_segment(
-            segment_id=segment_id,
-            attendance_id=segment.attendance_id,
-            project_id=segment.project_id,
-            project_name=segment.project_name,
-            application=segment.application,
-            start_utc=segment.start_utc,
-            end_utc=end_utc,
-            original_start_epoch=segment.start_epoch,
-            original_end_epoch=end_epoch,
-            payload=payload,
-        )
-        return True
+        created = False
+        chunk_start = int(segment.start_epoch)
+        while chunk_start < end_epoch:
+            chunk_end = min(chunk_start + MAX_SEGMENT_SECONDS, end_epoch)
+            if chunk_end <= chunk_start:
+                break
+            start_utc = (
+                datetime.fromtimestamp(chunk_start, tz=timezone.utc)
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
+            end_utc = (
+                datetime.fromtimestamp(chunk_end, tz=timezone.utc)
+                .isoformat(timespec="milliseconds")
+                .replace("+00:00", "Z")
+            )
+            segment_id = str(uuid.uuid4())
+            payload = segment_wire_payload(
+                segment_id=segment_id,
+                attendance_id=segment.attendance_id,
+                application=segment.application,
+                start_utc=start_utc,
+                end_utc=end_utc,
+            )
+            # Segment and Outbox row commit together, so a crash cannot leave
+            # evidence without its upload intent (or vice versa).
+            self.db.persist_remote_segment(
+                segment_id=segment_id,
+                attendance_id=segment.attendance_id,
+                project_id=segment.project_id,
+                project_name=segment.project_name,
+                application=segment.application,
+                start_utc=start_utc,
+                end_utc=end_utc,
+                original_start_epoch=chunk_start,
+                original_end_epoch=chunk_end,
+                payload=payload,
+            )
+            created = True
+            chunk_start = chunk_end
+        return created

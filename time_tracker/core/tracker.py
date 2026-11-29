@@ -336,6 +336,7 @@ class ActivityTracker:
         self._remote_activity_allowed: bool = True
         self._remote_session_collection_allowed: bool = True
         self._server_tracking_enabled: bool = True
+        self._server_app_tracking_allowed: bool = True
 
         # Metrics cache (P1-3): the day is recomputed at most every 30 s and the
         # week/month ranges at most once a minute, unless a mutation forces it.
@@ -434,6 +435,10 @@ class ActivityTracker:
         return self._launch_mode
 
     @property
+    def remote_session_collection_allowed(self) -> bool:
+        return bool(self._remote_session_collection_allowed)
+
+    @property
     def server_eligible(self) -> bool:
         return self._server_eligible
 
@@ -478,6 +483,20 @@ class ActivityTracker:
         """Gate only evidence associated with the remote Tracker service."""
         self._server_tracking_enabled = bool(enabled)
         self._remote_activity_allowed = self._server_tracking_enabled and self._remote_session_collection_allowed
+
+    @_command
+    def set_server_app_tracking_enabled(self, enabled: bool) -> None:
+        """Gate Server-requested foreground application-name tracking separately."""
+        self._server_app_tracking_allowed = bool(enabled)
+
+    def _effective_app_name(self) -> str:
+        if (
+            getattr(self.config, "enable_app_tracking", True)
+            and self._server_app_tracking_allowed
+        ):
+            active_app, _win_title = self.get_current_active_window_info()
+            return active_app
+        return "Disabled"
 
     @_command
     def set_remote_work_snapshot(
@@ -780,10 +799,7 @@ class ActivityTracker:
                 self._last_dw_time = int(dw_time)
                 event_ts = self._event_timestamp(now_ts)
                 self._last_input_ts = event_ts
-                if getattr(self.config, "enable_app_tracking", True):
-                    active_app, win_title = self.get_current_active_window_info()
-                else:
-                    active_app, win_title = "Disabled", ""
+                active_app = self._effective_app_name()
                 self.db.record_input_event(
                     event_ts,
                     app_name=active_app,
@@ -851,12 +867,9 @@ class ActivityTracker:
         presence-check interval), so a confirmation credits the full period and
         not just the trailing grace.
         """
-        if getattr(self.config, "enable_app_tracking", True):
-            active_app, _ = self.get_current_active_window_info()
-        else:
-            active_app = "Disabled"
         if not self.capture_allowed:
             return
+        active_app = self._effective_app_name()
         self.db.record_input_event(
             ts,
             app_name=active_app,

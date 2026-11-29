@@ -769,6 +769,23 @@ class Database:
 
         self._execute_with_retry(op)
 
+    def get_remote_work_session_tracker_allowed(self, attendance_id: str) -> bool | None:
+        """Return the persisted trackerAllowed snapshot, or None if unknown."""
+        def op(conn: sqlite3.Connection) -> bool | None:
+            row = conn.execute(
+                """
+                SELECT tracker_allowed
+                FROM remote_work_sessions
+                WHERE attendance_id = ?
+                """,
+                (str(attendance_id),),
+            ).fetchone()
+            if row is None:
+                return None
+            return bool(int(row["tracker_allowed"]))
+
+        return self._execute_with_retry(op)
+
     def get_active_remote_work_session(self) -> dict[str, Any] | None:
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             row = conn.execute(

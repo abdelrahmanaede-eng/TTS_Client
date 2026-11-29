@@ -142,6 +142,25 @@ def test_refused_is_final_and_not_retried(tmp_path: Path) -> None:
     assert db.get_due_remote_segment_outbox() == []
 
 
+def test_revoked_snapshot_discards_segment_before_upload(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    db.save_remote_work_session(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        check_in_utc=_iso(BASE),
+        is_open=True,
+        tracker_allowed=False,
+        source="test",
+    )
+    api = FakeApi(segment_results=[_result(segment_id, "saved")])
+
+    assert _uploader(db, api).send_segments() == 0
+    assert api.segment_calls == []
+    assert db.get_remote_segment(segment_id) is None
+
+
 def test_conflict_is_retained_for_support(tmp_path: Path) -> None:
     db = _db(tmp_path)
     segment_id = _queue_segment(db)

@@ -182,6 +182,26 @@ def test_server_tracking_disabled_blocks_capture_and_remote_upload(tmp_path) -> 
     assert db.get_due_remote_event_outbox() == []
 
 
+def test_server_app_tracking_disabled_uses_disabled_app_name(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    tracker.set_remote_work_snapshot(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        active=True,
+        tracker_allowed=True,
+    )
+    tracker.set_server_eligible(True)
+    tracker.set_server_tracking_enabled(True)
+    tracker.set_server_app_tracking_enabled(False)
+
+    tracker._tick()
+    details = db.get_input_events_with_remote_details(0, 2_000_000_000)
+    assert details
+    assert details[0][1] == "Disabled"
+
+
 def test_discard_prohibited_session_deletes_only_its_time_window(tmp_path) -> None:
     db = Database(tmp_path / "data.db")
     db.record_input_event(899, app_name="before.exe")
@@ -225,9 +245,18 @@ def test_allowed_remote_session_attaches_server_attribution(tmp_path) -> None:
 def _eligibility_app(*, snapshot, load_state, hello_received, attendance_state, attendance_status, attendance_received):
     class _Tracker:
         server_eligible = False
+        remote_session_collection_allowed = True
+        server_tracking_enabled = False
+        server_app_tracking_enabled = False
 
         def set_server_eligible(self, eligible: bool) -> None:
             self.server_eligible = eligible
+
+        def set_server_tracking_enabled(self, enabled: bool) -> None:
+            self.server_tracking_enabled = enabled
+
+        def set_server_app_tracking_enabled(self, enabled: bool) -> None:
+            self.server_app_tracking_enabled = enabled
 
     app = object.__new__(TrayApp)
     app.launch_mode = "autostart"
@@ -238,12 +267,13 @@ def _eligibility_app(*, snapshot, load_state, hello_received, attendance_state, 
     app._attendance_state = attendance_state
     app._attendance_state_status = attendance_status
     app._attendance_state_received_monotonic = attendance_received
+    app._settings_received_monotonic = hello_received
     app._last_eligibility_reason = None
     app.tracker = _Tracker()
     return app
 
 
-def test_fresh_clock_in_can_authorize_without_relying_on_a_stale_hello() -> None:
+def test_fresh_clock_in_is_stopped_when_tracking_policy_is_unknown() -> None:
     attendance_state = SimpleNamespace(
         attendance_active=True,
         can_clock_in_with_overtime=False,
@@ -260,7 +290,8 @@ def test_fresh_clock_in_can_authorize_without_relying_on_a_stale_hello() -> None
 
     TrayApp._evaluate_capture_eligibility(app)
 
-    assert app.tracker.server_eligible is True
+    assert app.tracker.server_eligible is False
+    assert app.tracker.server_tracking_enabled is False
 
 
 def test_fresh_shift_can_authorize_when_attendance_state_is_unavailable() -> None:
@@ -271,7 +302,10 @@ def test_fresh_shift_can_authorize_when_attendance_state_is_unavailable() -> Non
         end_utc=(now + timedelta(minutes=5)).isoformat(),
     )
     app = _eligibility_app(
-        snapshot=SimpleNamespace(shift=shift),
+        snapshot=SimpleNamespace(
+            shift=shift,
+            settings=SimpleNamespace(tracking_enabled=True, app_tracking=True),
+        ),
         load_state="ready",
         hello_received=time.monotonic(),
         attendance_state=None,
@@ -302,6 +336,31 @@ def test_expired_attendance_authority_does_not_open_autostart_gate() -> None:
     TrayApp._evaluate_capture_eligibility(app)
 
     assert app.tracker.server_eligible is False
+
+
+def test_stale_tracking_settings_cannot_reopen_capture() -> None:
+    now = datetime.now(timezone.utc)
+    shift = SimpleNamespace(
+        is_day_off=False,
+        start_utc=(now - timedelta(minutes=5)).isoformat(),
+        end_utc=(now + timedelta(minutes=5)).isoformat(),
+    )
+    app = _eligibility_app(
+        snapshot=SimpleNamespace(
+            shift=shift,
+            settings=SimpleNamespace(tracking_enabled=True, app_tracking=True),
+        ),
+        load_state="ready",
+        hello_received=time.monotonic() - 10_000,
+        attendance_state=None,
+        attendance_status="error",
+        attendance_received=None,
+    )
+
+    TrayApp._evaluate_capture_eligibility(app)
+
+    assert app.tracker.server_eligible is False
+    assert app.tracker.server_tracking_enabled is False
 
 
 @pytest.mark.parametrize(

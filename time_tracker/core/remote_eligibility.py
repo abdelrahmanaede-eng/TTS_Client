@@ -95,6 +95,55 @@ class Eligibility:
     overtime_request_id: str | None = None
 
 
+@dataclass(frozen=True)
+class CapturePolicy:
+    """Authoritative, fail-closed result for activity collection."""
+
+    eligibility: Eligibility
+    tracking_enabled: bool
+    app_tracking_enabled: bool
+    tracker_allowed: bool
+
+    @property
+    def capture_allowed(self) -> bool:
+        return (
+            self.tracking_enabled
+            and self.tracker_allowed
+            and self.eligibility.eligible
+        )
+
+
+def evaluate_capture_policy(
+    now_utc: datetime,
+    *,
+    shift_start_utc: datetime | None = None,
+    shift_end_utc: datetime | None = None,
+    attendance_active: bool = False,
+    server_overtime_active: bool = False,
+    server_overtime_request_id: str | None = None,
+    overtime_requests: Iterable[OvertimeRequest] | Sequence[OvertimeRequest] = (),
+    tracking_enabled: bool = False,
+    app_tracking_enabled: bool = False,
+    tracker_allowed: bool = True,
+) -> CapturePolicy:
+    """Combine Server eligibility and the separate collection restrictions."""
+    eligibility = evaluate_capture_eligibility(
+        now_utc,
+        shift_start_utc=shift_start_utc,
+        shift_end_utc=shift_end_utc,
+        attendance_active=attendance_active,
+        server_overtime_active=server_overtime_active,
+        server_overtime_request_id=server_overtime_request_id,
+        overtime_requests=overtime_requests,
+    )
+    return CapturePolicy(
+        eligibility=eligibility,
+        tracking_enabled=bool(tracking_enabled),
+        app_tracking_enabled=bool(app_tracking_enabled),
+        tracker_allowed=bool(tracker_allowed),
+    )
+
+
 def shift_window(shift: object | None) -> tuple[datetime | None, datetime | None]:
     """Return ``(startUtc, endUtc)`` from a Server shift DTO, if usable.
 
