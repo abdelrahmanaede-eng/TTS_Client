@@ -37,11 +37,11 @@ class TestI18n(unittest.TestCase):
         ar_res = t("menu_today_worked", "ar", worked="5h 20m", target=8)
         self.assertEqual(ar_res, "اليوم: 5h 20m / 8 س عمل")
 
-        en_eod = t("notif_eod_summary", "en", worked="7h 30m", target=8, overtime="0h")
-        self.assertEqual(en_eod, "Worked 7h 30m of 8h today | Overtime: 0h")
+        en_eod = t("notif_eod_summary", "en", worked="7h 30m", target=8)
+        self.assertEqual(en_eod, "Worked 7h 30m of 8h today")
 
-        ar_eod = t("notif_eod_summary", "ar", worked="7h 30m", target=8, overtime="0h")
-        self.assertEqual(ar_eod, "عملت اليوم 7h 30m من أصل 8 س | وقت إضافي: 0h")
+        ar_eod = t("notif_eod_summary", "ar", worked="7h 30m", target=8)
+        self.assertEqual(ar_eod, "عملت اليوم 7h 30m من أصل 8 س")
 
     def test_fallback_behavior(self):
         """Fallback to English if key missing or language unrecognized."""

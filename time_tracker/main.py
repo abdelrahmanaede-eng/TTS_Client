@@ -11,7 +11,6 @@ import ctypes
 import logging
 import sys
 import threading
-from datetime import date
 
 from time_tracker.system.autostart import is_autostart_enabled, is_autostart_launch
 from time_tracker.core.config import Config, load_config
@@ -269,15 +268,6 @@ def main() -> None:
         database = Database()
         p = open_dashboard(database, cfg)
         print(f"Visual Dashboard opened: {p}")
-        sys.exit(0)
-
-    if "--export-pdf" in sys.argv:
-        from time_tracker.reporting.reporter import export_pdf_report
-        cfg = load_config()
-        database = Database()
-        today = date.today()
-        p = export_pdf_report(database, cfg, today.replace(day=1), today, open_folder=False)
-        print(f"Official PDF Timesheet exported: {p}")
         sys.exit(0)
 
     enforce_single_instance()

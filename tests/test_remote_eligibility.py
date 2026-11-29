@@ -1,4 +1,4 @@
-"""Approved autostart eligibility rules (contract section 3.2)."""
+"""Approved Server capture eligibility rules (contract section 3.2)."""
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 from time_tracker.core.remote_eligibility import (
     OvertimeRequest,
-    evaluate_autostart_eligibility,
+    evaluate_capture_eligibility,
     parse_utc,
     shift_window,
 )
@@ -16,7 +16,7 @@ NOW = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
 
 
 def test_shift_window_authorizes_activity() -> None:
-    result = evaluate_autostart_eligibility(
+    result = evaluate_capture_eligibility(
         NOW,
         shift_start_utc=NOW - timedelta(hours=1),
         shift_end_utc=NOW + timedelta(hours=1),
@@ -28,7 +28,7 @@ def test_shift_window_authorizes_activity() -> None:
 
 
 def test_shift_outside_window_does_not_authorize() -> None:
-    result = evaluate_autostart_eligibility(
+    result = evaluate_capture_eligibility(
         NOW,
         shift_start_utc=NOW + timedelta(hours=1),
         shift_end_utc=NOW + timedelta(hours=2),
@@ -38,7 +38,7 @@ def test_shift_outside_window_does_not_authorize() -> None:
 
 
 def test_active_mobile_clock_in_authorizes_without_shift() -> None:
-    result = evaluate_autostart_eligibility(NOW, attendance_active=True)
+    result = evaluate_capture_eligibility(NOW, attendance_active=True)
     assert result.eligible is True
     assert result.reason == "attendance"
 
@@ -50,7 +50,7 @@ def test_pending_overtime_request_inside_its_interval_authorizes() -> None:
         NOW + timedelta(minutes=30),
         "pending",
     )
-    result = evaluate_autostart_eligibility(NOW, overtime_requests=[request])
+    result = evaluate_capture_eligibility(NOW, overtime_requests=[request])
     assert result.eligible is True
     assert result.reason == "overtime"
     assert result.overtime_request_id == "ot-1"
@@ -63,11 +63,11 @@ def test_approved_overtime_request_authorizes() -> None:
         NOW + timedelta(minutes=30),
         "approved",
     )
-    assert evaluate_autostart_eligibility(NOW, overtime_requests=[request]).eligible is True
+    assert evaluate_capture_eligibility(NOW, overtime_requests=[request]).eligible is True
 
 
 def test_server_overtime_eligibility_authorizes_only_when_server_says_it_is_usable() -> None:
-    active = evaluate_autostart_eligibility(
+    active = evaluate_capture_eligibility(
         NOW,
         server_overtime_active=True,
         server_overtime_request_id="ot-3",
@@ -76,7 +76,7 @@ def test_server_overtime_eligibility_authorizes_only_when_server_says_it_is_usab
     assert active.reason == "overtime"
     assert active.overtime_request_id == "ot-3"
 
-    inactive = evaluate_autostart_eligibility(NOW, server_overtime_active=False)
+    inactive = evaluate_capture_eligibility(NOW, server_overtime_active=False)
     assert inactive.eligible is False
 
 
@@ -84,7 +84,7 @@ def test_rejected_cancelled_expired_and_future_requests_do_not_authorize() -> No
     window = (NOW - timedelta(minutes=30), NOW + timedelta(minutes=30))
     for status in ("rejected", "cancelled", "expired", "declined"):
         request = OvertimeRequest("ot", window[0], window[1], status)
-        result = evaluate_autostart_eligibility(NOW, overtime_requests=[request])
+        result = evaluate_capture_eligibility(NOW, overtime_requests=[request])
         assert result.eligible is False, status
 
     future = OvertimeRequest(
@@ -93,13 +93,13 @@ def test_rejected_cancelled_expired_and_future_requests_do_not_authorize() -> No
         NOW + timedelta(minutes=70),
         "pending",
     )
-    result = evaluate_autostart_eligibility(NOW, overtime_requests=[future])
+    result = evaluate_capture_eligibility(NOW, overtime_requests=[future])
     assert result.eligible is False
     assert result.overtime_active is False
 
 
 def test_no_authoritative_source_means_no_tracking() -> None:
-    result = evaluate_autostart_eligibility(NOW)
+    result = evaluate_capture_eligibility(NOW)
     assert result.eligible is False
     assert result.reason is None
     assert (result.shift_active, result.attendance_active, result.overtime_active) == (False, False, False)
@@ -107,7 +107,7 @@ def test_no_authoritative_source_means_no_tracking() -> None:
 
 def test_naive_timestamps_are_not_interpreted() -> None:
     naive = datetime(2026, 11, 9, 10, 0)
-    result = evaluate_autostart_eligibility(
+    result = evaluate_capture_eligibility(
         NOW,
         shift_start_utc=naive - timedelta(hours=1),
         shift_end_utc=naive + timedelta(hours=1),

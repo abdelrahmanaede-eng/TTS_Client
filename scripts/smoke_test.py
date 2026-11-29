@@ -1,10 +1,9 @@
 """End-to-end smoke test for TimeTracker v1.3.2 (item 9).
 
 Uses a temporary data folder and a fake clock to simulate one working week
-(typing, lunch gap, meeting, break, pause, presence confirmation, overtime
-accepted and declined, a weekend meeting), then a crash + restart, a migration
-from the v1.3.0 schema, retention + aggregation, Excel/CSV export and a
-dashboard build.
+(typing, lunch gap, pause, presence confirmation), then a crash + restart, a
+migration from the v1.3.0 schema, retention + aggregation, legacy report-helper
+checks and a dashboard build.
 
 It prints a PASS/FAIL table of the four invariants and exits non-zero when any
 invariant fails. No GUI is created and nothing is written outside the temporary
@@ -100,17 +99,13 @@ def make_config(**overrides: Any) -> Config:
         language="en",
         enable_app_tracking=False,
         active_check_enabled=False,
-        overtime_prompt_timeout_seconds=90,
         enable_retention_cleanup=False,
     )
     base.update(overrides)
     return Config(**base)
 
 
-def build_tracker(db: Database, config: Config, clock: Clock, prompts: list) -> ActivityTracker:
-    def fake_prompt(message, on_response, lang="en", timeout_seconds=None):
-        prompts.append({"message": message, "on_response": on_response, "timeout_seconds": timeout_seconds})
-
+def build_tracker(db: Database, config: Config, clock: Clock) -> ActivityTracker:
     tracker = ActivityTracker(
         db=db,
         config=config,
@@ -121,6 +116,7 @@ def build_tracker(db: Database, config: Config, clock: Clock, prompts: list) -> 
         time_fn=clock.get_time,
         now_dt_fn=clock.get_dt,
     )
+    tracker.set_server_eligible(True)
     tracker.on_notification = lambda *args: None
     return tracker
 
@@ -145,14 +141,6 @@ def simulate_day(tracker: ActivityTracker, clock: Clock, day: date, plan: dict[s
             clock.last_input_tick = clock.sys_ticks
 
         with mock.patch.object(time_module, "time", clock.get_time):
-            if plan.get("meeting_start") == now.time():
-                tracker.toggle_meeting()
-            if plan.get("meeting_end") == now.time():
-                tracker.toggle_meeting()
-            if plan.get("break_start") == now.time():
-                tracker.toggle_break()
-            if plan.get("break_end") == now.time():
-                tracker.toggle_break()
             if plan.get("pause_at") == now.time():
                 tracker.db.start_session("break", "tray", int(clock.wall_time), is_pause=True)
             if plan.get("pause_end") == now.time():
@@ -165,17 +153,15 @@ def simulate_day(tracker: ActivityTracker, clock: Clock, day: date, plan: dict[s
     tracker.db.close_all_open_sessions(int(_at(day, 17, 30).timestamp()))
 
 
-def simulate_week(db: Database, config: Config, prompts: list) -> Clock:
+def simulate_week(db: Database, config: Config) -> Clock:
     clock = Clock(_at(MONDAY, 9, 30))
-    tracker = build_tracker(db, config, clock, prompts)
+    tracker = build_tracker(db, config, clock)
     plans = {
         date(2026, 11, 2): {},
-        date(2026, 11, 3): {  # meeting 13:00-14:00 + presence confirmation
-            "meeting_start": dt_time(13, 0),
-            "meeting_end": dt_time(14, 0),
+        date(2026, 11, 3): {
             "confirm_at": dt_time(10, 30),
         },
-        date(2026, 11, 4): {"break_start": dt_time(15, 0), "break_end": dt_time(15, 30)},
+        date(2026, 11, 4): {},
         date(2026, 11, 5): {"pause_at": dt_time(10, 0), "pause_end": dt_time(10, 15)},
         date(2026, 11, 6): {},
     }
@@ -192,46 +178,18 @@ def step_week(tmp: Path) -> tuple[Database, Config, dict[str, Any]]:
     db = Database(tmp / "smoke.db")
     config = make_config()
 
-    accepted: list[bool] = []
-
-    def fake_prompt(message, on_response, lang="en", timeout_seconds=None):
-        accepted.append(True)
-        on_response(True, "Project Work")  # accept immediately
-
-    with mock.patch("time_tracker.core.tracker.show_overtime_prompt_async", side_effect=fake_prompt), \
-         mock.patch("time_tracker.core.tracker.show_meeting_end_note_dialog_async", lambda *a, **k: None):
-        simulate_week(db, config, [])
-
-    # Saturday meeting, accepted, then a second one declined.
-    clock = Clock(_at(SATURDAY, 9, 30))
-    tracker = build_tracker(db, config, clock, [])
-    answers = [True, False]
-
-    def sat_prompt(message, on_response, lang="en", timeout_seconds=None):
-        on_response(answers.pop(0), "Project Work" if answers else "")
-
-    with mock.patch("time_tracker.core.tracker.show_overtime_prompt_async", side_effect=sat_prompt), \
-         mock.patch("time_tracker.core.tracker.show_meeting_end_note_dialog_async", lambda *a, **k: None):
-        with mock.patch.object(time_module, "time", lambda: clock.wall_time):
-            tracker.toggle_meeting()          # Saturday 09:30, accepted
-        clock.dt = _at(SATURDAY, 13, 0)
-        clock.wall_time = clock.dt.timestamp()
-        with mock.patch.object(time_module, "time", lambda: clock.wall_time):
-            tracker.toggle_meeting()          # closes it
-            tracker.toggle_meeting()          # 13:00, declined
-        # The declined meeting runs 13:00-13:30 and is closed without an overtime session.
-        tracker.db.end_session("meeting", int(_at(SATURDAY, 13, 30).timestamp()))
+    simulate_week(db, config)
 
     # End of the simulated week: leave nothing open (a clean shutdown).
     db.close_all_open_sessions(int(_at(SATURDAY, 17, 30).timestamp()))
 
-    return db, config, {"accepted": accepted}
+    return db, config, {}
 
 
 def step_crash_restart(db: Database) -> None:
     """Simulate a kill: leave a session open, reopen the database, clean up."""
     open_ts = int(_at(date(2026, 11, 6), 16, 0).timestamp())
-    db.start_session("overtime", "tray", open_ts, reason="Crash Test")
+    db.start_session("break", "tray", open_ts, is_pause=True)
     before = db.get_all_open_sessions()
     check("crash: session left open before restart", len(before) == 1, f"{len(before)} open")
 

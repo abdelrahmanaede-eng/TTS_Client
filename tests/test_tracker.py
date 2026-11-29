@@ -97,6 +97,7 @@ class TestTrackerActiveCheck(unittest.TestCase):
             time_fn=self.env.get_time,
             now_dt_fn=self.env.get_dt,
         )
+        self.tracker.set_server_eligible(True)
 
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
@@ -202,25 +203,9 @@ class TestTrackerActiveCheck(unittest.TestCase):
         self.tracker._tick()
         self.assertEqual(len(self.popup_calls), 1)
 
-    def test_no_popup_during_meeting_or_pause(self) -> None:
-        """(c) no popup during meeting/pause."""
+    def test_no_popup_during_pause(self) -> None:
+        """A local privacy pause suppresses the presence popup."""
         self.tracker._tick()
-
-        # Case 1: In Meeting
-        self.tracker.toggle_meeting()
-        self.assertTrue(self.tracker.is_meeting_active())
-
-        # Advance 180s with no keyboard/mouse input
-        self.env.advance(180.0, generate_input=False)
-        self.tracker._tick()
-        # Meeting suppresses popup!
-        self.assertEqual(len(self.popup_calls), 0)
-
-        # End meeting
-        self.tracker.toggle_meeting()
-        self.assertFalse(self.tracker.is_meeting_active())
-
-        # Case 2: Paused
         self.tracker.toggle_pause(minutes=30)
         self.assertTrue(self.tracker.is_paused())
 

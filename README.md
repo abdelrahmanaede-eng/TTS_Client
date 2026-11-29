@@ -3,7 +3,7 @@
 TimeTracker is a lightweight, local-first Windows system tray application designed to answer one question at the end of the day:
 **"How many of my working hours did I work today?"**
 
-The daily target and the working window are defaults, not constants: both are configurable in Settings (a default 8 h day, 09:30-17:30). Current version: **1.4.4** (source of truth: `time_tracker/core/config.py` → `APP_VERSION`).
+The local Dashboard settings are not Server attendance rules; the TTS Server is authoritative for capture eligibility and official figures. Current version: **1.4.5** (source of truth: `time_tracker/core/config.py` → `APP_VERSION`).
 
 ---
 
@@ -70,78 +70,25 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 - `docs/USER_GUIDE.md` — Arabic end-user guide (installation, tray menu, settings, reports).
 - `docs/test_checklist.md` — manual/benchmark checklist and historical measurements.
 
-### Current status (verified 2026-11-25)
-- Version **1.4.4**; full suite **335 passed** (`python -m pytest tests -q`, Python 3.11 / Windows).
-- `dist/TimeTracker_Setup.exe` + the `dist/TimeTracker/` app folder + `dist/version.json` are the built artifacts.
-- Open items: PERF-02, QUAL-01, QUAL-02, QUAL-03 (see `docs/REMAINING_WORK.md`) and SEC-01 (revoke the old GitHub token — outside the code).
-- `MANUAL_QA.md` is referenced by older release notes but is no longer present; GUI acceptance checks are not currently documented.
+### Current status
+- Version **1.4.5**.
+- The Desktop scope now follows the reduced TTS Server-controlled client described above.
+- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**411 passed**), and `python scripts/smoke_test.py` (**21/21 checks passed**).
+- The installer has not been rebuilt, and the tests do not validate against a live/deployed TTS Server.
+- Previously published test counts and installer artifacts describe earlier revisions only; they do not verify the current source.
 
 ---
 
-## Key Features
+## Current TTS Desktop behavior
 
-- **Privacy-First & Local-First:** No telemetry and no administrator privileges required. ERP sign-in is required before tracking starts; tenant/email/password are sent over HTTPS only for authentication, and the password is never saved. The server URL can be changed from the login form, and the device token is encrypted with Windows DPAPI. Activity is synchronized to the ERP only during an active Remote Work session whose Server project permits tracking (`trackerAllowed`); if the Server prohibits it, that activity is neither collected nor sent.
-- **Privacy-First Activity Monitoring:** Uses standard Win32 `GetLastInputInfo` through `ctypes`. **Never records keystrokes, active window titles, URLs, clipboard content, or screenshots.**
-- **First-Run Privacy Consent:** Displays an upfront transparency screen on first launch explaining exactly what is and is not monitored.
-- **Trailing Grace Period Model:** Intelligently attributes work time using a 180-second trailing grace period following input events.
-- **Automatic Classification:**
-  - Active during working hours on work days → Automatically counted as **Worked**.
-  - Active outside working hours or on non-work days (e.g. Fri/Sat/Holidays) → Prompts with a simple dialog: *"You're outside working hours. Record this as Overtime? [Yes] [No]"* with reason selection (Project, Emergency, Compensation).
-  - Active when working hours end → Prompts to continue as Overtime.
-- **Dedicated Meeting & Break Tracking:**
-  - One-click Start/End Meeting (counts even when listening on calls without typing). **Meeting is a subset of Worked/Overtime:** the Excel column is `Meeting Hours (included in Worked)` and only Worked + Overtime are additive.
-  - One-click Start/End Break. **Break** is manual break/pause time union the unworked time inside the work window, so it is always disjoint from Worked, Overtime and Meeting; idle evenings and overtime are never Break.
-  - Optional note prompt on meeting end (e.g. "Client X review").
-  - "Add Past Meeting..." dialog to record missed meetings retroactively.
-- **Projects / Task Tags (Optional):**
-  - Pick a current project from the tray menu (*Current project: X*); every event and session created from then on is attributed to it until you change it.
-  - Manage projects (add, rename, archive) in Settings; the selection persists across restarts and is cleared automatically if the project is archived.
-  - Project hours appear in the Excel `Projects` sheet, a dedicated CSV file, and the Dashboard project breakdown card.
-- **CSV Export:**
-  - Export the Daily Summary, Sessions Log, App Usage and Projects as four separate CSV files from the tray menu or Settings.
-  - Pick *This week*, *This month* or a custom date range; files are written as UTF-8 **with BOM**, so Excel opens Arabic text correctly.
-  - `Export CSV -> Export to folder...` writes the same bundle to a folder you choose. If Documents is redirected into OneDrive/Dropbox, a one-time notification points this out (tamper-evidence is explicitly out of scope).
-- **Egyptian Official Holidays (Offline):**
-  - Bundled `assets/egypt_holidays.json` with the fixed national holidays and per-year movable dates (Islamic holidays, Coptic Easter, Sham El-Nessim).
-  - Settings -> *Import Egyptian holidays* with a year selector merges dates into your list without duplicates; manual add/remove still works. No network access.
-- **Active Application Tracking (Optional):**
-  - Records only foreground process executable names (e.g. `chrome.exe`, `EXCEL.EXE`) during active input to compute application breakdown.
-  - Can be toggled on/off at any time from Settings (`enable_app_tracking`). When disabled, events are stored with the literal app name `"Disabled"` and the app breakdown shows that single bucket.
-  - Full breakdown of hours and percentages per application in Excel report, Visual Dashboard, and live tray menu.
-- **Cattr-Style Active Presence Check ("Are You Active?"):**
-  - Displays a small, always-on-top prompt *"Are you still active?"* with a soft alert chime when no keyboard or mouse input is detected across the configured interval (default 3 minutes, customizable 1-60 min).
-  - **Full-gap credit:** Confirming (by moving the mouse, pressing any key, or clicking `[I'm active]`) credits the **whole idle gap since your last real input**, capped at `min(active_check_interval_min, 5 minutes)` — so a 10-minute interval still credits at most 5 minutes, anchored at the last real input, never chained and never crediting the time the popup waited on screen.
-  - **Focus-safe popup:** Always on top (re-asserted every 500 ms, survives fullscreen Teams/Zoom/PowerPoint), created with `WS_EX_NOACTIVATE` so it never steals keyboard focus, and positioned on the monitor containing the mouse cursor.
-  - **Automatic idle timeout:** If no response is detected within 60 seconds, the window auto-closes and tracking transitions to idle without crediting the period, automatically resuming when input returns.
-  - **Intelligent suppression:** Automatically suppressed during active meetings, pause mode, declined overtime, locked workstation sessions, outside tracking hours, or when other dialogs are already open.
-- **Robust Crash Recovery & Heartbeat:**
-  - Records periodic heartbeats and automatically recovers and closes orphan sessions after sudden power cuts or abrupt reboots without runaway hours.
-  - Configurable retention (`retention_days`, default 90, `0` = keep forever). Before old raw events are purged they are aggregated into a `daily_summary` table, so reports, Excel exports and the dashboard still show those days.
-- **Smart Reminders & Automation:**
-  - **End of Day Summary:** Notification at work end (default 17:30, customizable) with worked hours vs target and overtime.
-  - **Long Meeting Reminder:** Alerts if a meeting exceeds 2 hours.
-  - **Health Stretch Reminder:** Friendly alert if working continuously for 2 hours.
-  - **Automated Weekly Backup:** Safeguards `data.db` using SQLite's atomic `backup()` API to `%USERPROFILE%\Documents\TimeTracker\Backups`, keeping the newest `backup_keep_count` copies (default 8).
-  - **Automated Weekly Export:** Automatically saves weekly Excel timesheet.
-- **Full Settings Window:**
-  - Access "Settings" from the tray menu to configure work hours, target hours, work days, official holidays (including the Egyptian import), the Projects tab, retention (`retention_days`), the local update source (`update_source_path`), CSV export, app tracking (`enable_app_tracking`), the active presence check (`active_check_enabled`, `active_check_interval_min`), and any reminders. Live updates apply immediately without restarting.
-  - Every persisted key is documented in [`DECISIONS.md`](docs/DECISIONS.md) section 9.2.1.
-- **Manager Multi-Employee Aggregator:**
-  - Standalone script `scripts/aggregate_reports.py` combines employee Excel reports into a unified manager dashboard.
-- **Pause & Half-Day Modes:**
-  - **Pause Tracking:** Temporarily suspend tracking for personal device use (15m, 30m, 1h, or until resumed).
-  - **Half-Day Mode:** Sets today's target to half of the configured daily target (e.g. 3 h for a 6 h day) with one click; the tray label and toast show the real number.
-- **Dashboard Ranges & Comparisons:**
-  - Day / 7-day / 30-day ranges plus **Week**, **Month** and **Year** views. The page embeds the last 14 days in full detail; older days are built from `daily_summary`.
-  - Each view compares worked, overtime, meeting hours and top apps against the previous period with +/- percentages (old days come from `daily_summary`).
-- **Offline Auto-Update (Optional):**
-  - Point `update_source_path` at a local folder or UNC share; on startup and once a day the app reads `version.json` from it, verifies the installer's SHA-256, and offers to install silently. No internet access.
-- **Visual Excel Timesheets:**
-  - Sheet 1: **Daily Summary** (with visual Worked vs Overtime BarChart)
-  - Sheet 2: **App Usage** (application breakdown)
-  - Sheet 3: **Sessions Log** (complete meeting/break/overtime session timestamps and notes)
-  - Sheet 4: **Activity Timeline** (per-day status timeline)
-  - Sheet 5: **Projects** (hours per project, unassigned work included)
+- **Server-controlled tracking:** A fresh Server shift, active attendance/clock-in, or applicable pending/approved overtime request must authorize capture. This gate applies to both manual launch and Windows autostart. A manual launch outside those conditions may stay open in the tray, but it does not collect activity.
+- **Remote Work permission:** `trackerAllowed == false` prohibits collection for that Server session; the client discards activity attributed to that attendance and does not upload it. The Server supplies session and project identity; Desktop does not select or submit a local project.
+- **No local attendance workflow:** Local overtime prompts/actions, meeting and ordinary break controls, past-meeting entry, smart meeting detection/reminders, and half-day mode have been retired. Pause remains as a local privacy control.
+- **No report exports:** PDF, CSV, and Excel export actions and automatic weekly exports are removed from the Desktop UI. Existing historical data is preserved.
+- **Local Dashboard retained:** It is a historical/local convenience, not the source of official Server figures. It may show legacy local calculations; do not treat them as authoritative attendance or overtime totals.
+- **Privacy:** Input activity is monitored with Win32 `GetLastInputInfo`. The client does not record keystrokes, window titles, URLs, clipboard contents, or screenshots. Foreground executable-name tracking remains optional.
+- **Sign-in and troubleshooting:** Tenant-aware ERP login, protected device credentials, SignalR synchronization, retention, backup, diagnostics, and essential settings remain available.
+- **Pause and active-presence check:** Pause is an explicit local privacy control. An active-presence prompt is shown only while Server capture eligibility is active.
 
 ---
 

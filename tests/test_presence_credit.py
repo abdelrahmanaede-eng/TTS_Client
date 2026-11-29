@@ -292,6 +292,7 @@ class TestTrackerPresenceCredit(unittest.TestCase):
             time_fn=self.env.get_time,
             now_dt_fn=self.env.get_dt,
         )
+        self.tracker.set_server_eligible(True)
 
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()

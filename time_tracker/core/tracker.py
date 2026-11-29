@@ -1,8 +1,7 @@
 """Core Tracker engine for TimeTracker.
 
-Monitors user activity using Windows GetLastInputInfo, manages meeting, break,
-and overtime sessions, handles pause mode, half-day mode, end-of-day summary notifications,
-long meeting reminders, health stretch alerts, and automated weekly exports/backups.
+Monitors user activity using Windows GetLastInputInfo, enforces server eligibility,
+handles local pause mode, and provides health reminders and local dashboard metrics.
 """
 
 from __future__ import annotations
@@ -23,7 +22,6 @@ from time_tracker.core.calculator import (
     calculate_day_metrics,
     format_duration_hm,
     get_day_boundaries,
-    half_day_target_hours,
     presence_credit_intervals,
 )
 from time_tracker.core.command_bus import CommandBus
@@ -32,9 +30,6 @@ from time_tracker.core.database import Database
 from time_tracker.ui.dialogs import (
     is_dialog_showing,
     show_active_check_dialog_async,
-    show_meeting_end_note_dialog_async,
-    show_overtime_prompt_async,
-    show_smart_meeting_prompt_async,
 )
 from time_tracker.localization.i18n import t
 from time_tracker.core.retention import (
@@ -248,37 +243,6 @@ def get_active_application_name() -> str:
         return "Unknown"
 
 
-# Known meeting desktop process names (lowercase)
-MEETING_APP_PROCESSES = {
-    "zoom.exe",
-    "teams.exe",
-    "msteams.exe",
-    "slack.exe",
-    "webex.exe",
-    "webexmta.exe",
-    "ciscowebexstart.exe",
-    "skype.exe",
-    "discord.exe",
-}
-
-# Browser titles identifying online meetings
-MEETING_TITLE_KEYWORDS = [
-    "google meet",
-    "meet.google.com",
-    "meet –",
-    "meet -",
-    "meet:",
-    "meet |",
-    "zoom meeting",
-    "zoom workplace",
-    "microsoft teams meeting",
-    "teams meeting",
-    "webex meeting",
-]
-
-BROWSER_PROCESSES = {"chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe"}
-
-
 def is_workstation_locked() -> bool:
     """Return True if the Windows workstation/desktop session is locked (Win+L / Screen Saver)."""
     if _user32 is None:
@@ -311,7 +275,6 @@ class ActivityTracker:
         get_active_app_fn: Callable[[], str] | None = None,
         get_foreground_hwnd_fn: Callable[[], int | None] | None = None,
         get_window_title_fn: Callable[[int | None], str] | None = None,
-        show_smart_meeting_prompt_fn: Callable[..., Any] | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -330,15 +293,12 @@ class ActivityTracker:
         self._get_active_app_fn = get_active_app_fn or get_active_application_name
         self._get_foreground_hwnd_fn = get_foreground_hwnd_fn
         self._get_window_title_fn = get_window_title_fn or get_active_window_title
-        self._show_smart_meeting_prompt_fn = show_smart_meeting_prompt_fn or show_smart_meeting_prompt_async
 
         # Window polling caching (Proposal 1)
         self._last_hwnd: int | None = None
         self._last_app_name: str = "Unknown"
         self._last_window_title: str = ""
 
-        # Smart meeting detection state (Proposal 4)
-        self._last_meeting_suggestion_ts: float = 0.0
 
         # Input tracking state
         self._last_dw_time: int = 0
@@ -354,32 +314,25 @@ class ActivityTracker:
         self._active_check_popup_started_ts: float = 0.0
         self._active_check_idle_mode: bool = False
 
-        # Overtime & Day state machine
-        self._overtime_declined: bool = False
-        self._had_30m_idle_since_decline: bool = False
-        self._prev_was_in_work_window: bool = True
+        # Day state
         self._current_date: date = date.today()
 
-        # New Features: Pause, Half-day, Reminders
+        # Local pause and reminders
         self._pause_until_ts: int | None = None
-        self._half_day_date: date | None = None
         self._last_eod_notified_date: date | None = None
-        self._last_meeting_reminder_ts: int = 0
         self._last_stretch_reminder_ts: int = 0
 
-        # Project attribution (optional tags on tracked time)
-        self._current_project_id: int | None = self._load_current_project()
         self._remote_work_session_active: bool = False
         self._remote_attendance_id: str | None = None
         self._remote_project_id: str | None = None
         self._remote_project_name: str | None = None
         # Approved collection gates (contract 3.2 and Appendix C.1).
-        # ``_launch_mode`` is "autostart" only for a Windows logon launch;
-        # ``_autostart_eligible`` follows the authoritative Server conditions.
+        # ``_server_eligible`` follows authoritative Server conditions for both
+        # automatic and deliberate launches.
         # ``_remote_activity_allowed`` is False when the active session's
         # trackerAllowed is false (no collection/attribution for it).
         self._launch_mode: str = "manual"
-        self._autostart_eligible: bool = False
+        self._server_eligible: bool = False
         self._remote_activity_allowed: bool = True
         self._remote_session_collection_allowed: bool = True
         self._server_tracking_enabled: bool = True
@@ -442,15 +395,6 @@ class ActivityTracker:
         return f"{worked} / {target}"
 
     @property
-    def is_half_day_today(self) -> bool:
-        return self._half_day_date == date.today()
-
-    @property
-    def half_day_target_hours(self) -> float:
-        """Target used in half-day mode (half of the configured daily target)."""
-        return half_day_target_hours(self.config.daily_target_hours)
-
-    @property
     def has_error(self) -> bool:
         return self._has_error
 
@@ -481,31 +425,6 @@ class ActivityTracker:
             self.db.end_session("break", now_ts)
         return True
 
-    # ---------------------------------------------------------
-    # Projects
-    # ---------------------------------------------------------
-    def _load_current_project(self) -> int | None:
-        raw = self.db.get_setting("current_project_id")
-        if not raw:
-            return None
-        try:
-            project_id = int(raw)
-        except (TypeError, ValueError):
-            return None
-        project = self.db.get_project(project_id)
-        if not project or int(project.get("archived") or 0) == 1:
-            return None
-        return project_id
-
-    @property
-    def current_project_id(self) -> int | None:
-        return self._current_project_id
-
-    @property
-    def current_project_name(self) -> str:
-        project = self.db.get_project(self._current_project_id)
-        return str(project["name"]) if project else ""
-
     @property
     def remote_work_session_active(self) -> bool:
         return self._remote_work_session_active
@@ -515,20 +434,21 @@ class ActivityTracker:
         return self._launch_mode
 
     @property
-    def autostart_eligible(self) -> bool:
-        return self._autostart_eligible
+    def server_eligible(self) -> bool:
+        return self._server_eligible
 
     @property
     def capture_allowed(self) -> bool:
         """Whether activity may be observed right now.
 
-        A prohibited Remote Work session blocks collection for both manual and
-        automatic launches. Autostart additionally requires an authoritative
-        Server eligibility condition before it records anything.
+        A prohibited Remote Work session, disabled Server tracking, or missing
+        fresh Server eligibility blocks collection in either launch mode.
         """
         if self._remote_work_session_active and not self._remote_session_collection_allowed:
             return False
-        if self._launch_mode == "autostart" and not self._autostart_eligible:
+        if not self._server_tracking_enabled:
+            return False
+        if not self._server_eligible:
             return False
         return True
 
@@ -536,14 +456,11 @@ class ActivityTracker:
     def set_launch_mode(self, mode: str) -> None:
         """Record whether this process was started by Windows or by the user."""
         self._launch_mode = "autostart" if str(mode).lower() == "autostart" else "manual"
-        if self._launch_mode == "manual":
-            # A deliberate launch is never blocked by the autostart gate.
-            self._autostart_eligible = False
 
     @_command
-    def set_autostart_eligible(self, eligible: bool) -> None:
-        """Apply the evaluated Server eligibility to the hidden watcher."""
-        self._autostart_eligible = bool(eligible)
+    def set_server_eligible(self, eligible: bool) -> None:
+        """Apply the evaluated Server eligibility to activity collection."""
+        self._server_eligible = bool(eligible)
 
     @_command
     def set_remote_work_session_active(self, active: bool) -> None:
@@ -600,23 +517,6 @@ class ActivityTracker:
             "remote_project_id": self._remote_project_id,
             "remote_project_name": self._remote_project_name,
         }
-
-    @_command
-    def set_current_project(self, project_id: int | None) -> None:
-        """Select the project that subsequent active time is attributed to."""
-        if self._remote_work_session_active:
-            logger.info("Ignoring local project selection while a server Remote Work session is active.")
-            return
-        if project_id is not None:
-            project = self.db.get_project(project_id)
-            if not project or int(project.get("archived") or 0) == 1:
-                project_id = None
-        self._current_project_id = project_id
-        if project_id is None:
-            self.db.set_setting("current_project_id", "")
-        else:
-            self.db.set_setting("current_project_id", str(project_id))
-        self._refresh_metrics(force=True)
 
     @_command
     def set_config(self, config: Config) -> None:
@@ -696,13 +596,6 @@ class ActivityTracker:
         now_dt = self._now_dt_fn()
         self._current_date = now_dt.date()
 
-        is_holiday = now_dt.strftime("%Y-%m-%d") in self.config.holidays
-        is_work_day = (now_dt.strftime("%a") in self.config.work_days) and not is_holiday
-        now_time = now_dt.time()
-        self._prev_was_in_work_window = (
-            is_work_day and (self.config.work_start_time <= now_time < self.config.work_end_time)
-        )
-
     # ---------------------------------------------------------
     # Actions & Controls
     # ---------------------------------------------------------
@@ -731,7 +624,6 @@ class ActivityTracker:
         self.db.start_session(
             "break", "tray", now_ts,
             note="Personal Pause / إيقاف مؤقت",
-            project_id=self._current_project_id,
             is_pause=True,
         )
         if minutes > 0:
@@ -743,22 +635,6 @@ class ActivityTracker:
         return True
 
     @_command
-    def toggle_half_day(self) -> bool:
-        """Toggle half-day mode for today (half of the configured target, P0-4)."""
-        today = date.today()
-        target = self.half_day_target_hours
-        full = self.config.daily_target_hours
-        if self._half_day_date == today:
-            self._half_day_date = None
-            self._notify("notif_half_day_off", hours=f"{full:g}")
-            self._refresh_metrics(force=True)
-            return False
-        else:
-            self._half_day_date = today
-            self._notify("notif_half_day_on", hours=f"{target:g}")
-            self._refresh_metrics(force=True)
-            return True
-
     def get_current_active_window_info(self) -> tuple[str, str]:
         """Return cached (app_name, window_title) based on foreground window handle (HWND).
         
@@ -794,228 +670,6 @@ class ActivityTracker:
         self._last_hwnd = None
         self._last_app_name = "Unknown"
         self._last_window_title = ""
-
-    @_command
-    def start_meeting(self, source: str = "tray", note: str = "") -> tuple[bool, int]:
-        """Start a new meeting session (enabling Do Not Disturb mode).
-        
-        Returns (started: bool, session_start_ts: int).
-        """
-        open_meeting = self.db.get_open_session("meeting")
-        now_ts = int(self._time_fn())
-        if open_meeting:
-            return False, 0
-        safe_source = source if source in ("auto", "tray", "manual") else "auto"
-        sid = self.db.start_session("meeting", safe_source, now_ts, project_id=self._current_project_id)
-        if note and sid:
-            try:
-                self.db.update_session_note_or_reason(sid, note=note)
-            except Exception as exc:
-                logger.warning("Could not save meeting note for session %s: %s", sid, exc)
-        self._notify("notif_meeting_started")
-        if self._outside_paid_hours(self._now_dt_fn()):
-            self._prompt_overtime_for_meeting(now_ts)
-        self._refresh_metrics(force=True)
-        return True, now_ts
-
-    def _evaluate_smart_meeting_detection(self, active_app: str, win_title: str, now_ts: int) -> None:
-        """Inspect foreground app & window title for meetings and prompt user with 1-click start."""
-        cooldown_sec = getattr(self.config, "smart_meeting_cooldown_minutes", 20) * 60
-        if (now_ts - self._last_meeting_suggestion_ts) < cooldown_sec:
-            return
-
-        app_lower = (active_app or "").lower()
-        title_lower = (win_title or "").lower()
-
-        detected_label: str | None = None
-        if app_lower in MEETING_APP_PROCESSES:
-            detected_label = app_lower.replace(".exe", "").capitalize()
-            if detected_label.lower() == "msteams":
-                detected_label = "Microsoft Teams"
-        elif app_lower in BROWSER_PROCESSES:
-            for kw in MEETING_TITLE_KEYWORDS:
-                if kw in title_lower:
-                    detected_label = "Google Meet" if "meet" in kw else "Online Meeting"
-                    break
-
-        if detected_label:
-            self._last_meeting_suggestion_ts = now_ts
-            logger.info("Smart Meeting detected: %s (app=%s, title=%s)", detected_label, active_app, win_title)
-
-            def _on_start() -> None:
-                self.start_meeting(source="auto", note=f"Auto-detected {detected_label}")
-
-            def _on_ignore() -> None:
-                pass
-
-            try:
-                self._show_smart_meeting_prompt_fn(
-                    detected_label,
-                    _on_start,
-                    _on_ignore,
-                    lang=self.config.language,
-                )
-            except Exception as exc:
-                logger.warning("Could not display smart meeting prompt: %s", exc)
-
-    @_command
-    def toggle_meeting(self) -> tuple[bool, int]:
-        open_meeting = self.db.get_open_session("meeting")
-        now_ts = int(time.time())
-
-        if open_meeting:
-            closed = self.db.end_session("meeting", now_ts)
-            dur = closed[0]["duration"] if closed else 0
-            dur_min = max(1, dur // 60)
-            sid = closed[0]["id"] if closed else None
-
-            # Prompt for optional note
-            duration_text = format_duration_hm(max(60, dur))
-            if sid:
-                def on_note(note_text: str) -> None:
-                    self._apply_meeting_note(sid, note_text, duration_text)
-
-                show_meeting_end_note_dialog_async(dur_min, on_note, lang=self.config.language)
-            else:
-                self._notify("notif_meeting_ended", duration=duration_text)
-
-            self._refresh_metrics(force=True)
-            return False, dur
-        else:
-            return self.start_meeting(source="tray")
-
-    @_command
-    def _apply_meeting_note(self, sid: int, note_text: str, duration_text: str) -> None:
-        """Persist the optional meeting-end note on the owner thread."""
-        if note_text:
-            self.db.update_session_note_or_reason(sid, note=note_text)
-            self._notify("notif_meeting_ended_note", duration=duration_text, note=note_text)
-        else:
-            self._notify("notif_meeting_ended", duration=duration_text)
-
-    @_command
-    def toggle_break(self) -> tuple[bool, int]:
-        open_break = self.db.get_open_session("break")
-        now_ts = int(time.time())
-
-        if open_break:
-            closed = self.db.end_session("break", now_ts)
-            dur = closed[0]["duration"] if closed else 0
-            self._notify("notif_break_ended", duration=format_duration_hm(max(60, dur)))
-            self._refresh_metrics(force=True)
-            return False, dur
-        else:
-            self.db.start_session("break", "tray", now_ts, project_id=self._current_project_id)
-            self._notify("notif_break_started")
-            self._refresh_metrics(force=True)
-            return True, 0
-
-    @_command
-    def toggle_overtime(self) -> bool:
-        open_ot = self.db.get_open_session("overtime")
-        now_ts = int(time.time())
-
-        if open_ot:
-            self.db.end_session("overtime", now_ts)
-            self._overtime_declined = False
-            self._refresh_metrics(force=True)
-            return False
-        else:
-            self.db.start_session(
-                "overtime", "tray", now_ts,
-                reason="Manual Tray",
-                project_id=self._current_project_id,
-            )
-            self._overtime_declined = False
-            self._refresh_metrics(force=True)
-            return True
-
-    def _outside_paid_hours(self, now_dt: datetime) -> bool:
-        """True on a non-work day/holiday or outside the working window (D3)."""
-        day_str = now_dt.strftime("%Y-%m-%d")
-        is_holiday = day_str in self.config.holidays
-        is_work_day = (now_dt.strftime("%a") in self.config.work_days) and not is_holiday
-        now_time = now_dt.time()
-        return not (
-            is_work_day
-            and (self.config.work_start_time <= now_time < self.config.work_end_time)
-        )
-
-    def _prompt_overtime_for_meeting(self, meeting_start_ts: int) -> None:
-        """Ask once whether a meeting outside paid hours is Overtime (D3).
-
-        Accepting opens an overtime session that starts with the meeting; declining
-        keeps the meeting as Meeting only and says so, so nothing is silently
-        booked as Worked.
-        """
-        if self.db.get_open_session("overtime") is not None:
-            return
-
-        def on_answer(accepted: bool, reason: str) -> None:
-            self._apply_meeting_overtime_answer(meeting_start_ts, accepted, reason)
-
-        show_overtime_prompt_async(
-            "This meeting is outside your working hours. Record it as Overtime?",
-            on_answer,
-            lang=self.config.language,
-            timeout_seconds=int(getattr(self.config, "overtime_prompt_timeout_seconds", 90)),
-        )
-
-    @_command
-    def _apply_meeting_overtime_answer(
-        self, meeting_start_ts: int, accepted: bool, reason: str
-    ) -> None:
-        """Apply the overtime answer for an out-of-hours meeting on the owner thread."""
-        if accepted:
-            self.db.start_session(
-                "overtime",
-                "auto",
-                meeting_start_ts,
-                reason=reason or "Meeting",
-                project_id=self._current_project_id,
-            )
-            self._overtime_declined = False
-            self._notify("notif_meeting_overtime_accepted")
-        else:
-            self._overtime_declined = True
-            self._notify("notif_meeting_overtime_declined")
-        self._refresh_metrics(force=True)
-
-    @_command
-    def add_past_meeting(
-        self,
-        d_str: str,
-        start_str: str,
-        end_str: str,
-        note: str = "",
-        count_as_overtime: bool = False,
-        reason: str = "",
-    ) -> None:
-        """Add a retroactive meeting session (optionally with matching overtime)."""
-        st_dt = datetime.strptime(f"{d_str} {start_str}", "%Y-%m-%d %H:%M")
-        et_dt = datetime.strptime(f"{d_str} {end_str}", "%Y-%m-%d %H:%M")
-        st = int(st_dt.timestamp())
-        et = int(et_dt.timestamp())
-
-        self.db.add_past_session(
-            session_type="meeting",
-            start_ts=st,
-            end_ts=et,
-            source="manual",
-            note=note,
-            project_id=self._current_project_id,
-        )
-        if count_as_overtime:
-            self.db.add_past_session(
-                session_type="overtime",
-                start_ts=st,
-                end_ts=et,
-                source="manual",
-                reason=reason or "Past meeting",
-                project_id=self._current_project_id,
-            )
-        self._notify("notif_past_meeting_added", start=start_str, end=end_str)
-        self._refresh_metrics(force=True)
 
     # ---------------------------------------------------------
     # Main Polling Loop
@@ -1059,8 +713,6 @@ class ActivityTracker:
         today = now_dt.date()
         if today != self._current_date:
             self._current_date = today
-            self._overtime_declined = False
-            self._half_day_date = None
             self._active_check_cycle_start_ts = now_time_wall
             self._active_check_idle_mode = False
             self._active_check_popup_showing = False
@@ -1121,8 +773,8 @@ class ActivityTracker:
                 self.db.end_session("overtime", self._last_input_ts)
             is_new_input = False
 
-        # If not paused and workstation not locked, record input. The capture
-        # gate keeps an ineligible autostart launch as a hidden watcher.
+        # If not paused and workstation not locked, record input only through
+        # the Server eligibility gate.
         if input_known and not self.is_paused() and not locked and self.capture_allowed:
             if is_new_input:
                 self._last_dw_time = int(dw_time)
@@ -1136,15 +788,12 @@ class ActivityTracker:
                     event_ts,
                     app_name=active_app,
                     source="input",
-                    project_id=self._current_project_id,
                     **self._remote_event_attribution(),
                 )
                 if self._active_check_idle_mode:
                     self._active_check_idle_mode = False
                     self._active_check_cycle_start_ts = now_time_wall
 
-                if getattr(self.config, "enable_smart_meeting_detection", True) and not self.is_meeting_active():
-                    self._evaluate_smart_meeting_detection(active_app, win_title, now_ts)
 
             # Continuous activity accumulation for health reminder
             if self._idle_seconds < self.config.grace_period_seconds:
@@ -1154,29 +803,13 @@ class ActivityTracker:
         else:
             self._continuous_active_seconds = 0.0
 
-        # 4. 30-Minute Idle Handling
-        if self._idle_seconds >= WORKSTATION_LOCK_IDLE_FLOOR_SECONDS:
-            open_ot = self.db.get_open_session("overtime")
-            if open_ot and open_ot.get("source") == "auto":
-                self.db.end_session("overtime", self._last_input_ts)
-            if self._overtime_declined:
-                self._had_30m_idle_since_decline = True
-        else:
-            if self._had_30m_idle_since_decline and is_new_input:
-                self._overtime_declined = False
-                self._had_30m_idle_since_decline = False
-
-        # 5. Overtime Prompts
-        if not self.is_paused():
-            self._evaluate_overtime_triggers(now_dt, now_ts, is_new_input)
-
         # 5b. Active Check (Cattr-style)
-        self._evaluate_active_check(now_dt, now_time_wall)
+        self._evaluate_active_check(now_time_wall)
 
-        # 6. Check Smart Reminders (End of Day, Meeting reminder, Health reminder)
+        # 6. Check local end-of-day and health reminders
         self._check_reminders(now_dt, now_ts)
 
-        # 7. Check Automated Weekly Backups & Exports
+        # 7. Check automated weekly backups
         self._check_weekly_automations(now_dt)
 
         # 7b. Local (offline) auto-update check, once per day
@@ -1209,74 +842,6 @@ class ActivityTracker:
         return candidate
 
     @_command
-    def _apply_overtime_answer(self, accepted: bool, reason: str) -> None:
-        """Apply an overtime prompt answer on the owner thread."""
-        if accepted:
-            self.db.start_session(
-                "overtime", "auto", int(time.time()),
-                reason=reason,
-                project_id=self._current_project_id,
-            )
-            self._overtime_declined = False
-        else:
-            self._overtime_declined = True
-            self._had_30m_idle_since_decline = False
-        self._refresh_metrics(force=True)
-
-    def _evaluate_overtime_triggers(self, now_dt: datetime, now_ts: int, is_new_input: bool) -> None:
-        day_str = now_dt.strftime("%Y-%m-%d")
-        is_holiday = day_str in self.config.holidays
-        day_name = now_dt.strftime("%a")
-        is_work_day = (day_name in self.config.work_days) and not is_holiday
-        now_time = now_dt.time()
-
-        is_in_work_window = (
-            is_work_day and (self.config.work_start_time <= now_time < self.config.work_end_time)
-        )
-
-        # A Windows autostart launch must never show an automatic
-        # overtime-choice popup merely because the process started (3.2).
-        # Explicit manual overtime actions remain available from the tray.
-        if self._launch_mode == "autostart":
-            self._prev_was_in_work_window = is_in_work_window
-            return
-
-        user_is_active = self._idle_seconds < self.config.grace_period_seconds
-        has_open_ot = self.db.get_open_session("overtime") is not None
-
-        # Outside work window prompt
-        if not is_in_work_window:
-            if user_is_active and not has_open_ot and not self._overtime_declined and not is_dialog_showing():
-                def on_answer(accepted: bool, reason: str) -> None:
-                    self._apply_overtime_answer(accepted, reason)
-
-                show_overtime_prompt_async(
-                    "You're outside working hours. Record this as Overtime?",
-                    on_answer,
-                    lang=self.config.language,
-                    timeout_seconds=int(
-                        getattr(self.config, "overtime_prompt_timeout_seconds", 90)
-                    ),
-                )
-
-        # Work hours ended prompt
-        if is_work_day and self._prev_was_in_work_window and (now_time >= self.config.work_end_time):
-            if user_is_active and not has_open_ot and not self._overtime_declined and not is_dialog_showing():
-                def on_answer_end(accepted: bool, reason: str) -> None:
-                    self._apply_overtime_answer(accepted, reason)
-
-                show_overtime_prompt_async(
-                    "Working hours ended. Continue as Overtime?",
-                    on_answer_end,
-                    lang=self.config.language,
-                    timeout_seconds=int(
-                        getattr(self.config, "overtime_prompt_timeout_seconds", 90)
-                    ),
-                )
-
-        self._prev_was_in_work_window = is_in_work_window
-
-    @_command
     def record_active_confirmation(self, ts: int) -> None:
         """Record confirmed active presence as a synthetic event with source='confirm'.
 
@@ -1296,7 +861,6 @@ class ActivityTracker:
             ts,
             app_name=active_app,
             source="confirm",
-            project_id=self._current_project_id,
             **self._remote_event_attribution(),
         )
         self._last_input_ts = ts
@@ -1317,7 +881,7 @@ class ActivityTracker:
             self._active_check_idle_mode = True
         self._refresh_metrics(force=True)
 
-    def _evaluate_active_check(self, now_dt: datetime, now_time_wall: float) -> None:
+    def _evaluate_active_check(self, now_time_wall: float) -> None:
         """Evaluate whether to prompt user with Cattr-style 'Are you active?' presence check."""
         if not self.capture_allowed:
             self._active_check_cycle_start_ts = now_time_wall
@@ -1349,38 +913,20 @@ class ActivityTracker:
             self._active_check_cycle_start_ts = now_time_wall
             return
 
-        # 3. Do NOT show during declined-overtime state
-        if self._overtime_declined:
-            self._active_check_cycle_start_ts = now_time_wall
-            return
-
-        # 4. Do NOT show outside tracking hours when no overtime session is open
-        day_str = now_dt.strftime("%Y-%m-%d")
-        is_holiday = day_str in self.config.holidays
-        day_name = now_dt.strftime("%a")
-        is_work_day = (day_name in self.config.work_days) and not is_holiday
-        now_time = now_dt.time()
-        is_in_work_window = (
-            is_work_day and (self.config.work_start_time <= now_time < self.config.work_end_time)
-        )
-        if not is_in_work_window and not self.is_overtime_active():
-            self._active_check_cycle_start_ts = now_time_wall
-            return
-
-        # 5. Do NOT show if workstation is locked
+        # 3. Do NOT show if workstation is locked
         if self._is_workstation_locked():
             self._active_check_cycle_start_ts = now_time_wall
             return
 
-        # 6. Do NOT show if another dialog (e.g. overtime prompt) is open
+        # 4. Do NOT show if another dialog is open
         if is_dialog_showing():
             return
 
-        # 7. Already showing active check popup
+        # 5. Already showing active check popup
         if self._active_check_popup_showing:
             return
 
-        # 8. In idle mode awaiting user return
+        # 6. In idle mode awaiting user return
         if self._active_check_idle_mode:
             return
 
@@ -1437,7 +983,7 @@ class ActivityTracker:
         lang = self.config.language
 
         # 1. End of Day Notification at work_end (e.g. 17:30)
-        if self.config.enable_end_of_day_notification:
+        if self.capture_allowed and self.config.enable_end_of_day_notification:
             is_work_day = (now_dt.strftime("%a") in self.config.work_days) and (now_dt.strftime("%Y-%m-%d") not in self.config.holidays)
             # Only inside a short window after the shift end (B18): starting the
             # app at 22:00 must not fire "Worked 0h 00m of 8h".
@@ -1455,26 +1001,11 @@ class ActivityTracker:
                         lang,
                         worked=self._today_metrics.worked_formatted,
                         target=target_h,
-                        overtime=self._today_metrics.overtime_formatted,
                     )
                     title = "BUSSMA_TTS — " + ("ملخص نهاية اليوم" if lang == "ar" else "End of Day Summary")
                     self.on_notification(msg, title)
 
-        # 2. Meeting Running > 2 Hours Reminder
-        if self.config.enable_meeting_reminder:
-            open_meet = self.db.get_open_session("meeting")
-            if open_meet:
-                dur_sec = now_ts - int(open_meet["start_ts"])
-                threshold_sec = self.config.meeting_reminder_minutes * 60
-                if dur_sec >= threshold_sec and (now_ts - self._last_meeting_reminder_ts > 1800):
-                    self._last_meeting_reminder_ts = now_ts
-                    if self.on_notification:
-                        dur_text = f"{dur_sec // 3600}h"
-                        msg = t("notif_meeting_reminder", lang, duration=dur_text)
-                        title = "BUSSMA_TTS — " + ("تنبيه الاجتماع" if lang == "ar" else "Meeting Alert")
-                        self.on_notification(msg, title)
-
-        # 3. Continuous 2-Hour Work Reminder (Health Stretch)
+        # Continuous 2-Hour Work Reminder (Health Stretch)
         if self.config.enable_stretch_reminder:
             stretch_threshold_sec = self.config.stretch_reminder_minutes * 60
             if self._continuous_active_seconds >= stretch_threshold_sec and (now_ts - self._last_stretch_reminder_ts > 1800):
@@ -1542,7 +1073,7 @@ class ActivityTracker:
                 logger.error("Error in on_update_available callback: %s", exc)
 
     def _check_weekly_automations(self, now_dt: datetime) -> None:
-        """Run automated weekly backup and Excel export once per week."""
+        """Run the retained automated weekly backup and retention jobs."""
         today = now_dt.date()
         # Run on Thursday or Friday afternoon (or last workday of the week)
         day_name = now_dt.strftime("%a")
@@ -1556,18 +1087,6 @@ class ActivityTracker:
                         self.db.set_setting(last_bk_key, today.isoformat())
                     except Exception as exc:
                         logger.error("Auto backup failed: %s", exc)
-
-            # Weekly Export
-            if self.config.enable_auto_weekly_export:
-                last_exp_key = f"last_export_week_{today.isocalendar().year}_W{today.isocalendar().week:02d}"
-                if not self.db.get_setting(last_exp_key):
-                    try:
-                        from time_tracker.reporting.reporter import export_report
-                        start_w = today - timedelta(days=6)
-                        export_report(self.db, self.config, start_w, today, open_folder=False)
-                        self.db.set_setting(last_exp_key, today.isoformat())
-                    except Exception as exc:
-                        logger.error("Auto weekly export failed: %s", exc)
 
             # Weekly Retention (aggregate into daily_summary, then purge)
             if getattr(self.config, "enable_retention_cleanup", True):
@@ -1625,11 +1144,7 @@ class ActivityTracker:
                     work_end=self.config.work_end_time,
                     work_days=self.config.work_days,
                     holidays=self.config.holidays,
-                    daily_target_hours=(
-                        half_day_target_hours(self.config.daily_target_hours)
-                        if self._half_day_date == cur
-                        else self.config.daily_target_hours
-                    ),
+                    daily_target_hours=self.config.daily_target_hours,
                     grace_seconds=self.config.grace_period_seconds,
                     is_live=(cur == today),
                     confirm_credits=credits,
@@ -1648,7 +1163,7 @@ class ActivityTracker:
         """Refresh cached metrics without recomputing everything on every tick.
 
         Day totals are refreshed at most every 30 s and week/month ranges at most
-        once a minute; explicit mutations (sessions, projects, confirmations) and
+        once a minute; explicit mutations (server state, confirmations) and
         UI actions pass ``force=True`` (P1-3).
         """
         self._expire_pause()
@@ -1664,7 +1179,6 @@ class ActivityTracker:
                 self.db,
                 self.config,
                 today,
-                half_day_dates={today} if self.is_half_day_today else None,
                 is_live=True,
                 now_ts=int(now_wall),
             )

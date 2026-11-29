@@ -28,7 +28,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_error": "Error",
 
         # Tooltip
-        "tooltip_format": "BUSSMA_TTS — {status} | Worked {worked} of {target}h | Overtime {overtime}",
+        "tooltip_format": "BUSSMA_TTS — {status} | Worked {worked} of {target}h",
 
         # Tray Menu Labels
         "menu_today_worked": "Today: {worked} / {target}h worked",
@@ -90,7 +90,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_meeting_ended": "Meeting ended — {duration}.",
         "notif_meeting_reminder": "Meeting has been running for {duration}. Is it still active?",
         "notif_stretch": "You have been active for 2 hours straight! Take a 2-minute stretch.",
-        "notif_eod_summary": "Worked {worked} of {target}h today | Overtime: {overtime}",
+        "notif_eod_summary": "Worked {worked} of {target}h today",
         "notif_export_success": "Report exported: {filename}",
         "notif_pdf_export_success": "Official PDF Timesheet exported: {filename}",
         "smart_meeting_title": "Smart Meeting Detection",
@@ -280,9 +280,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "consent_header": "Transparency & Privacy Notice",
         "consent_sub": "BUSSMA_TTS is designed with employee privacy and trust as top priorities.",
         "consent_tracked_title": "✔ What is monitored:",
-        "consent_tracked_body": "• Active keyboard/mouse duration (via standard system idle timer).\n• Foreground application name during active work (can be toggled in Settings).\n• Work sessions: Meetings, breaks, and overtime.",
+        "consent_tracked_body": "• Active/inactive intervals, using the Windows system idle timer, only while Server eligibility allows collection.\n• Foreground executable name during active input, if app tracking is enabled.\n• Read-only Server session/project context; Desktop does not select or change the project.",
         "consent_never_tracked_title": "✖ What is NEVER recorded or observed:",
-        "consent_never_tracked_body": "• NO keystroke logging or typed text.\n• NO screenshots or screen recording.\n• NO URLs, browser history, or window titles.\n• NO file contents or clipboard inspection.\n• To start the app, you sign in to ERP. Your company code, email, and password are sent over HTTPS only for authentication; the password is never saved. An encrypted device token is stored for this Windows account. During an active Remote Work session the foreground application name and active intervals are synchronized to your company ERP, and only while the Server permits tracking for that project; when the Server prohibits it, that activity is neither collected nor sent.",
+        "consent_never_tracked_body": "• NO keystroke logging or typed text.\n• NO screenshots or screen recording.\n• NO URLs, browser history, or window titles.\n• NO file contents or clipboard inspection.\n• To start the app, you sign in to ERP. Your tenant, email, and password are sent over HTTPS only for authentication; the password is never saved. An encrypted device token is stored for this Windows account. When fresh Server eligibility permits capture, activity intervals and the optional foreground executable name may be synchronized to TTS Server. If Server tracking is disabled or the active project prohibits tracking, the Desktop does not collect or upload that activity.",
         "consent_agree_btn": "I Understand & Accept",
         "consent_exit_btn": "Exit Application",
 
@@ -332,7 +332,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_error": "خطأ",
 
         # Tooltip
-        "tooltip_format": "BUSSMA_TTS — {status} | تم عمل {worked} من {target} س | وقت إضافي: {overtime}",
+        "tooltip_format": "BUSSMA_TTS — {status} | تم عمل {worked} من {target} س",
 
         # Tray Menu Labels
         "menu_today_worked": "اليوم: {worked} / {target} س عمل",
@@ -394,7 +394,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_meeting_ended": "انتهى الاجتماع — المدة: {duration}.",
         "notif_meeting_reminder": "الاجتماع مستمر منذ {duration}. هل ما زال قائماً؟",
         "notif_stretch": "لقد عملت لمدة ساعتين متواصلتين! خذ دقيقتين راحة وتمدد.",
-        "notif_eod_summary": "عملت اليوم {worked} من أصل {target} س | وقت إضافي: {overtime}",
+        "notif_eod_summary": "عملت اليوم {worked} من أصل {target} س",
         "notif_export_success": "تم تصدير التقرير: {filename}",
         "notif_pdf_export_success": "تم تصدير كشف PDF الرسمي بنجاح: {filename}",
         "smart_meeting_title": "رصد اجتماع ذكي",
@@ -584,9 +584,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "consent_header": "إشعار الخصوصية والشفافية التامة",
         "consent_sub": "تم تصميم نظام BUSSMA_TTS ليعمل بمبدأ احترام خصوصية وكرامة الموظف في المقام الأول.",
         "consent_tracked_title": "✔ ما يتم تسجيله بدقة:",
-        "consent_tracked_body": "• فترات النشاط الفعلي (حركة الفأرة ولوحة المفاتيح عبر عداد خمول النظام).\n• اسم التطبيق النشط في المقدمة أثناء العمل فقط (يمكنك تعطيله من الإعدادات).\n• فترات العمل الإضافي، الاجتماعات، والاستراحات.",
+        "consent_tracked_body": "• فترات النشاط والخمول عبر عداد Windows، وذلك فقط عندما تسمح أهلية الخادم بالجمع.\n• اسم الملف التنفيذي للتطبيق النشط أثناء الإدخال، إذا كان تتبع التطبيقات مفعّلاً.\n• سياق الجلسة/المشروع من الخادم للعرض فقط؛ لا يختار Desktop المشروع ولا يغيّره.",
         "consent_never_tracked_title": "✖ ما لا يتم تسجيله أو مراقبته مطلقاً:",
-        "consent_never_tracked_body": "• لا تسجيل لضغطات المفاتيح أو ما تكتبه إطلاقاً (No Keylogging).\n• لا التقاط للشاشة أو تسجيل الفيديو نهائياً (No Screenshots).\n• لا مراقبة لعناوين المواقع أو المتصفح أو عناوين النوافذ (No URLs/Titles).\n• لا فحص للملفات أو محتويات الحافظة Clipboard.\n• يلزم تسجيل الدخول إلى ERP لبدء البرنامج. يُرسل كود الشركة والبريد وكلمة المرور عبر HTTPS للتحقق فقط؛ ولا تُحفظ كلمة المرور. يُحفظ رمز الجهاز مشفراً لحساب Windows الحالي. وأثناء جلسة العمل عن بُعد النشطة يُرسَل اسم التطبيق النشط وفترات النشاط إلى نظام ERP الخاص بشركتك، وذلك فقط عندما يسمح السيرفر بالتتبع لهذا المشروع؛ وإذا منعه السيرفر فلا يتم جمع هذا النشاط ولا إرساله.",
+        "consent_never_tracked_body": "• لا تسجيل لضغطات المفاتيح أو ما تكتبه إطلاقاً (No Keylogging).\n• لا التقاط للشاشة أو تسجيل الفيديو نهائياً (No Screenshots).\n• لا مراقبة لعناوين المواقع أو المتصفح أو عناوين النوافذ (No URLs/Titles).\n• لا فحص للملفات أو محتويات الحافظة Clipboard.\n• يلزم تسجيل الدخول إلى ERP. يُرسل tenant والبريد وكلمة المرور عبر HTTPS للمصادقة فقط؛ ولا تُحفظ كلمة المرور. يُحفظ رمز الجهاز مشفراً لحساب Windows الحالي. عندما تسمح أهلية حديثة من الخادم بالجمع، قد تُرسل فترات النشاط واسم الملف التنفيذي الاختياري إلى TTS Server. إذا أوقف الخادم التتبع أو منع المشروع الجمع، لا يجمع Desktop هذا النشاط ولا يرفعه.",
         "consent_agree_btn": "أوافق وبدء التشغيل",
         "consent_exit_btn": "خروج من البرنامج",
 

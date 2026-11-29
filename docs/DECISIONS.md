@@ -708,6 +708,36 @@ three real defects that still broke RTL and heavy layouts:
 9. **Still open:** PERF-02 (per-operation DB connections), QUAL-01 (~830-line settings builder),
    QUAL-02 (legacy bare `except: pass`) and the QUAL-03 report-row duplication. They are tracked in
    `REMAINING_WORK.md` in this documentation folder, together with the external GitHub token revocation.
+
+## 34. TTS Server-controlled Desktop scope reduction (2026-11-29)
+
+### Decision
+
+The Desktop is a client of the TTS Server, not a second local attendance system.
+Server eligibility gates activity capture in both manual and autostart modes:
+a fresh eligible shift, active attendance/clock-in, or applicable
+pending/approved overtime request is required. Manual launch remains possible,
+but it cannot bypass this gate or trigger a local overtime prompt.
+
+Retire from the user-facing application:
+
+- Half-day target overrides.
+- Local overtime controls/prompts/requests.
+- Meeting and ordinary break controls, past-meeting entry, smart meeting
+  detection, and meeting reminders.
+- Local project selection and management.
+- PDF, CSV, and Excel export actions, including weekly export automation.
+
+Keep the local Dashboard, login, hidden autostart watcher, permitted activity
+collection/upload, SignalR, Pause, required settings, diagnostics, retention,
+and backups. The local Dashboard is historical convenience only, not the
+official Server result. Preserve existing database rows and schema for history.
+
+Obsolete keys in older `config.json` files are ignored by the current
+configuration model and disappear when the supported settings are saved.
+Update user-facing documentation so historical capabilities are not presented
+as currently available. Re-run the complete suite and compile checks after
+implementation; earlier test totals do not validate this scope reduction.
 10. **Tests** — `test_security_hardening.py` (11), `test_aggregate_reports.py` (3) and
     `test_perf06_sec07.py` (4). Full suite: **321 passed**.
 

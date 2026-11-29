@@ -1,9 +1,8 @@
-"""Comprehensive Unit Tests for the 5 System Improvements:
+"""Unit tests for selected system improvements:
 1. Window Polling Optimization (HWND caching)
 2. Interactive Dashboard Local Server & Live JSON Sync
 3. Official PDF Timesheet Export with Bussma Seal
-4. Smart Meeting Detection & Do Not Disturb
-5. Tkinter Exception Handling & Win32 MessageBoxW Fallback
+4. Tkinter Exception Handling & Win32 MessageBoxW Fallback
 """
 
 from __future__ import annotations
@@ -23,9 +22,6 @@ from time_tracker.core.config import Config
 from time_tracker.core.database import Database
 from time_tracker.reporting.reporter import _build_official_pdf_html, export_pdf_report, find_headless_browser
 from time_tracker.core.tracker import (
-    BROWSER_PROCESSES,
-    MEETING_APP_PROCESSES,
-    MEETING_TITLE_KEYWORDS,
     ActivityTracker,
     get_active_application_name,
     reset_active_app_cache,
@@ -229,88 +225,6 @@ class TestProposal3PDFExport(unittest.TestCase):
         self.assertTrue(out_path.exists())
         self.assertGreater(out_path.stat().st_size, 0)
         self.assertIn(out_path.suffix, [".pdf", ".html"])
-
-
-class TestProposal4SmartMeetingDetection(unittest.TestCase):
-    """Proposal 4: Smart Meeting Detection & Do Not Disturb mode."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.db = Database(Path(self.tmp.name) / "test.db")
-        self.config = Config(
-            work_days=["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"],
-            enable_smart_meeting_detection=True,
-            smart_meeting_cooldown_minutes=20,
-        )
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def test_detect_desktop_meeting_app(self) -> None:
-        """When a meeting app like zoom.exe is active, smart meeting prompt is triggered."""
-        prompt_mock = mock.MagicMock()
-        tracker = ActivityTracker(
-            db=self.db,
-            config=self.config,
-            show_smart_meeting_prompt_fn=prompt_mock,
-        )
-
-        now_ts = 1700000000
-        tracker._evaluate_smart_meeting_detection("Zoom.exe", "Zoom Workplace", now_ts)
-
-        self.assertEqual(prompt_mock.call_count, 1)
-        args, kwargs = prompt_mock.call_args
-        self.assertEqual(args[0], "Zoom")
-
-    def test_detect_browser_google_meet(self) -> None:
-        """When browser window title contains 'Google Meet', prompt is triggered."""
-        prompt_mock = mock.MagicMock()
-        tracker = ActivityTracker(
-            db=self.db,
-            config=self.config,
-            show_smart_meeting_prompt_fn=prompt_mock,
-        )
-
-        now_ts = 1700000000
-        tracker._evaluate_smart_meeting_detection("chrome.exe", "Meet – Weekly Planning – Google Chrome", now_ts)
-
-        self.assertEqual(prompt_mock.call_count, 1)
-        args, kwargs = prompt_mock.call_args
-        self.assertEqual(args[0], "Google Meet")
-
-    def test_smart_meeting_cooldown(self) -> None:
-        """Repeated detections within the cooldown period do not trigger multiple prompts."""
-        prompt_mock = mock.MagicMock()
-        tracker = ActivityTracker(
-            db=self.db,
-            config=self.config,
-            show_smart_meeting_prompt_fn=prompt_mock,
-        )
-
-        t0 = 1700000000
-        tracker._evaluate_smart_meeting_detection("Teams.exe", "Teams", t0)
-        self.assertEqual(prompt_mock.call_count, 1)
-
-        # 5 minutes later (less than 20 min cooldown)
-        tracker._evaluate_smart_meeting_detection("Teams.exe", "Teams", t0 + 300)
-        self.assertEqual(prompt_mock.call_count, 1, "Should be suppressed by cooldown")
-
-        # 25 minutes later (exceeds 20 min cooldown)
-        tracker._evaluate_smart_meeting_detection("Teams.exe", "Teams", t0 + 1500)
-        self.assertEqual(prompt_mock.call_count, 2, "Should trigger after cooldown elapsed")
-
-    def test_start_meeting_enables_dnd(self) -> None:
-        """tracker.start_meeting starts a session and sets active meeting state."""
-        tracker = ActivityTracker(db=self.db, config=self.config)
-        self.assertFalse(tracker.is_meeting_active())
-
-        started, session_ts = tracker.start_meeting(source="smart_detected", note="Auto-detected Zoom")
-        self.assertTrue(started)
-        self.assertTrue(tracker.is_meeting_active())
-
-        # Calling again while meeting is active returns False
-        started_again, _ = tracker.start_meeting()
-        self.assertFalse(started_again)
 
 
 class TestProposal5TkinterFallbacksAndLogging(unittest.TestCase):

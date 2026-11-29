@@ -1,8 +1,8 @@
-"""Autostart eligibility rules for the hidden/background watcher.
+"""Server eligibility rules for Desktop activity capture.
 
 Approved behavior (REMOTE_WORK_INTEGRATION_CONTRACT.md, section 3.2): after a
-Windows autostart launch the Desktop may capture activity only while at least
-one authoritative Server condition is true:
+manual or Windows autostart launch the Desktop may capture activity only while
+at least one authoritative Server condition is true:
 
 1. the employee is inside a scheduled Server work shift;
 2. the employee has an active Mobile attendance/clock-in session;
@@ -111,7 +111,7 @@ def shift_window(shift: object | None) -> tuple[datetime | None, datetime | None
     return start, end
 
 
-def evaluate_autostart_eligibility(
+def evaluate_capture_eligibility(
     now_utc: datetime,
     *,
     shift_start_utc: datetime | None = None,

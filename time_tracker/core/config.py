@@ -2,7 +2,7 @@
 
 Handles loading, validating, and saving the configuration file located at
 %LOCALAPPDATA%\\TimeTracker\\config.json.
-Supports holidays, notification toggles, reminder thresholds, and auto-export/backup options.
+Supports schedule, autostart, privacy, retention, backup, and support settings.
 """
 
 from __future__ import annotations
@@ -41,11 +41,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "language": "en",
     "holidays": [],
     "enable_end_of_day_notification": True,
-    "enable_meeting_reminder": True,
-    "meeting_reminder_minutes": 120,
     "enable_stretch_reminder": True,
     "stretch_reminder_minutes": 120,
-    "enable_auto_weekly_export": True,
     "enable_auto_weekly_backup": True,
     "enable_app_tracking": True,
     "enable_retention_cleanup": True,
@@ -57,15 +54,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     # whose subject contains this publisher string. Empty = hash-only trust
     # (kept for the opt-in signing builds).
     "required_update_publisher": "",
-    "enable_smart_meeting_detection": True,
-    "smart_meeting_cooldown_minutes": 20,
     "enable_dashboard_server": True,
     "backup_keep_count": 8,
-    "overtime_prompt_timeout_seconds": 90,
     "log_level": DEFAULT_LOG_LEVEL,
-    # Keep date/clock/duration strings literal when CSV is opened in Excel.
-    # Set to false when another tool consumes the CSV and needs raw values.
-    "csv_excel_safe": True,
 }
 
 
@@ -138,11 +129,8 @@ class Config:
     language: str = "en"
     holidays: list[str] = field(default_factory=list)
     enable_end_of_day_notification: bool = True
-    enable_meeting_reminder: bool = True
-    meeting_reminder_minutes: int = 120
     enable_stretch_reminder: bool = True
     stretch_reminder_minutes: int = 120
-    enable_auto_weekly_export: bool = True
     enable_auto_weekly_backup: bool = True
     enable_app_tracking: bool = True
     enable_retention_cleanup: bool = True
@@ -152,16 +140,9 @@ class Config:
     update_source_path: str = DEFAULT_UPDATE_SOURCE
     required_update_publisher: str = ""
     backup_keep_count: int = 8
-    # Item 4: an unanswered overtime prompt auto-resolves to "No" after this
-    # many seconds (30-600).
-    overtime_prompt_timeout_seconds: int = 90
-    enable_smart_meeting_detection: bool = True
-    smart_meeting_cooldown_minutes: int = 20
     enable_dashboard_server: bool = True
     # Logging verbosity: DEBUG, INFO, WARNING, ERROR or CRITICAL (default INFO).
     log_level: str = DEFAULT_LOG_LEVEL
-    # Excel re-interprets text like '1h 31m' / '13:31:00' as time values (1:31).
-    csv_excel_safe: bool = True
 
     @property
     def work_start_time(self) -> time:
@@ -257,11 +238,8 @@ def load_config(path: Path | None = None) -> Config:
             language=str(merged.get("language", "en")).lower() if str(merged.get("language", "en")).lower() in ("en", "ar") else "en",
             holidays=holidays_clean,
             enable_end_of_day_notification=bool(merged.get("enable_end_of_day_notification", True)),
-            enable_meeting_reminder=bool(merged.get("enable_meeting_reminder", True)),
-            meeting_reminder_minutes=int(merged.get("meeting_reminder_minutes", 120)),
             enable_stretch_reminder=bool(merged.get("enable_stretch_reminder", True)),
             stretch_reminder_minutes=int(merged.get("stretch_reminder_minutes", 120)),
-            enable_auto_weekly_export=bool(merged.get("enable_auto_weekly_export", True)),
             enable_auto_weekly_backup=bool(merged.get("enable_auto_weekly_backup", True)),
             enable_app_tracking=bool(merged.get("enable_app_tracking", True)),
             enable_retention_cleanup=bool(merged.get("enable_retention_cleanup", True)),
@@ -271,14 +249,8 @@ def load_config(path: Path | None = None) -> Config:
             update_source_path=str(merged.get("update_source_path") or DEFAULT_UPDATE_SOURCE).strip(),
             required_update_publisher=str(merged.get("required_update_publisher") or "").strip(),
             backup_keep_count=max(1, min(52, int(merged.get("backup_keep_count", 8)))),
-            overtime_prompt_timeout_seconds=max(
-                30, min(600, int(merged.get("overtime_prompt_timeout_seconds", 90)))
-            ),
-            enable_smart_meeting_detection=bool(merged.get("enable_smart_meeting_detection", True)),
-            smart_meeting_cooldown_minutes=max(1, min(180, int(merged.get("smart_meeting_cooldown_minutes", 20)))),
             enable_dashboard_server=bool(merged.get("enable_dashboard_server", True)),
             log_level=normalize_log_level(merged.get("log_level", DEFAULT_LOG_LEVEL)),
-            csv_excel_safe=bool(merged.get("csv_excel_safe", True)),
         )
         return cfg
 

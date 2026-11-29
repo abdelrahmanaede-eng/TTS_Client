@@ -76,7 +76,7 @@ def test_ineligible_autostart_records_no_activity(tmp_path) -> None:
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_launch_mode("autostart")
-    tracker.set_autostart_eligible(False)
+    tracker.set_server_eligible(False)
 
     tracker._tick()
     assert tracker.capture_allowed is False
@@ -87,7 +87,7 @@ def test_eligible_autostart_start_captures_activity(tmp_path) -> None:
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_launch_mode("autostart")
-    tracker.set_autostart_eligible(True)
+    tracker.set_server_eligible(True)
 
     tracker._tick()
     assert tracker.capture_allowed is True
@@ -98,61 +98,53 @@ def test_losing_eligibility_stops_capture_without_ending_anything(tmp_path) -> N
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_launch_mode("autostart")
-    tracker.set_autostart_eligible(True)
+    tracker.set_server_eligible(True)
     tracker._tick()
     first = len(db.get_input_events_between(0, 2_000_000_000))
 
-    tracker.set_autostart_eligible(False)
+    tracker.set_server_eligible(False)
     clock.advance(30, with_input=True)
     tracker._tick()
     assert len(db.get_input_events_between(0, 2_000_000_000)) == first
 
 
-def test_manual_launch_is_never_blocked_by_the_gate(tmp_path) -> None:
+def test_manual_launch_without_server_eligibility_records_no_activity(tmp_path) -> None:
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_launch_mode("manual")
-    tracker.set_autostart_eligible(False)
+    tracker.set_server_eligible(False)
+
+    tracker._tick()
+    assert tracker.capture_allowed is False
+    assert db.get_input_events_between(0, 2_000_000_000) == []
+
+
+def test_server_eligibility_can_authorize_outside_local_schedule(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 18, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    tracker.set_launch_mode("manual")
+    tracker.set_server_eligible(True)
 
     tracker._tick()
     assert tracker.capture_allowed is True
     assert len(db.get_input_events_between(0, 2_000_000_000)) == 1
 
 
-def test_autostart_suppresses_the_automatic_overtime_prompt(tmp_path, monkeypatch) -> None:
-    prompts: list[object] = []
+def test_tray_menu_hides_retired_local_workflows(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = TrayApp(db, tracker.config, tracker)
 
-    def fake_prompt(*args, **kwargs):
-        prompts.append((args, kwargs))
-
-    monkeypatch.setattr("time_tracker.core.tracker.show_overtime_prompt_async", fake_prompt)
-    # 18:00 on a work day is outside the working window.
-    clock = Clock(datetime(2026, 11, 9, 18, 0, 0))
-    tracker, _db = _tracker(tmp_path, clock)
-    tracker.set_launch_mode("autostart")
-    tracker.set_autostart_eligible(False)
-
-    tracker._tick()
-    assert prompts == []
-
-
-def test_manual_launch_keeps_the_explicit_overtime_prompt(tmp_path, monkeypatch) -> None:
-    prompts: list[object] = []
-
-    def fake_prompt(*args, **kwargs):
-        prompts.append((args, kwargs))
-
-    monkeypatch.setattr("time_tracker.core.tracker.show_overtime_prompt_async", fake_prompt)
-    import time_tracker.ui.dialogs as dialogs
-
-    dialogs._is_dialog_active = False
-    dialogs._dialog_heartbeat_ts = 0.0
-    clock = Clock(datetime(2026, 11, 9, 18, 0, 0))
-    tracker, _db = _tracker(tmp_path, clock)
-    tracker.set_launch_mode("manual")
-
-    tracker._tick()
-    assert len(prompts) >= 1
+    labels = [
+        str(item.text).casefold()
+        for item in app._build_menu().items
+        if getattr(item, "text", None)
+    ]
+    assert not any(
+        word in label
+        for label in labels
+        for word in ("overtime", "meeting", "break", "project", "export", "half-day")
+    )
 
 
 def test_prohibited_remote_session_records_no_local_or_server_activity(tmp_path) -> None:
@@ -171,7 +163,7 @@ def test_prohibited_remote_session_records_no_local_or_server_activity(tmp_path)
     assert db.get_due_remote_event_outbox() == []
 
 
-def test_server_tracking_disabled_keeps_local_tracking_but_does_not_queue_remote_data(tmp_path) -> None:
+def test_server_tracking_disabled_blocks_capture_and_remote_upload(tmp_path) -> None:
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_remote_work_snapshot(
@@ -181,12 +173,12 @@ def test_server_tracking_disabled_keeps_local_tracking_but_does_not_queue_remote
         active=True,
         tracker_allowed=True,
     )
+    tracker.set_server_eligible(True)
     tracker.set_server_tracking_enabled(False)
 
     tracker._tick()
     details = db.get_input_events_with_remote_details(0, 2_000_000_000)
-    assert len(details) == 1
-    assert details[0][4] is None
+    assert details == []
     assert db.get_due_remote_event_outbox() == []
 
 
@@ -222,6 +214,7 @@ def test_allowed_remote_session_attaches_server_attribution(tmp_path) -> None:
         active=True,
         tracker_allowed=True,
     )
+    tracker.set_server_eligible(True)
 
     tracker._tick()
     details = db.get_input_events_with_remote_details(0, 2_000_000_000)
@@ -231,10 +224,10 @@ def test_allowed_remote_session_attaches_server_attribution(tmp_path) -> None:
 
 def _eligibility_app(*, snapshot, load_state, hello_received, attendance_state, attendance_status, attendance_received):
     class _Tracker:
-        autostart_eligible = False
+        server_eligible = False
 
-        def set_autostart_eligible(self, eligible: bool) -> None:
-            self.autostart_eligible = eligible
+        def set_server_eligible(self, eligible: bool) -> None:
+            self.server_eligible = eligible
 
     app = object.__new__(TrayApp)
     app.launch_mode = "autostart"
@@ -265,9 +258,9 @@ def test_fresh_clock_in_can_authorize_without_relying_on_a_stale_hello() -> None
         attendance_received=time.monotonic(),
     )
 
-    TrayApp._evaluate_autostart_eligibility(app)
+    TrayApp._evaluate_capture_eligibility(app)
 
-    assert app.tracker.autostart_eligible is True
+    assert app.tracker.server_eligible is True
 
 
 def test_fresh_shift_can_authorize_when_attendance_state_is_unavailable() -> None:
@@ -286,9 +279,9 @@ def test_fresh_shift_can_authorize_when_attendance_state_is_unavailable() -> Non
         attendance_received=None,
     )
 
-    TrayApp._evaluate_autostart_eligibility(app)
+    TrayApp._evaluate_capture_eligibility(app)
 
-    assert app.tracker.autostart_eligible is True
+    assert app.tracker.server_eligible is True
 
 
 def test_expired_attendance_authority_does_not_open_autostart_gate() -> None:
@@ -306,9 +299,9 @@ def test_expired_attendance_authority_does_not_open_autostart_gate() -> None:
         attendance_received=time.monotonic() - 10_000,
     )
 
-    TrayApp._evaluate_autostart_eligibility(app)
+    TrayApp._evaluate_capture_eligibility(app)
 
-    assert app.tracker.autostart_eligible is False
+    assert app.tracker.server_eligible is False
 
 
 @pytest.mark.parametrize(

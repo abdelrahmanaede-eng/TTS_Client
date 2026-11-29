@@ -2048,21 +2048,16 @@ def show_settings_dialog_async(
             autostart_var = tk.BooleanVar(value=config.autostart_enabled)
             app_tracking_var = tk.BooleanVar(value=getattr(config, "enable_app_tracking", True))
             eod_var = tk.BooleanVar(value=config.enable_end_of_day_notification)
-            meet_remind_var = tk.BooleanVar(value=config.enable_meeting_reminder)
             stretch_remind_var = tk.BooleanVar(value=config.enable_stretch_reminder)
-            auto_export_var = tk.BooleanVar(value=config.enable_auto_weekly_export)
             auto_backup_var = tk.BooleanVar(value=config.enable_auto_weekly_backup)
             active_check_var = tk.BooleanVar(value=getattr(config, "active_check_enabled", True))
-            csv_excel_safe_var = tk.BooleanVar(value=getattr(config, "csv_excel_safe", True))
 
             feats = [
                 (t("feat_autostart", lang), autostart_var),
                 (t("feat_app_tracking", lang), app_tracking_var),
                 (t("feat_active_check", lang), active_check_var),
                 (t("feat_eod", lang), eod_var),
-                (t("feat_meeting_remind", lang), meet_remind_var),
                 (t("feat_stretch", lang), stretch_remind_var),
-                (t("feat_auto_export", lang), auto_export_var),
                 (t("feat_auto_backup", lang), auto_backup_var),
             ]
 
@@ -2096,37 +2091,6 @@ def show_settings_dialog_async(
             interval_spin.delete(0, tk.END)
             interval_spin.insert(0, str(getattr(config, "active_check_interval_min", 3)))
             interval_spin.pack(side="left")
-
-            # v1.3.2 (item 4): how long an overtime prompt waits before it resolves to "No".
-            ot_timeout_frame = tk.Frame(tab_features, bg="#f8f9fa")
-            ot_timeout_frame.pack(fill="x", padx=35, pady=(2, 6))
-            tk.Label(
-                ot_timeout_frame,
-                text=t("lbl_overtime_timeout", lang),
-                font=("Segoe UI", 8),
-                bg="#f8f9fa",
-                fg="#4b5563",
-            ).pack(side="left", padx=(0, 6))
-            ot_timeout_spin = tk.Spinbox(
-                ot_timeout_frame,
-                from_=30,
-                to=600,
-                increment=10,
-                width=5,
-                font=("Segoe UI", 9),
-            )
-            ot_timeout_spin.delete(0, tk.END)
-            ot_timeout_spin.insert(
-                0, str(getattr(config, "overtime_prompt_timeout_seconds", 90))
-            )
-            ot_timeout_spin.pack(side="left")
-
-            def _ot_timeout_value() -> int:
-                try:
-                    value = int(ot_timeout_spin.get())
-                except (TypeError, ValueError):
-                    value = getattr(config, "overtime_prompt_timeout_seconds", 90)
-                return max(30, min(600, value))
 
             tk.Label(
                 interval_frame,
@@ -2222,83 +2186,8 @@ def show_settings_dialog_async(
                 justify="left",
             ).grid(row=2, column=0, sticky="w")
 
-            # CSV export (daily summary + sessions + app usage + projects)
-            export_frame = tk.LabelFrame(
-                tab_features,
-                text=f" {t('sec_export', lang)} ",
-                bg="#f8f9fa",
-                font=("Segoe UI", 9, "bold"),
-                padx=10,
-                pady=6,
-            )
-            export_frame.pack(fill="x", padx=15, pady=6)
-
-            tk.Label(
-                export_frame,
-                text=t("export_csv_hint", lang),
-                font=("Segoe UI", 7),
-                bg="#f8f9fa",
-                fg="#6b7280",
-                wraplength=520,
-                justify="left",
-            ).pack(anchor="w")
-
-            make_selection_widget(
-                export_frame, "Checkbutton",
-                text=t("csv_excel_safe", lang),
-                variable=csv_excel_safe_var,
-                lang=lang,
-                font=("Segoe UI", 7),
-            ).pack(anchor="w", pady=(4, 0))
-
-            def export_csv_from_settings() -> None:
-                if db is None:
-                    return
-
-                def on_submit(start_d: date | None, end_d: date | None) -> None:
-                    if start_d is None or end_d is None:
-                        return  # Tk-unavailable fallback (BUG-05)
-                    try:
-                        from time_tracker.reporting.reporter import export_csv_bundle
-
-                        files = export_csv_bundle(
-                            db, config, start_d, end_d,
-                            open_folder=True,
-                            excel_safe=csv_excel_safe_var.get(),
-                        )
-                        messagebox.showinfo(
-                            t("sec_export", lang),
-                            t("export_csv_success", lang, count=len(files)),
-                            parent=root,
-                        )
-                    except Exception as exc:
-                        logger.error("CSV export from settings failed: %s", exc)
-                        messagebox.showerror(
-                            t("sec_export", lang),
-                            t("export_csv_fail", lang, error=str(exc)),
-                            parent=root,
-                        )
-
-                today = date.today()
-                show_date_range_picker_dialog_async(
-                    on_submit=on_submit,
-                    lang=lang,
-                    default_start=today.replace(day=1),
-                    default_end=today,
-                )
-
-            tk.Button(
-                export_frame,
-                text=t("export_csv_now", lang),
-                font=("Segoe UI", 8),
-                bg="#e0f2fe",
-                command=export_csv_from_settings,
-                state="normal" if db is not None else "disabled",
-            ).pack(anchor="w", pady=(6, 2))
-
             # Tab 4: Projects (optional tags on tracked time)
             tab_projects, tab_projects_outer = make_scrollable(notebook)
-            notebook.add(tab_projects_outer, text=t("tab_projects", lang))
 
             tk.Label(
                 tab_projects,
@@ -2488,7 +2377,6 @@ def show_settings_dialog_async(
                 fg="#6b7280",
             ).pack(anchor="w", padx=15, pady=(0, 8))
 
-            refresh_projects_list()
 
             # Save & Cancel Buttons
             bottom_frame = tk.Frame(root, bg="#f8f9fa")
@@ -2553,11 +2441,8 @@ def show_settings_dialog_async(
                     language=lang_var.get(),
                     holidays=current_holidays,
                     enable_end_of_day_notification=eod_var.get(),
-                    enable_meeting_reminder=meet_remind_var.get(),
-                    meeting_reminder_minutes=config.meeting_reminder_minutes,
                     enable_stretch_reminder=stretch_remind_var.get(),
                     stretch_reminder_minutes=config.stretch_reminder_minutes,
-                    enable_auto_weekly_export=auto_export_var.get(),
                     enable_auto_weekly_backup=auto_backup_var.get(),
                     enable_app_tracking=app_tracking_var.get(),
                     enable_retention_cleanup=getattr(config, "enable_retention_cleanup", True),
@@ -2566,16 +2451,8 @@ def show_settings_dialog_async(
                     active_check_interval_min=act_int,
                     update_source_path=update_entry.get().strip(),
                     backup_keep_count=backup_keep_val,
-                    overtime_prompt_timeout_seconds=_ot_timeout_value(),
                     enable_dashboard_server=getattr(config, "enable_dashboard_server", True),
-                    enable_smart_meeting_detection=getattr(
-                        config, "enable_smart_meeting_detection", True
-                    ),
-                    smart_meeting_cooldown_minutes=getattr(
-                        config, "smart_meeting_cooldown_minutes", 20
-                    ),
                     log_level=getattr(config, "log_level", "INFO"),
-                    csv_excel_safe=csv_excel_safe_var.get(),
                 )
 
                 updated_cfg.save()

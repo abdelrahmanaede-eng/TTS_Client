@@ -1,9 +1,4 @@
-"""System Tray interface for TimeTracker using pystray.
-
-Implements the comprehensive menu layout with daily/weekly/monthly progress,
-session toggles, past meeting entry, pause tracking, half-day mode,
-full visual settings dialog, dynamic status icons, tooltips, and notifications.
-"""
+"""TTS Server-controlled tracker tray, essential settings, and support actions."""
 
 from __future__ import annotations
 
@@ -16,7 +11,7 @@ import time
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Sequence
+from typing import Any, Callable
 
 from PIL import Image, ImageDraw
 import pystray
@@ -27,7 +22,7 @@ from time_tracker.core.config import APP_VERSION, Config, get_app_dir
 from time_tracker.core.database import Database
 from time_tracker.core.remote_capture import RemoteSegmentCollector
 from time_tracker.core.remote_eligibility import (
-    evaluate_autostart_eligibility,
+    evaluate_capture_eligibility,
     shift_window,
 )
 from time_tracker.core.remote_upload import RemoteUploader
@@ -35,11 +30,8 @@ from time_tracker.ui.dialogs import (
     bidi_text,
     dispatch_to_ui,
     show_about_dialog_async,
-    show_date_range_picker_dialog_async,
-    show_directory_picker_async,
     show_download_progress_dialog,
     show_info_dialog_async,
-    show_past_meeting_dialog_async,
     show_pause_dialog_async,
     show_settings_dialog_async,
     show_tracker_login_dialog_async,
@@ -48,7 +40,6 @@ from time_tracker.ui.dialogs import (
 )
 from time_tracker.localization.i18n import t
 from time_tracker.system.logging_setup import describe_exception, get_log_dir, open_log_folder, set_level
-from time_tracker.reporting.reporter import export_csv_bundle, export_pdf_report, export_report
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.system.updater import UpdateInfo, check_for_update, launch_installer
 from time_tracker.reporting.visualizer import open_dashboard
@@ -78,17 +69,14 @@ logger = logging.getLogger(__name__)
 
 SERVER_SESSION_FALLBACK_POLL_SECONDS = 15
 REMOTE_SYNC_INTERVAL_SECONDS = 30
-AUTOSTART_ELIGIBILITY_POLL_SECONDS = 60
-AUTOSTART_HELLO_REFRESH_SECONDS = 600
-AUTOSTART_AUTHORITY_MAX_AGE_SECONDS = 150
+ELIGIBILITY_POLL_SECONDS = 60
+HELLO_REFRESH_SECONDS = 600
+SERVER_AUTHORITY_MAX_AGE_SECONDS = 150
 
 ICON_COLOR_MAP = {
     "Active": ("icon_active.png", "#28a745"),
     "Idle": ("icon_idle.png", "#ffc107"),
-    "In Meeting": ("icon_meeting.png", "#dc3545"),
-    "In Break": ("icon_idle.png", "#ffc107"),
     "Paused": ("icon_paused.png", "#dc3545"),
-    "Overtime": ("icon_overtime.png", "#007bff"),
     "Error": ("icon_error.png", "#343a40"),
 }
 
@@ -160,8 +148,8 @@ class TrayApp:
         self._last_eligibility_reason: str | None = None
         self._remote_sync_stop_event = threading.Event()
         self._remote_sync_thread: threading.Thread | None = None
-        self._autostart_watch_stop_event = threading.Event()
-        self._autostart_watch_thread: threading.Thread | None = None
+        self._eligibility_watch_stop_event = threading.Event()
+        self._eligibility_watch_thread: threading.Thread | None = None
         self._remote_collector = RemoteSegmentCollector(
             db, grace_seconds=int(getattr(config, "grace_period_seconds", 180) or 180)
         )
@@ -169,7 +157,7 @@ class TrayApp:
             RemoteUploader(db, api_client) if api_client is not None else None
         )
         self.tracker.set_launch_mode(self.launch_mode)
-        self.tracker.set_autostart_eligible(self.launch_mode != "autostart")
+        self.tracker.set_server_eligible(False)
         self.tracker.set_server_tracking_enabled(False)
         self._server_state_lock = threading.RLock()
         self._server_snapshot: TrackerHelloData | None = None
@@ -258,10 +246,8 @@ class TrayApp:
 
         if metrics:
             worked = metrics.worked_formatted
-            overtime = metrics.overtime_formatted
         else:
             worked = "0h 00m"
-            overtime = "0h 00m"
 
         status_key = f"status_{status.lower().replace(' ', '_')}"
         localized_status = t(status_key, lang)
@@ -272,7 +258,6 @@ class TrayApp:
             status=localized_status,
             worked=worked,
             target=target_h,
-            overtime=overtime,
         )
 
     def _server_retry_enabled(self) -> bool:
@@ -346,7 +331,6 @@ class TrayApp:
         metrics = self.tracker.today_metrics
         target_h = int(metrics.target_hours) if metrics else int(self.config.daily_target_hours)
         worked_text = metrics.worked_formatted if metrics else "0h 00m"
-        overtime_text = metrics.overtime_formatted if metrics else "0h 00m"
         lang = self.config.language
 
         # RTL: wrap Latin/number runs with LRM so mixed labels such as
@@ -359,89 +343,15 @@ class TrayApp:
         label_today = mt("menu_today_worked", worked=worked_text, target=target_h)
         label_week = mt("menu_this_week", summary=self.tracker.week_summary_formatted)
         label_month = mt("menu_this_month", summary=self.tracker.month_summary_formatted)
-        label_meetings = mt("menu_meetings", time=metrics.meeting_formatted if metrics else "0h 00m")
-        label_breaks = mt("menu_breaks", time=metrics.break_formatted if metrics else "0h 00m")
-        label_overtime = mt("menu_overtime", time=overtime_text)
         label_top_app = mt("menu_top_app", app=self.tracker.top_app_formatted)
 
-        meeting_action_text = mt("action_end_meeting") if self.tracker.is_meeting_active() else mt("action_start_meeting")
-        break_action_text = mt("action_end_break") if self.tracker.is_break_active() else mt("action_start_break")
-        overtime_action_text = mt("action_end_overtime") if self.tracker.is_overtime_active() else mt("action_start_overtime")
         pause_action_text = mt("action_resume_tracking") if self.tracker.is_paused() else mt("action_pause_tracking")
-        half_day_hours = f"{self.tracker.half_day_target_hours:g}"
-        half_day_action_text = (
-            mt("action_half_day_on", hours=half_day_hours)
-            if self.tracker.is_half_day_today
-            else mt("action_half_day_off", hours=half_day_hours)
-        )
 
-        # Submenu: Export Report
-        export_submenu = Menu(
-            MenuItem(mt("action_export_pdf_report", lang), lambda icon, item: self._export_official_pdf_report()),
-            MenuItem(mt("export_today", lang), lambda icon, item: self._export_range("today")),
-            MenuItem(mt("export_7days", lang), lambda icon, item: self._export_range("7days")),
-            MenuItem(mt("export_month", lang), lambda icon, item: self._export_range("month")),
-            MenuItem(mt("export_custom", lang), lambda icon, item: self._export_custom_range()),
-        )
-
-        # Submenu: Export CSV (daily summary + sessions + app usage + projects)
-        csv_submenu = Menu(
-            MenuItem(mt("export_this_week", lang), lambda icon, item: self._export_csv_range("week")),
-            MenuItem(mt("export_month", lang), lambda icon, item: self._export_csv_range("month")),
-            MenuItem(mt("export_custom", lang), lambda icon, item: self._export_csv_custom_range()),
-            MenuItem(mt("action_export_to_folder", lang), lambda icon, item: self._export_csv_to_folder()),
-        )
-
-        # Submenu: current project (attribution of tracked time)
-        try:
-            projects = self.db.list_projects()
-        except Exception:
-            projects = []
-        current_project = self.tracker.current_project_id
-        remote_project_locked = self.tracker.remote_work_session_active
-        project_items = [
-            MenuItem(
-                mt("menu_project_none"),
-                lambda icon, item: self._select_project(None),
-                checked=lambda item: self.tracker.current_project_id is None,
-                radio=True,
-                enabled=not remote_project_locked,
-            )
-        ]
-        def _make_project_action(p_id: int):
-            return lambda icon, item: self._select_project(p_id)
-
-        def _make_project_checked(p_id: int):
-            return lambda item: self.tracker.current_project_id == p_id
-
-        for project in projects:
-            pid = int(project["id"])
-            project_items.append(
-                MenuItem(
-                    bidi_text(str(project["name"]), lang),
-                    _make_project_action(pid),
-                    checked=_make_project_checked(pid),
-                    radio=True,
-                    enabled=not remote_project_locked,
-                )
-            )
-
-        current_label = self.tracker.current_project_name or mt("menu_project_none")
-        project_submenu = Menu(
-            MenuItem(mt("menu_current_project", lang, project=current_label), None, enabled=False),
-            Menu.SEPARATOR,
-            *project_items,
-        )
-
-        # The seven read-only progress rows live in one submenu so the actions
-        # stay visible on small screens (audit UX item).
+        # Keep the read-only local summary compact beside the Server controls.
         summary_submenu = Menu(
             MenuItem(label_today, None, enabled=False),
             MenuItem(label_week, None, enabled=False),
             MenuItem(label_month, None, enabled=False),
-            MenuItem(label_meetings, None, enabled=False),
-            MenuItem(label_breaks, None, enabled=False),
-            MenuItem(label_overtime, None, enabled=False),
             MenuItem(label_top_app, None, enabled=False),
         )
 
@@ -452,20 +362,10 @@ class TrayApp:
             MenuItem(mt("menu_summary_group", lang), summary_submenu),
             # Separator
             Menu.SEPARATOR,
-            # 2. Main Live Actions
-            MenuItem(meeting_action_text, lambda icon, item: self._toggle_meeting()),
-            MenuItem(break_action_text, lambda icon, item: self._toggle_break()),
-            MenuItem(overtime_action_text, lambda icon, item: self._toggle_overtime()),
-            MenuItem(mt("action_add_past_meeting", lang), lambda icon, item: self._add_past_meeting()),
+            # 2. Essential local control
             MenuItem(pause_action_text, lambda icon, item: self._toggle_pause()),
-            MenuItem(half_day_action_text, lambda icon, item: self._toggle_half_day()),
-            # Separator
-            Menu.SEPARATOR,
             # 3. Reports & Utilities
-            MenuItem(bidi_text(f"{t('menu_local_project', lang)}: {current_label}", lang), project_submenu),
             MenuItem(mt("action_dashboard", lang), lambda icon, item: self._open_dashboard()),
-            MenuItem(mt("action_export_report", lang), export_submenu),
-            MenuItem(mt("export_csv_menu", lang), csv_submenu),
             MenuItem(mt("action_open_data_folder", lang), lambda icon, item: self._open_data_folder()),
             MenuItem(mt("action_open_logs", lang), lambda icon, item: self._open_log_folder()),
             MenuItem(mt("action_diagnostics", lang), lambda icon, item: self._create_diagnostics()),
@@ -556,7 +456,7 @@ class TrayApp:
                 self._server_snapshot = replace(self._server_snapshot, session=session)
         self._sync_remote_work_snapshot(session, "signalr")
         self._on_server_state_change()
-        self._evaluate_autostart_eligibility()
+        self._evaluate_capture_eligibility()
 
     def _sync_remote_work_snapshot(
         self,
@@ -590,7 +490,7 @@ class TrayApp:
                     self._remote_collector.discard(str(session.attendance_id))
                 except Exception as exc:
                     logger.warning("Could not discard prohibited Remote Work evidence: %s", exc)
-            self._evaluate_autostart_eligibility()
+            self._evaluate_capture_eligibility()
             return
 
         try:
@@ -607,7 +507,7 @@ class TrayApp:
             # Close Segments for the finished session without waiting for the timer.
             self._had_active_remote_session = False
             self._request_remote_flush()
-        self._evaluate_autostart_eligibility()
+        self._evaluate_capture_eligibility()
 
     def _on_signalr_day_final(self, payload: dict[str, Any]) -> None:
         """Reload the authoritative timeline after the Server finalizes a day."""
@@ -675,21 +575,21 @@ class TrayApp:
             return self._official_day_timelines.get(work_date.isoformat())
 
     # ------------------------------------------------------------------
-    # Autostart eligibility (contract 3.2)
+    # Server capture eligibility (contract 3.2)
     # ------------------------------------------------------------------
-    def _refresh_autostart_authority(self) -> None:
+    def _refresh_capture_authority(self) -> None:
         api_client = self.api_client
         if api_client is None:
             with self._server_state_lock:
                 self._attendance_state = None
                 self._attendance_state_status = "not_connected"
                 self._attendance_state_received_monotonic = None
-            self._evaluate_autostart_eligibility()
+            self._evaluate_capture_eligibility()
             return
         try:
             state = api_client.get_attendance_state()
         except TrackerReauthenticationRequired as exc:
-            logger.warning("Autostart eligibility requires sign-in again: %s", exc.code)
+            logger.warning("Capture eligibility requires sign-in again: %s", exc.code)
             with self._server_state_lock:
                 self._attendance_state = None
                 self._attendance_state_status = "reauth_required"
@@ -711,12 +611,10 @@ class TrayApp:
                 self._attendance_state = state
                 self._attendance_state_status = "ready"
                 self._attendance_state_received_monotonic = time.monotonic()
-        self._evaluate_autostart_eligibility()
+        self._evaluate_capture_eligibility()
 
-    def _evaluate_autostart_eligibility(self) -> None:
-        """Recompute the OR of shift, active clock-in, and overtime window."""
-        if self.launch_mode != "autostart":
-            return
+    def _evaluate_capture_eligibility(self) -> None:
+        """Recompute Server authorization for either launch mode."""
         with self._server_state_lock:
             snapshot = self._server_snapshot
             load_state = self._server_load_state
@@ -729,16 +627,16 @@ class TrayApp:
             snapshot is not None
             and load_state == "ready"
             and hello_received is not None
-            and now_monotonic - hello_received <= AUTOSTART_HELLO_REFRESH_SECONDS * 1.5
+            and now_monotonic - hello_received <= HELLO_REFRESH_SECONDS * 1.5
         )
         attendance_is_authoritative = (
             attendance_state is not None
             and attendance_status == "ready"
             and attendance_received is not None
-            and now_monotonic - attendance_received <= AUTOSTART_AUTHORITY_MAX_AGE_SECONDS
+            and now_monotonic - attendance_received <= SERVER_AUTHORITY_MAX_AGE_SECONDS
         )
         start, end = shift_window(snapshot.shift) if hello_is_authoritative and snapshot else (None, None)
-        result = evaluate_autostart_eligibility(
+        result = evaluate_capture_eligibility(
             datetime.now(timezone.utc),
             shift_start_utc=start,
             shift_end_utc=end,
@@ -752,9 +650,9 @@ class TrayApp:
                 attendance_state.overtime_request_id if attendance_is_authoritative and attendance_state else None
             ),
         )
-        if result.eligible != self.tracker.autostart_eligible or result.reason != self._last_eligibility_reason:
+        if result.eligible != self.tracker.server_eligible or result.reason != self._last_eligibility_reason:
             logger.info(
-                "Autostart eligibility: eligible=%s reason=%s (shift=%s attendance=%s overtime=%s)",
+                "Server capture eligibility: eligible=%s reason=%s (shift=%s attendance=%s overtime=%s)",
                 result.eligible,
                 result.reason,
                 result.shift_active,
@@ -762,35 +660,33 @@ class TrayApp:
                 result.overtime_active,
             )
             self._last_eligibility_reason = result.reason
-        self.tracker.set_autostart_eligible(result.eligible)
+        self.tracker.set_server_eligible(result.eligible)
 
-    def _start_autostart_watch(self) -> None:
-        if self.launch_mode != "autostart":
-            return
+    def _start_eligibility_watch(self) -> None:
         with self._server_state_lock:
-            if self._autostart_watch_thread is not None and self._autostart_watch_thread.is_alive():
+            if self._eligibility_watch_thread is not None and self._eligibility_watch_thread.is_alive():
                 return
-            self._autostart_watch_stop_event.clear()
-            self._autostart_watch_thread = threading.Thread(
-                target=self._autostart_watch_worker,
-                name="AutostartEligibilityWatch",
+            self._eligibility_watch_stop_event.clear()
+            self._eligibility_watch_thread = threading.Thread(
+                target=self._eligibility_watch_worker,
+                name="ServerEligibilityWatch",
                 daemon=True,
             )
-            self._autostart_watch_thread.start()
+            self._eligibility_watch_thread.start()
 
-    def _autostart_watch_worker(self) -> None:
-        """Refresh authoritative attendance/overtime state and evaluate the gate."""
+    def _eligibility_watch_worker(self) -> None:
+        """Refresh authoritative shift, attendance, and overtime state."""
         last_hello = 0.0
-        while not self._autostart_watch_stop_event.is_set():
-            self._refresh_autostart_authority()
+        while not self._eligibility_watch_stop_event.is_set():
+            self._refresh_capture_authority()
             if self.api_client is not None:
-                if time.monotonic() - last_hello >= AUTOSTART_HELLO_REFRESH_SECONDS:
+                if time.monotonic() - last_hello >= HELLO_REFRESH_SECONDS:
                     with self._server_state_lock:
                         can_refresh = not self._server_request_in_progress
                     if can_refresh:
                         last_hello = time.monotonic()
                         self._start_server_request(load_hello=True)
-            if self._autostart_watch_stop_event.wait(AUTOSTART_ELIGIBILITY_POLL_SECONDS):
+            if self._eligibility_watch_stop_event.wait(ELIGIBILITY_POLL_SECONDS):
                 break
 
     # ------------------------------------------------------------------
@@ -970,7 +866,7 @@ class TrayApp:
             with self._server_state_lock:
                 self._server_request_in_progress = False
             self._on_server_state_change()
-            self._evaluate_autostart_eligibility()
+            self._evaluate_capture_eligibility()
 
     def _retry_server_session(self) -> None:
         with self._server_state_lock:
@@ -1096,33 +992,6 @@ class TrayApp:
             except Exception as exc:
                 logger.warning("Notification error: %s", exc)
 
-    def _toggle_meeting(self) -> None:
-        self.tracker.toggle_meeting()
-        self._on_tracker_state_change()
-
-    def _toggle_break(self) -> None:
-        self.tracker.toggle_break()
-        self._on_tracker_state_change()
-
-    def _toggle_overtime(self) -> None:
-        self.tracker.toggle_overtime()
-        self._on_tracker_state_change()
-
-    def _add_past_meeting(self) -> None:
-        def on_submit(
-            d_str: str,
-            s_str: str,
-            e_str: str,
-            note: str,
-            as_ot: bool,
-            reason: str,
-        ) -> None:
-            if not d_str or not s_str or not e_str:
-                return  # Tk-unavailable fallback (BUG-05)
-            self.tracker.add_past_meeting(d_str, s_str, e_str, note, as_ot, reason)
-
-        show_past_meeting_dialog_async(on_submit, lang=self.config.language)
-
     def _toggle_pause(self) -> None:
         if self.tracker.is_paused():
             self.tracker.toggle_pause()
@@ -1136,10 +1005,6 @@ class TrayApp:
 
             show_pause_dialog_async(on_selected, lang=self.config.language)
 
-    def _toggle_half_day(self) -> None:
-        self.tracker.toggle_half_day()
-        self._on_tracker_state_change()
-
     def _open_settings(self) -> None:
         def on_save(new_config: Config) -> None:
             self.config = new_config
@@ -1150,34 +1015,11 @@ class TrayApp:
             # Update autostart registry key if changed
             set_autostart(new_config.autostart_enabled)
 
-            # The selected project may have been archived in the Projects tab.
-            current = self.tracker.current_project_id
-            if current is not None:
-                project = self.db.get_project(current)
-                if not project or int(project.get("archived") or 0) == 1:
-                    self.tracker.set_current_project(None)
-
             self._on_tracker_state_change()
             if self._icon:
                 self._icon.notify(t("notif_settings_saved", new_config.language), "BUSSMA_TTS")
 
         show_settings_dialog_async(self.config, on_save, db=self.db)
-
-    def _select_project(self, project_id: int | None) -> None:
-        """Attribute following active time to the chosen project."""
-        if self.tracker.remote_work_session_active:
-            return
-        try:
-            self.tracker.set_current_project(project_id)
-            name = self.tracker.current_project_name or t("menu_project_none", self.config.language)
-            if self._icon:
-                self._icon.notify(
-                    t("menu_current_project", self.config.language, project=name),
-                    "BUSSMA_TTS",
-                )
-        except Exception as exc:
-            logger.error("Could not change current project: %s", exc)
-        self._on_tracker_state_change()
 
     def _open_dashboard(self) -> None:
         try:
@@ -1188,207 +1030,6 @@ class TrayApp:
             logger.error("Error opening dashboard: %s", exc)
             if self._icon:
                 self._icon.notify(f"Could not open dashboard: {exc}", "BUSSMA_TTS")
-
-    def _warn_if_documents_synced(self) -> None:
-        """Show the one-time cloud-sync warning for the export folder (D6)."""
-        try:
-            if self.db.get_setting("documents_sync_warning_shown") == "1":
-                return
-            from time_tracker.reporting.reporter import documents_folder_is_cloud_synced
-
-            if not documents_folder_is_cloud_synced():
-                return
-            self.db.set_setting("documents_sync_warning_shown", "1")
-            if self._icon:
-                self._icon.notify(
-                    t("notif_documents_sync", self.config.language),
-                    t("app_short", self.config.language),
-                )
-        except Exception as exc:
-            logger.warning("Could not evaluate the Documents sync warning: %s", exc)
-
-    def _export_csv_to_folder(self) -> None:
-        """Export the CSV bundle to a folder the user picks (D6)."""
-        today = date.today()
-        lang = self.config.language
-
-        def on_range(start_d: date, end_d: date) -> None:
-            def on_folder(folder) -> None:
-                if folder is None:
-                    return  # Tk-unavailable fallback (BUG-05)
-
-                # BUG-07: keep the heavy export off both the pystray loop and
-                # the Tk UI thread that invoked this callback.
-                def worker() -> None:
-                    try:
-                        files = export_csv_bundle(
-                            self.db, self.config, start_d, end_d,
-                            open_folder=False, output_dir=folder,
-                            excel_safe=getattr(self.config, "csv_excel_safe", True),
-                        )
-                        if self._icon:
-                            self._icon.notify(
-                                t("export_folder_success", lang, folder=str(folder), count=len(files)),
-                                t("app_short", lang),
-                            )
-                    except Exception as exc:
-                        logger.error("CSV export to folder failed: %s", exc)
-                        if self._icon:
-                            self._icon.notify(t("export_csv_fail", lang, error=str(exc)), t("app_short", lang))
-
-                threading.Thread(target=worker, name="CsvFolderExportWorker", daemon=True).start()
-
-            show_directory_picker_async(on_folder, lang=lang)
-
-        show_date_range_picker_dialog_async(
-            on_submit=on_range,
-            lang=lang,
-            default_start=today.replace(day=1),
-            default_end=today,
-        )
-
-    def _export_official_pdf_report(self, start_d: date | None = None, end_d: date | None = None) -> None:
-        """Export official HR timesheet PDF report with Bussma seal with customizable date range."""
-        if start_d is not None and end_d is not None:
-            self._do_custom_pdf_export(start_d, end_d)
-            return
-
-        today = date.today()
-        month_start = today.replace(day=1)
-        lang = self.config.language
-        show_date_range_picker_dialog_async(
-            on_submit=self._do_custom_pdf_export,
-            lang=lang,
-            default_start=month_start,
-            default_end=today,
-            title=t("custom_pdf_export_title", lang),
-            button_text=t("custom_pdf_export_btn", lang),
-            icon="📄",
-        )
-
-    def _do_custom_pdf_export(self, start_d: date, end_d: date) -> None:
-        # BUG-07: run the (potentially 45s) export off the tray message loop.
-        def _run() -> None:
-            lang = self.config.language
-            self._warn_if_documents_synced()
-            try:
-                today = date.today()
-                half_days = {today} if self.tracker.is_half_day_today else None
-                out_file = export_pdf_report(
-                    self.db,
-                    self.config,
-                    start_d,
-                    end_d,
-                    open_folder=True,
-                    half_day_dates=half_days,
-                )
-                if self._icon:
-                    self._icon.notify(
-                        t("notif_pdf_export_success", lang, filename=out_file.name),
-                        "BUSSMA_TTS",
-                    )
-            except Exception as exc:
-                logger.error("Official PDF Export error: %s", exc, exc_info=True)
-                if self._icon:
-                    self._icon.notify(t("notif_export_fail", lang, error=str(exc)), "BUSSMA_TTS")
-
-        threading.Thread(target=_run, name="PdfExportWorker", daemon=True).start()
-
-    def _export_range(self, range_key: str) -> None:
-        # BUG-07: run the export off the tray message loop.
-        def _run() -> None:
-            today = date.today()
-            lang = self.config.language
-            self._warn_if_documents_synced()
-            if range_key == "today":
-                start_d, end_d = today, today
-            elif range_key == "7days":
-                start_d, end_d = today - timedelta(days=6), today
-            elif range_key == "month":
-                start_d, end_d = today.replace(day=1), today
-            else:
-                start_d, end_d = today, today
-
-            try:
-                half_days = {today} if self.tracker.is_half_day_today else None
-                out_file = export_report(self.db, self.config, start_d, end_d, open_folder=True, half_day_dates=half_days)
-                if self._icon:
-                    self._icon.notify(t("notif_export_success", lang, filename=out_file.name), "BUSSMA_TTS")
-            except Exception as exc:
-                logger.error("Export error: %s", exc)
-                if self._icon:
-                    self._icon.notify(t("notif_export_fail", lang, error=str(exc)), "BUSSMA_TTS")
-
-        threading.Thread(target=_run, name="ExcelExportWorker", daemon=True).start()
-
-    def _export_custom_range(self) -> None:
-        today = date.today()
-        month_start = today.replace(day=1)
-        show_date_range_picker_dialog_async(
-            on_submit=self._do_custom_export,
-            lang=self.config.language,
-            default_start=month_start,
-            default_end=today,
-        )
-
-    def _do_custom_export(self, start_d: date, end_d: date) -> None:
-        # BUG-07: run the export off the tray message loop.
-        def _run() -> None:
-            lang = self.config.language
-            try:
-                today = date.today()
-                half_days = {today} if (self.tracker.is_half_day_today and start_d <= today <= end_d) else None
-                out_file = export_report(self.db, self.config, start_d, end_d, open_folder=True, half_day_dates=half_days)
-                if self._icon:
-                    self._icon.notify(t("notif_export_success", lang, filename=out_file.name), "BUSSMA_TTS")
-            except Exception as exc:
-                logger.error("Export error: %s", exc)
-                if self._icon:
-                    self._icon.notify(t("notif_export_fail", lang, error=str(exc)), "BUSSMA_TTS")
-
-        threading.Thread(target=_run, name="CustomExcelExportWorker", daemon=True).start()
-
-    def _do_csv_export(self, start_d: date, end_d: date) -> None:
-        # BUG-07: run the export off the tray message loop.
-        def _run() -> None:
-            lang = self.config.language
-            self._warn_if_documents_synced()
-            try:
-                today = date.today()
-                half_days = {today} if (self.tracker.is_half_day_today and start_d <= today <= end_d) else None
-                files = export_csv_bundle(
-                    self.db, self.config, start_d, end_d,
-                    open_folder=True, half_day_dates=half_days,
-                    excel_safe=getattr(self.config, "csv_excel_safe", True),
-                )
-                if self._icon:
-                    self._icon.notify(t("export_csv_success", lang, count=len(files)), "BUSSMA_TTS")
-            except Exception as exc:
-                logger.error("CSV Export error: %s", exc)
-                if self._icon:
-                    self._icon.notify(t("export_csv_fail", lang, error=str(exc)), "BUSSMA_TTS")
-
-        threading.Thread(target=_run, name="CsvExportWorker", daemon=True).start()
-
-    def _export_csv_range(self, range_key: str) -> None:
-        today = date.today()
-        if range_key == "week":
-            start_d = today - timedelta(days=today.weekday())
-            end_d = today
-        elif range_key == "month":
-            start_d, end_d = today.replace(day=1), today
-        else:
-            start_d, end_d = today, today
-        self._do_csv_export(start_d, end_d)
-
-    def _export_csv_custom_range(self) -> None:
-        today = date.today()
-        show_date_range_picker_dialog_async(
-            on_submit=self._do_csv_export,
-            lang=self.config.language,
-            default_start=today.replace(day=1),
-            default_end=today,
-        )
 
     def _check_update_manual(self) -> None:
         """Triggered when the user clicks 'Check for Updates' in tray menu."""
@@ -1498,7 +1139,6 @@ class TrayApp:
             extra: dict[str, object] = {}
             try:
                 extra["current_status"] = self.tracker.current_status
-                extra["current_project"] = self.tracker.current_project_name or ""
                 extra["database"] = str(self.db.db_path)
             except Exception:
                 logger.debug("Could not collect tracker state for diagnostics", exc_info=True)
@@ -1645,7 +1285,7 @@ class TrayApp:
         self._hook_icon_menu_events()
 
         logger.info("TrayApp starting event loop.")
-        self._start_autostart_watch()
+        self._start_eligibility_watch()
         self._start_remote_sync()
         if self.api_client is not None:
             self._start_server_request(load_hello=True)
@@ -1654,6 +1294,6 @@ class TrayApp:
         finally:
             self._server_poll_stop_event.set()
             self._remote_sync_stop_event.set()
-            self._autostart_watch_stop_event.set()
+            self._eligibility_watch_stop_event.set()
             if self.signalr_client is not None:
                 self.signalr_client.stop()
