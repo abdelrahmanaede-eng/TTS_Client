@@ -1,0 +1,165 @@
+"""Autostart eligibility rules for the hidden/background watcher.
+
+Approved behavior (REMOTE_WORK_INTEGRATION_CONTRACT.md, section 3.2): after a
+Windows autostart launch the Desktop may capture activity only while at least
+one authoritative Server condition is true:
+
+1. the employee is inside a scheduled Server work shift;
+2. the employee has an active Mobile attendance/clock-in session;
+3. a Mobile overtime request covers the current time and is ``pending`` or
+   ``approved``.
+
+This module is pure: it never reads local activity or local configuration and
+never invents Server values. Every input comes from the Server state supplied
+by the caller (``Hello.shift``, the current session, and overtime requests).
+A rejected/cancelled/expired request simply does not qualify, so automatic
+tracking stops on the next evaluation without any local reinterpretation.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Iterable, Sequence
+
+SHIFT_REASON = "shift"
+ATTENDANCE_REASON = "attendance"
+OVERTIME_REASON = "overtime"
+
+#: Only these Server states authorize activity inside the requested interval.
+OVERTIME_QUALIFYING_STATES = frozenset({"pending", "approved"})
+
+
+def as_utc(value: datetime | None) -> datetime | None:
+    """Return an aware UTC datetime, or ``None`` for missing/naive values.
+
+    Naive values are never interpreted (contract section 7): an unknown zone is
+    unknown, not UTC.
+    """
+    if not isinstance(value, datetime):
+        return None
+    if value.tzinfo is None or value.utcoffset() is None:
+        return None
+    return value.astimezone(timezone.utc)
+
+
+def parse_utc(value: object) -> datetime | None:
+    """Parse an ISO-8601 Server timestamp; ``None`` when it is unusable."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return as_utc(parsed)
+
+
+@dataclass(frozen=True)
+class OvertimeRequest:
+    """One Server overtime request with its requested interval and state."""
+
+    request_id: str
+    start_utc: datetime
+    end_utc: datetime
+    status: str
+
+    @property
+    def normalized_status(self) -> str:
+        return str(self.status or "").strip().casefold()
+
+    @property
+    def qualifies(self) -> bool:
+        return self.normalized_status in OVERTIME_QUALIFYING_STATES
+
+    def covers(self, now_utc: datetime) -> bool:
+        start = as_utc(self.start_utc)
+        end = as_utc(self.end_utc)
+        now = as_utc(now_utc)
+        if start is None or end is None or now is None:
+            return False
+        return start <= now < end
+
+
+@dataclass(frozen=True)
+class Eligibility:
+    """Outcome of one eligibility evaluation."""
+
+    eligible: bool
+    reason: str | None
+    shift_active: bool = False
+    attendance_active: bool = False
+    overtime_active: bool = False
+    overtime_request_id: str | None = None
+
+
+def shift_window(shift: object | None) -> tuple[datetime | None, datetime | None]:
+    """Return ``(startUtc, endUtc)`` from a Server shift DTO, if usable.
+
+    A day off or a shift without both UTC bounds cannot authorize tracking.
+    """
+    if shift is None:
+        return None, None
+    if bool(getattr(shift, "is_day_off", False)):
+        return None, None
+    start = parse_utc(getattr(shift, "start_utc", None))
+    end = parse_utc(getattr(shift, "end_utc", None))
+    if start is None or end is None or end <= start:
+        return None, None
+    return start, end
+
+
+def evaluate_autostart_eligibility(
+    now_utc: datetime,
+    *,
+    shift_start_utc: datetime | None = None,
+    shift_end_utc: datetime | None = None,
+    attendance_active: bool = False,
+    server_overtime_active: bool = False,
+    server_overtime_request_id: str | None = None,
+    overtime_requests: Iterable[OvertimeRequest] | Sequence[OvertimeRequest] = (),
+) -> Eligibility:
+    """Evaluate the OR of the three approved authoritative conditions."""
+    now = as_utc(now_utc)
+    if now is None:
+        return Eligibility(eligible=False, reason=None)
+
+    start = as_utc(shift_start_utc)
+    end = as_utc(shift_end_utc)
+    shift_active = bool(start is not None and end is not None and start <= now < end)
+
+    attendance = bool(attendance_active)
+
+    overtime_active = bool(server_overtime_active)
+    overtime_request_id: str | None = (
+        str(server_overtime_request_id) if server_overtime_active and server_overtime_request_id else None
+    )
+    for request in overtime_requests or ():
+        if overtime_active:
+            break
+        if not isinstance(request, OvertimeRequest):
+            continue
+        if request.qualifies and request.covers(now):
+            overtime_active = True
+            overtime_request_id = request.request_id
+            break
+
+    if shift_active:
+        reason: str | None = SHIFT_REASON
+    elif attendance:
+        reason = ATTENDANCE_REASON
+    elif overtime_active:
+        reason = OVERTIME_REASON
+    else:
+        reason = None
+
+    return Eligibility(
+        eligible=bool(shift_active or attendance or overtime_active),
+        reason=reason,
+        shift_active=shift_active,
+        attendance_active=attendance,
+        overtime_active=overtime_active,
+        overtime_request_id=overtime_request_id,
+    )

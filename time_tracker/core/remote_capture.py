@@ -1,0 +1,223 @@
+"""Durable Remote Work Segment collection (approved Phase 1 behavior).
+
+The collector turns the existing local activity evidence into immutable
+application Segments for the *active Server Remote Work session only*:
+
+- it reads events that already carry the authoritative ``remote_attendance_id``;
+- it never attributes local activity to a Server project itself;
+- it persists each Segment with a stable UUID and queues it in the Outbox in
+  the same logical step, so a crash cannot lose it;
+- it advances a persisted cursor so a restart never duplicates a Segment.
+
+When the authoritative session has ``trackerAllowed == false`` nothing is
+collected for it and :meth:`discard` removes everything already held for that
+attendance session (contract Appendix C.1).
+"""
+
+from __future__ import annotations
+
+import logging
+import uuid
+from datetime import datetime, timezone
+from typing import Any
+
+from time_tracker.core.database import Database
+from time_tracker.core.remote_segments import RemoteActivitySegment, build_continuous_remote_segments
+
+logger = logging.getLogger(__name__)
+
+CURSOR_SETTING = "remote_segment_cursor_epoch"
+
+
+def epoch_from_utc(value: str | None) -> int | None:
+    """Convert an ISO-8601 UTC string to Unix seconds, tolerating bad input."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        return None
+    return int(parsed.astimezone(timezone.utc).timestamp())
+
+
+def attendance_id_value(raw: object) -> int | str:
+    """Return the Server ``attendanceId`` value without changing its identity."""
+    text = str(raw).strip()
+    if text.isdigit():
+        return int(text)
+    return text
+
+
+def segment_wire_payload(
+    *,
+    segment_id: str,
+    attendance_id: object,
+    application: str | None,
+    start_utc: str,
+    end_utc: str,
+) -> dict[str, Any]:
+    """Build the immutable wire payload for one Segment.
+
+    The client never sends a project ID: the Server derives the project from
+    the attendance session (contract Appendix B / C.2).
+    """
+    return {
+        "segmentId": segment_id,
+        "attendanceId": attendance_id_value(attendance_id),
+        "application": application,
+        "startedAtUtc": start_utc,
+        "endedAtUtc": end_utc,
+    }
+
+
+def split_segment_window(
+    start_epoch: int,
+    end_epoch: int,
+    window_start_epoch: int,
+    window_end_epoch: int,
+) -> tuple[int, int] | None:
+    """Clip a Segment to a session window; ``None`` when nothing remains.
+
+    Segments shorter than one second are invalid for the Server, so they are
+    dropped instead of uploaded.
+    """
+    start = max(int(start_epoch), int(window_start_epoch))
+    end = min(int(end_epoch), int(window_end_epoch))
+    if end - start < 1:
+        return None
+    return start, end
+
+
+class RemoteSegmentCollector:
+    """Incrementally collect Segments for the authoritative Remote Work session."""
+
+    def __init__(self, db: Database, *, grace_seconds: int = 180) -> None:
+        self.db = db
+        self.grace_seconds = max(1, int(grace_seconds))
+
+    def _cursor(self, fallback_epoch: int | None) -> int:
+        raw = self.db.get_setting(CURSOR_SETTING)
+        try:
+            cursor = int(raw) if raw not in (None, "") else 0
+        except (TypeError, ValueError):
+            cursor = 0
+        if fallback_epoch is not None and cursor < int(fallback_epoch):
+            return int(fallback_epoch)
+        return cursor
+
+    def _store_cursor(self, epoch: int) -> None:
+        self.db.set_setting(CURSOR_SETTING, str(int(epoch)))
+
+    def discard(self, attendance_id: str) -> int:
+        """Delete every held event/Segment for a prohibited session."""
+        removed = self.db.discard_remote_activity(str(attendance_id))
+        logger.info(
+            "Discarded %d Remote Work evidence row(s) for attendance %s (trackerAllowed=false).",
+            removed,
+            attendance_id,
+        )
+        return removed
+
+    def collect(self, now_epoch: int, session: dict[str, Any] | None) -> int:
+        """Persist and queue newly closed Segments for the active session.
+
+        Returns the number of Segments created. Collection is a no-op without an
+        active allowed session, so callers can run this on a timer.
+        """
+        if not session:
+            return 0
+        if not int(session.get("tracker_allowed") or 0):
+            return 0
+        attendance_id = session.get("attendance_id")
+        if attendance_id in (None, ""):
+            return 0
+        attendance_id = str(attendance_id)
+        check_in_epoch = epoch_from_utc(session.get("check_in_utc"))
+        cursor = self._cursor(check_in_epoch)
+        # Leave the trailing grace window open so a still-running Segment is
+        # not closed (and re-created with a new ID) on the next pass.
+        cutoff = int(now_epoch) - self.grace_seconds - 1
+        return self._ingest(cursor, cutoff, attendance_id, clip_tail=True)
+
+    def flush(self, now_epoch: int, attendance_id: str | None = None) -> int:
+        """Close everything up to ``now`` (session end, shutdown, logout)."""
+        cursor = self._cursor(None)
+        created = self._ingest(cursor, int(now_epoch), attendance_id, clip_tail=False)
+        return created
+
+    def _ingest(
+        self,
+        cursor: int,
+        cutoff: int,
+        attendance_id: str | None,
+        *,
+        clip_tail: bool,
+    ) -> int:
+        if cutoff < cursor:
+            return 0
+        end_exclusive = cutoff + 1
+        records = self.db.get_input_events_with_remote_details(cursor, end_exclusive)
+        if attendance_id is not None:
+            records = [record for record in records if record[4] == attendance_id]
+        else:
+            records = [record for record in records if record[4]]
+
+        if not records:
+            self._store_cursor(end_exclusive)
+            return 0
+
+        segments = build_continuous_remote_segments(records, grace_seconds=self.grace_seconds)
+        created = 0
+        last_index = len(segments) - 1
+        for index, segment in enumerate(segments):
+            clip_end = cutoff if (clip_tail and index == last_index and segment.end_epoch > cutoff) else None
+            if self._store_segment(segment, clip_end_epoch=clip_end):
+                created += 1
+        self._store_cursor(end_exclusive)
+        if created:
+            logger.info("Collected %d Remote Work Segment(s) into the upload Outbox.", created)
+        return created
+
+    def _store_segment(
+        self, segment: RemoteActivitySegment, *, clip_end_epoch: int | None = None
+    ) -> bool:
+        end_epoch = int(segment.end_epoch)
+        if clip_end_epoch is not None:
+            # Truncate the still-growing tail so back-to-back collection passes
+            # can never upload overlapping intervals with the same session.
+            end_epoch = max(int(segment.start_epoch) + 1, int(clip_end_epoch))
+        if end_epoch <= segment.start_epoch:
+            return False
+        end_utc = (
+            datetime.fromtimestamp(end_epoch, tz=timezone.utc)
+            .isoformat(timespec="milliseconds")
+            .replace("+00:00", "Z")
+        )
+        segment_id = str(uuid.uuid4())
+        payload = segment_wire_payload(
+            segment_id=segment_id,
+            attendance_id=segment.attendance_id,
+            application=segment.application,
+            start_utc=segment.start_utc,
+            end_utc=end_utc,
+        )
+        # Segment and Outbox row commit together, so a crash cannot leave
+        # evidence without its upload intent (or vice versa).
+        self.db.persist_remote_segment(
+            segment_id=segment_id,
+            attendance_id=segment.attendance_id,
+            project_id=segment.project_id,
+            project_name=segment.project_name,
+            application=segment.application,
+            start_utc=segment.start_utc,
+            end_utc=end_utc,
+            original_start_epoch=segment.start_epoch,
+            original_end_epoch=end_epoch,
+            payload=payload,
+        )
+        return True

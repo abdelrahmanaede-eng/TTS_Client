@@ -282,7 +282,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "consent_tracked_title": "✔ What is monitored:",
         "consent_tracked_body": "• Active keyboard/mouse duration (via standard system idle timer).\n• Foreground application name during active work (can be toggled in Settings).\n• Work sessions: Meetings, breaks, and overtime.",
         "consent_never_tracked_title": "✖ What is NEVER recorded or observed:",
-        "consent_never_tracked_body": "• NO keystroke logging or typed text.\n• NO screenshots or screen recording.\n• NO URLs, browser history, or window titles.\n• NO file contents or clipboard inspection.\n• To start the app, you sign in to ERP. Your company code, email, and password are sent over HTTPS only for authentication; the password is never saved. An encrypted device token is stored for this Windows account. Activity sync is not enabled yet.",
+        "consent_never_tracked_body": "• NO keystroke logging or typed text.\n• NO screenshots or screen recording.\n• NO URLs, browser history, or window titles.\n• NO file contents or clipboard inspection.\n• To start the app, you sign in to ERP. Your company code, email, and password are sent over HTTPS only for authentication; the password is never saved. An encrypted device token is stored for this Windows account. During an active Remote Work session the foreground application name and active intervals are synchronized to your company ERP, and only while the Server permits tracking for that project; when the Server prohibits it, that activity is neither collected nor sent.",
         "consent_agree_btn": "I Understand & Accept",
         "consent_exit_btn": "Exit Application",
 
@@ -586,7 +586,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "consent_tracked_title": "✔ ما يتم تسجيله بدقة:",
         "consent_tracked_body": "• فترات النشاط الفعلي (حركة الفأرة ولوحة المفاتيح عبر عداد خمول النظام).\n• اسم التطبيق النشط في المقدمة أثناء العمل فقط (يمكنك تعطيله من الإعدادات).\n• فترات العمل الإضافي، الاجتماعات، والاستراحات.",
         "consent_never_tracked_title": "✖ ما لا يتم تسجيله أو مراقبته مطلقاً:",
-        "consent_never_tracked_body": "• لا تسجيل لضغطات المفاتيح أو ما تكتبه إطلاقاً (No Keylogging).\n• لا التقاط للشاشة أو تسجيل الفيديو نهائياً (No Screenshots).\n• لا مراقبة لعناوين المواقع أو المتصفح أو عناوين النوافذ (No URLs/Titles).\n• لا فحص للملفات أو محتويات الحافظة Clipboard.\n• يلزم تسجيل الدخول إلى ERP لبدء البرنامج. يُرسل كود الشركة والبريد وكلمة المرور عبر HTTPS للتحقق فقط؛ ولا تُحفظ كلمة المرور. يُحفظ رمز الجهاز مشفراً لحساب Windows الحالي. مزامنة بيانات النشاط غير مفعّلة بعد.",
+        "consent_never_tracked_body": "• لا تسجيل لضغطات المفاتيح أو ما تكتبه إطلاقاً (No Keylogging).\n• لا التقاط للشاشة أو تسجيل الفيديو نهائياً (No Screenshots).\n• لا مراقبة لعناوين المواقع أو المتصفح أو عناوين النوافذ (No URLs/Titles).\n• لا فحص للملفات أو محتويات الحافظة Clipboard.\n• يلزم تسجيل الدخول إلى ERP لبدء البرنامج. يُرسل كود الشركة والبريد وكلمة المرور عبر HTTPS للتحقق فقط؛ ولا تُحفظ كلمة المرور. يُحفظ رمز الجهاز مشفراً لحساب Windows الحالي. وأثناء جلسة العمل عن بُعد النشطة يُرسَل اسم التطبيق النشط وفترات النشاط إلى نظام ERP الخاص بشركتك، وذلك فقط عندما يسمح السيرفر بالتتبع لهذا المشروع؛ وإذا منعه السيرفر فلا يتم جمع هذا النشاط ولا إرساله.",
         "consent_agree_btn": "أوافق وبدء التشغيل",
         "consent_exit_btn": "خروج من البرنامج",
 

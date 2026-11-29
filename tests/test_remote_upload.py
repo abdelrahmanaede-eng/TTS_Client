@@ -1,0 +1,249 @@
+"""Per-item acknowledgment handling for Remote Work uploads (Appendix C.2)."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from time_tracker.core.database import Database
+from time_tracker.core.remote_upload import RemoteUploader
+from time_tracker.system.tts_api import (
+    TrackerApiError,
+    TrackerEventBatchResult,
+    TrackerEventResult,
+    TrackerSegmentBatchResult,
+    TrackerSegmentResult,
+    TrackerWorkSession,
+)
+
+BASE = 1_764_000_000
+NOW = datetime.fromtimestamp(BASE + 150, tz=timezone.utc)
+
+
+def _iso(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _db(tmp_path: Path) -> Database:
+    return Database(tmp_path / "data.db")
+
+
+def _queue_segment(
+    db: Database,
+    *,
+    start: int = BASE,
+    end: int = BASE + 100,
+    attendance: str = "900",
+    application: str = "chrome.exe",
+) -> str:
+    segment_id = db.save_remote_activity_segment(
+        attendance_id=attendance,
+        project_id="25",
+        project_name="ERP Project",
+        application=application,
+        start_utc=_iso(start),
+        end_utc=_iso(end),
+        original_start_epoch=start,
+        original_end_epoch=end,
+    )
+    db.queue_remote_activity_segment(
+        segment_id=segment_id,
+        payload={
+            "segmentId": segment_id,
+            "attendanceId": int(attendance) if str(attendance).isdigit() else attendance,
+            "application": application,
+            "startedAtUtc": _iso(start),
+            "endedAtUtc": _iso(end),
+        },
+    )
+    return segment_id
+
+
+def _queue_event(db: Database, ts: int, app: str = "chrome.exe") -> None:
+    db.record_input_event(
+        ts,
+        app_name=app,
+        source="input",
+        remote_attendance_id="900",
+        remote_project_id="25",
+        remote_project_name="ERP Project",
+    )
+
+
+class FakeApi:
+    def __init__(
+        self,
+        *,
+        segment_results: list[TrackerSegmentResult] | None = None,
+        session: TrackerWorkSession | None = None,
+        segment_error: Exception | None = None,
+        event_results: list[TrackerEventResult] | None = None,
+        event_error: Exception | None = None,
+    ) -> None:
+        self.segment_results = segment_results or []
+        self.event_results = event_results or []
+        self.session = session
+        self.segment_error = segment_error
+        self.event_error = event_error
+        self.segment_calls: list[tuple[str, list[dict]]] = []
+        self.event_calls: list[tuple[str, list[dict]]] = []
+
+    def upload_activity_segments(self, batch_id: str, segments: list[dict]) -> TrackerSegmentBatchResult:
+        self.segment_calls.append((batch_id, segments))
+        if self.segment_error is not None:
+            raise self.segment_error
+        return TrackerSegmentBatchResult(batch_id=batch_id, results=tuple(self.segment_results), session=self.session)
+
+    def upload_events(self, batch_id: str, events: list[dict]) -> TrackerEventBatchResult:
+        self.event_calls.append((batch_id, events))
+        if self.event_error is not None:
+            raise self.event_error
+        return TrackerEventBatchResult(batch_id=batch_id, results=tuple(self.event_results))
+
+    def get_current_session(self) -> TrackerWorkSession | None:
+        return self.session
+
+
+def _uploader(db: Database, api: FakeApi) -> RemoteUploader:
+    return RemoteUploader(db, api, now_fn=lambda: NOW)
+
+
+def _result(segment_id: str, status: str, code: str | None = None) -> TrackerSegmentResult:
+    return TrackerSegmentResult(
+        segment_id=segment_id,
+        status=status,
+        attendance_id="900",
+        project_id="25",
+        code=code,
+    )
+
+
+def test_saved_and_unchanged_delete_the_local_copy(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    first = _queue_segment(db)
+    second = _queue_segment(db, start=BASE + 200, end=BASE + 300)
+    api = FakeApi(segment_results=[_result(first, "saved"), _result(second, "unchanged")])
+
+    assert _uploader(db, api).send_segments() == 2
+    assert db.get_due_remote_segment_outbox() == []
+    assert db.get_remote_segment(first) is None
+    assert db.get_remote_segment(second) is None
+    # The immutable payload is sent unchanged.
+    assert {payload["segmentId"] for payload in api.segment_calls[0][1]} == {first, second}
+
+
+def test_refused_is_final_and_not_retried(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    api = FakeApi(segment_results=[_result(segment_id, "refused", "tracker_not_allowed")])
+
+    assert _uploader(db, api).send_segments() == 1
+    assert db.get_remote_segment(segment_id) is None
+    assert db.get_due_remote_segment_outbox() == []
+
+
+def test_conflict_is_retained_for_support(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    api = FakeApi(segment_results=[_result(segment_id, "conflict", "segment_conflict")])
+
+    _uploader(db, api).send_segments()
+    stored = db.get_remote_segment(segment_id)
+    assert stored is not None
+    assert db.get_due_remote_segment_outbox() == []
+
+
+def test_outside_resplits_with_a_new_segment_id(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db, start=BASE, end=BASE + 100)
+    session = TrackerWorkSession(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        check_in_utc=_iso(BASE + 50),
+        is_open=True,
+        tracker_allowed=True,
+    )
+    api = FakeApi(segment_results=[_result(segment_id, "outside")], session=session)
+
+    assert _uploader(db, api).send_segments() == 1
+    assert db.get_remote_segment(segment_id) is None
+    rows = db.get_due_remote_segment_outbox()
+    assert len(rows) == 1
+    assert rows[0]["segment_id"] != segment_id
+    assert rows[0]["original_start_epoch"] == BASE + 50
+    assert rows[0]["original_end_epoch"] == BASE + 100
+
+
+def test_outside_without_a_matching_session_is_held_for_support(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    api = FakeApi(segment_results=[_result(segment_id, "outside")], session=None)
+
+    assert _uploader(db, api).send_segments() == 1
+    assert db.get_remote_segment(segment_id) is not None
+    assert db.get_due_remote_segment_outbox() == []
+
+
+def test_transient_failure_keeps_the_segment_for_a_later_retry(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    api = FakeApi(segment_error=TrackerApiError(None, "network_error", "offline"))
+
+    assert _uploader(db, api).send_segments() == 0
+    stored = db.get_remote_segment(segment_id)
+    assert stored is not None
+    # The retry window has not arrived yet, so the next cycle skips it.
+    assert db.get_due_remote_segment_outbox(now_utc=_iso(BASE + 151)) == []
+    # ... and it becomes due again after the backoff.
+    assert len(db.get_due_remote_segment_outbox(now_utc=_iso(BASE + 400))) == 1
+
+
+def test_missing_acknowledgment_is_retried_not_deleted(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    api = FakeApi(segment_results=[])
+
+    assert _uploader(db, api).send_segments() == 0
+    assert db.get_remote_segment(segment_id) is not None
+
+
+def test_events_are_deleted_only_after_a_final_answer(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _queue_event(db, BASE)
+    _queue_event(db, BASE + 5)
+    api = FakeApi(
+        event_results=[
+            TrackerEventResult(ts=BASE, status="saved", code=None),
+            TrackerEventResult(ts=BASE + 5, status="outside", code=None),
+        ]
+    )
+
+    assert _uploader(db, api).send_events() == 2
+    assert db.get_due_remote_event_outbox() == []
+
+
+def test_event_retry_uses_the_same_payload_bytes(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _queue_event(db, BASE)
+    failing = FakeApi(event_error=TrackerApiError(429, "rate_limited", "slow down"))
+    assert _uploader(db, failing).send_events() == 0
+    assert db.get_due_remote_event_outbox(now_utc=_iso(BASE + 151)) == []  # awaiting backoff
+
+    retrying = FakeApi(event_results=[TrackerEventResult(ts=BASE, status="saved", code=None)])
+    later = RemoteUploader(db, retrying, now_fn=lambda: NOW + timedelta(minutes=10))
+    assert later.send_events() == 1
+    assert failing.event_calls[0][1] == retrying.event_calls[0][1]
+
+
+def test_interrupted_uploads_return_to_the_retry_queue(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    _queue_event(db, BASE)
+    db.update_remote_segment_outbox_state(segment_id=segment_id, state="uploading")
+    db.update_remote_event_outbox_state(event_ts=BASE, state="uploading")
+
+    uploader = _uploader(db, FakeApi())
+    assert uploader.reset_stale() == 2
+    assert db.get_remote_segment(segment_id) is not None
+    assert len(db.get_due_remote_event_outbox()) == 1

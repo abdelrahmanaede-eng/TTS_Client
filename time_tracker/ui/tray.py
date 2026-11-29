@@ -12,10 +12,11 @@ import logging
 import os
 import sys
 import threading
+import time
 from dataclasses import replace
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable, Sequence
 
 from PIL import Image, ImageDraw
 import pystray
@@ -24,6 +25,12 @@ from pystray import Menu, MenuItem
 from time_tracker.system.autostart import is_autostart_enabled, set_autostart
 from time_tracker.core.config import APP_VERSION, Config, get_app_dir
 from time_tracker.core.database import Database
+from time_tracker.core.remote_capture import RemoteSegmentCollector
+from time_tracker.core.remote_eligibility import (
+    evaluate_autostart_eligibility,
+    shift_window,
+)
+from time_tracker.core.remote_upload import RemoteUploader
 from time_tracker.ui.dialogs import (
     bidi_text,
     dispatch_to_ui,
@@ -58,6 +65,8 @@ from time_tracker.system.tts_auth import (
 from time_tracker.system.tts_api import (
     TrackerApiClient,
     TrackerApiError,
+    TrackerAttendanceState,
+    TrackerDayTimeline,
     TrackerHelloData,
     TrackerReauthenticationRequired,
     TrackerServerSettings,
@@ -68,6 +77,10 @@ from time_tracker.system.tts_signalr import TrackerSignalRClient
 logger = logging.getLogger(__name__)
 
 SERVER_SESSION_FALLBACK_POLL_SECONDS = 15
+REMOTE_SYNC_INTERVAL_SECONDS = 30
+AUTOSTART_ELIGIBILITY_POLL_SECONDS = 60
+AUTOSTART_HELLO_REFRESH_SECONDS = 600
+AUTOSTART_AUTHORITY_MAX_AGE_SECONDS = 150
 
 ICON_COLOR_MAP = {
     "Active": ("icon_active.png", "#28a745"),
@@ -136,15 +149,36 @@ class TrayApp:
         tracker: ActivityTracker,
         auth_session: TrackerAuthSession | None = None,
         api_client: TrackerApiClient | None = None,
+        launch_mode: str = "manual",
     ) -> None:
         self.db = db
         self.config = config
         self.tracker = tracker
         self.auth_session = auth_session
         self.api_client = api_client
+        self.launch_mode = "autostart" if str(launch_mode).lower() == "autostart" else "manual"
+        self._last_eligibility_reason: str | None = None
+        self._remote_sync_stop_event = threading.Event()
+        self._remote_sync_thread: threading.Thread | None = None
+        self._autostart_watch_stop_event = threading.Event()
+        self._autostart_watch_thread: threading.Thread | None = None
+        self._remote_collector = RemoteSegmentCollector(
+            db, grace_seconds=int(getattr(config, "grace_period_seconds", 180) or 180)
+        )
+        self._remote_uploader = (
+            RemoteUploader(db, api_client) if api_client is not None else None
+        )
+        self.tracker.set_launch_mode(self.launch_mode)
+        self.tracker.set_autostart_eligible(self.launch_mode != "autostart")
+        self.tracker.set_server_tracking_enabled(False)
         self._server_state_lock = threading.RLock()
         self._server_snapshot: TrackerHelloData | None = None
         self._server_load_state = "loading" if api_client else "not_connected"
+        self._hello_received_monotonic: float | None = None
+        self._attendance_state: TrackerAttendanceState | None = None
+        self._attendance_state_status = "loading" if api_client else "not_connected"
+        self._attendance_state_received_monotonic: float | None = None
+        self._official_day_timelines: dict[str, TrackerDayTimeline] = {}
         self._server_request_in_progress = False
         self._signalr_status = "disconnected"
         self._menu_refresh_pending = False
@@ -160,6 +194,7 @@ class TrayApp:
                 on_settings_changed=self._on_signalr_settings_changed,
                 on_relogin_required=self._on_signalr_relogin_required,
                 on_status_changed=self._on_signalr_status_changed,
+                on_day_final=self._on_signalr_day_final,
             )
             if api_client is not None
             else None
@@ -175,7 +210,14 @@ class TrayApp:
             project_id=str(active_remote["project_id"]) if active_remote and active_remote.get("project_id") is not None else None,
             project_name=str(active_remote["project_name"]) if active_remote and active_remote.get("project_name") else None,
             active=active_remote is not None,
+            tracker_allowed=bool(int(active_remote.get("tracker_allowed") or 0)) if active_remote else True,
         )
+        self._had_active_remote_session = active_remote is not None
+        if active_remote is not None and not int(active_remote.get("tracker_allowed") or 0):
+            try:
+                self._remote_collector.discard(str(active_remote["attendance_id"]))
+            except Exception as exc:
+                logger.warning("Could not discard prohibited Remote Work evidence: %s", exc)
 
         self._icons: dict[str, Image.Image] = {}
         self._load_icons()
@@ -499,6 +541,10 @@ class TrayApp:
         with self._server_state_lock:
             self._server_snapshot = snapshot
             self._server_load_state = "ready"
+            self._hello_received_monotonic = time.monotonic()
+        self.tracker.set_server_tracking_enabled(
+            bool(snapshot.settings and snapshot.settings.tracking_enabled)
+        )
         self._sync_remote_work_snapshot(snapshot.session, "hello")
         self._on_server_state_change()
 
@@ -510,6 +556,7 @@ class TrayApp:
                 self._server_snapshot = replace(self._server_snapshot, session=session)
         self._sync_remote_work_snapshot(session, "signalr")
         self._on_server_state_change()
+        self._evaluate_autostart_eligibility()
 
     def _sync_remote_work_snapshot(
         self,
@@ -518,6 +565,7 @@ class TrayApp:
     ) -> None:
         """Persist and apply only server-provided Remote Work lifecycle state."""
         if session is not None and session.attendance_id and session.is_open:
+            self._had_active_remote_session = True
             try:
                 self.db.save_remote_work_session(
                     attendance_id=str(session.attendance_id),
@@ -535,7 +583,14 @@ class TrayApp:
                 project_id=session.project_id,
                 project_name=session.project_name,
                 active=True,
+                tracker_allowed=session.tracker_allowed,
             )
+            if not session.tracker_allowed:
+                try:
+                    self._remote_collector.discard(str(session.attendance_id))
+                except Exception as exc:
+                    logger.warning("Could not discard prohibited Remote Work evidence: %s", exc)
+            self._evaluate_autostart_eligibility()
             return
 
         try:
@@ -548,6 +603,262 @@ class TrayApp:
             project_name=None,
             active=False,
         )
+        if self._had_active_remote_session:
+            # Close Segments for the finished session without waiting for the timer.
+            self._had_active_remote_session = False
+            self._request_remote_flush()
+        self._evaluate_autostart_eligibility()
+
+    def _on_signalr_day_final(self, payload: dict[str, Any]) -> None:
+        """Reload the authoritative timeline after the Server finalizes a day."""
+        logger.info(
+            "Server finalized %s (finalAtUtc=%s, resultVersion=%s); refreshing its timeline.",
+            payload.get("workDate"),
+            payload.get("finalAtUtc"),
+            payload.get("resultVersion"),
+        )
+        if self.api_client is None:
+            return
+        threading.Thread(
+            target=self._refresh_finalized_day,
+            args=(payload,),
+            name="TrackerFinalizedDayRefresh",
+            daemon=True,
+        ).start()
+
+    def _refresh_finalized_day(self, payload: dict[str, Any]) -> None:
+        api_client = self.api_client
+        work_date_value = payload.get("workDate")
+        if api_client is None or not isinstance(work_date_value, str):
+            return
+        try:
+            work_date = date.fromisoformat(work_date_value)
+            timeline = api_client.get_tracker_timeline(work_date)
+            if timeline.work_date != work_date_value or timeline.is_final is not True:
+                raise TrackerApiError(
+                    200,
+                    "invalid_response",
+                    "The refreshed timeline did not confirm the requested finalized day.",
+                )
+            announced_version = payload.get("resultVersion")
+            if announced_version is not None and str(timeline.result_version) != str(announced_version):
+                logger.warning(
+                    "Timeline refresh for %s returned resultVersion=%s; DayFinal announced %s.",
+                    work_date_value,
+                    timeline.result_version,
+                    announced_version,
+                )
+                return
+            with self._server_state_lock:
+                self._official_day_timelines[work_date_value] = timeline
+            logger.info(
+                "Loaded official Tracker timeline for %s (finalAtUtc=%s, resultVersion=%s).",
+                work_date_value,
+                timeline.final_at_utc,
+                timeline.result_version,
+            )
+        except TrackerApiError as exc:
+            logger.warning(
+                "Could not refresh finalized Tracker day %s (%s): %s",
+                work_date_value,
+                exc.code,
+                exc.message,
+            )
+        except (ValueError, TypeError) as exc:
+            logger.warning("Ignoring invalid finalized day date %r: %s", work_date_value, exc)
+        except Exception:
+            logger.exception("Unexpected failure refreshing finalized Tracker day %s.", work_date_value)
+
+    def get_official_day_timeline(self, work_date: date) -> TrackerDayTimeline | None:
+        """Return the most recently fetched authoritative timeline for a date."""
+        with self._server_state_lock:
+            return self._official_day_timelines.get(work_date.isoformat())
+
+    # ------------------------------------------------------------------
+    # Autostart eligibility (contract 3.2)
+    # ------------------------------------------------------------------
+    def _refresh_autostart_authority(self) -> None:
+        api_client = self.api_client
+        if api_client is None:
+            with self._server_state_lock:
+                self._attendance_state = None
+                self._attendance_state_status = "not_connected"
+                self._attendance_state_received_monotonic = None
+            self._evaluate_autostart_eligibility()
+            return
+        try:
+            state = api_client.get_attendance_state()
+        except TrackerReauthenticationRequired as exc:
+            logger.warning("Autostart eligibility requires sign-in again: %s", exc.code)
+            with self._server_state_lock:
+                self._attendance_state = None
+                self._attendance_state_status = "reauth_required"
+                self._attendance_state_received_monotonic = None
+        except TrackerApiError as exc:
+            logger.warning("Could not refresh attendance/overtime eligibility (%s): %s", exc.code, exc.message)
+            with self._server_state_lock:
+                self._attendance_state = None
+                self._attendance_state_status = "error"
+                self._attendance_state_received_monotonic = None
+        except Exception:
+            logger.exception("Unexpected failure refreshing attendance/overtime eligibility.")
+            with self._server_state_lock:
+                self._attendance_state = None
+                self._attendance_state_status = "error"
+                self._attendance_state_received_monotonic = None
+        else:
+            with self._server_state_lock:
+                self._attendance_state = state
+                self._attendance_state_status = "ready"
+                self._attendance_state_received_monotonic = time.monotonic()
+        self._evaluate_autostart_eligibility()
+
+    def _evaluate_autostart_eligibility(self) -> None:
+        """Recompute the OR of shift, active clock-in, and overtime window."""
+        if self.launch_mode != "autostart":
+            return
+        with self._server_state_lock:
+            snapshot = self._server_snapshot
+            load_state = self._server_load_state
+            hello_received = self._hello_received_monotonic
+            attendance_state = self._attendance_state
+            attendance_status = self._attendance_state_status
+            attendance_received = self._attendance_state_received_monotonic
+        now_monotonic = time.monotonic()
+        hello_is_authoritative = (
+            snapshot is not None
+            and load_state == "ready"
+            and hello_received is not None
+            and now_monotonic - hello_received <= AUTOSTART_HELLO_REFRESH_SECONDS * 1.5
+        )
+        attendance_is_authoritative = (
+            attendance_state is not None
+            and attendance_status == "ready"
+            and attendance_received is not None
+            and now_monotonic - attendance_received <= AUTOSTART_AUTHORITY_MAX_AGE_SECONDS
+        )
+        start, end = shift_window(snapshot.shift) if hello_is_authoritative and snapshot else (None, None)
+        result = evaluate_autostart_eligibility(
+            datetime.now(timezone.utc),
+            shift_start_utc=start,
+            shift_end_utc=end,
+            attendance_active=(
+                attendance_state.attendance_active if attendance_is_authoritative and attendance_state else False
+            ),
+            server_overtime_active=(
+                attendance_state.can_clock_in_with_overtime if attendance_is_authoritative and attendance_state else False
+            ),
+            server_overtime_request_id=(
+                attendance_state.overtime_request_id if attendance_is_authoritative and attendance_state else None
+            ),
+        )
+        if result.eligible != self.tracker.autostart_eligible or result.reason != self._last_eligibility_reason:
+            logger.info(
+                "Autostart eligibility: eligible=%s reason=%s (shift=%s attendance=%s overtime=%s)",
+                result.eligible,
+                result.reason,
+                result.shift_active,
+                result.attendance_active,
+                result.overtime_active,
+            )
+            self._last_eligibility_reason = result.reason
+        self.tracker.set_autostart_eligible(result.eligible)
+
+    def _start_autostart_watch(self) -> None:
+        if self.launch_mode != "autostart":
+            return
+        with self._server_state_lock:
+            if self._autostart_watch_thread is not None and self._autostart_watch_thread.is_alive():
+                return
+            self._autostart_watch_stop_event.clear()
+            self._autostart_watch_thread = threading.Thread(
+                target=self._autostart_watch_worker,
+                name="AutostartEligibilityWatch",
+                daemon=True,
+            )
+            self._autostart_watch_thread.start()
+
+    def _autostart_watch_worker(self) -> None:
+        """Refresh authoritative attendance/overtime state and evaluate the gate."""
+        last_hello = 0.0
+        while not self._autostart_watch_stop_event.is_set():
+            self._refresh_autostart_authority()
+            if self.api_client is not None:
+                if time.monotonic() - last_hello >= AUTOSTART_HELLO_REFRESH_SECONDS:
+                    with self._server_state_lock:
+                        can_refresh = not self._server_request_in_progress
+                    if can_refresh:
+                        last_hello = time.monotonic()
+                        self._start_server_request(load_hello=True)
+            if self._autostart_watch_stop_event.wait(AUTOSTART_ELIGIBILITY_POLL_SECONDS):
+                break
+
+    # ------------------------------------------------------------------
+    # Remote Work Segments and durable upload
+    # ------------------------------------------------------------------
+    def _start_remote_sync(self) -> None:
+        if self._remote_uploader is None:
+            return
+        with self._server_state_lock:
+            if self._remote_sync_thread is not None and self._remote_sync_thread.is_alive():
+                return
+            self._remote_sync_stop_event.clear()
+            self._remote_sync_thread = threading.Thread(
+                target=self._remote_sync_worker,
+                name="RemoteWorkSync",
+                daemon=True,
+            )
+            self._remote_sync_thread.start()
+
+    def _remote_sync_worker(self) -> None:
+        assert self._remote_uploader is not None
+        self._remote_uploader.reset_stale()
+        while not self._remote_sync_stop_event.wait(REMOTE_SYNC_INTERVAL_SECONDS):
+            self._remote_sync_once()
+
+    def _remote_sync_once(self) -> None:
+        assert self._remote_uploader is not None
+        try:
+            with self._server_state_lock:
+                snapshot = self._server_snapshot
+                load_state = self._server_load_state
+            settings = snapshot.settings if snapshot else None
+            if load_state != "ready" or settings is None:
+                return
+            if settings.tracking_enabled:
+                session = self.db.get_active_remote_work_session()
+                now_epoch = int(time.time())
+                if session is not None:
+                    if self.tracker.capture_allowed and int(session.get("tracker_allowed") or 0):
+                        self._remote_collector.collect(now_epoch, session)
+                else:
+                    self._remote_collector.flush(now_epoch)
+            # Even with tracking disabled, drain already-held items so the
+            # Server can return its final tracking_disabled disposition.
+            self._remote_uploader.upload_pending()
+        except Exception as exc:
+            logger.warning("Remote Work synchronization cycle failed: %s", exc)
+
+    def _request_remote_flush(self) -> None:
+        if self._remote_uploader is None:
+            return
+        threading.Thread(
+            target=self._flush_remote_activity,
+            name="RemoteWorkFlush",
+            daemon=True,
+        ).start()
+
+    def _flush_remote_activity(self) -> None:
+        try:
+            with self._server_state_lock:
+                snapshot = self._server_snapshot
+                load_state = self._server_load_state
+            if self._remote_uploader is not None and load_state == "ready" and snapshot and snapshot.settings:
+                if snapshot.settings.tracking_enabled:
+                    self._remote_collector.flush(int(time.time()))
+                self._remote_uploader.upload_pending()
+        except Exception as exc:
+            logger.warning("Could not flush Remote Work Segments: %s", exc)
 
     def _on_signalr_settings_changed(self, settings: TrackerServerSettings) -> None:
         with self._server_state_lock:
@@ -555,6 +866,7 @@ class TrayApp:
                 self._server_snapshot = TrackerHelloData(None, settings, None, (), None)
             else:
                 self._server_snapshot = replace(self._server_snapshot, settings=settings)
+        self.tracker.set_server_tracking_enabled(settings.tracking_enabled)
 
     def _on_signalr_relogin_required(self, reason: str | None) -> None:
         logger.info("The TTS server requested device reauthentication: %s", reason or "no reason provided")
@@ -615,6 +927,7 @@ class TrayApp:
         api_client = self.api_client
         if api_client is None:
             return
+        loaded_hello = load_hello
         try:
             if load_hello:
                 snapshot = api_client.hello()
@@ -625,12 +938,18 @@ class TrayApp:
                     signalr_connected = self._signalr_status == "connected"
                 if snapshot is None:
                     snapshot = api_client.hello()
+                    loaded_hello = True
                 elif not signalr_connected:
                     snapshot = replace(snapshot, session=session)
             with self._server_state_lock:
                 if load_hello or self._signalr_status != "connected":
                     self._server_snapshot = snapshot
                 self._server_load_state = "ready"
+                if loaded_hello:
+                    self._hello_received_monotonic = time.monotonic()
+            self.tracker.set_server_tracking_enabled(
+                bool(snapshot.settings and snapshot.settings.tracking_enabled)
+            )
             self._sync_remote_work_snapshot(snapshot.session, "hello" if load_hello else "poll")
             if load_hello and self.signalr_client is not None:
                 self.signalr_client.start()
@@ -651,6 +970,7 @@ class TrayApp:
             with self._server_state_lock:
                 self._server_request_in_progress = False
             self._on_server_state_change()
+            self._evaluate_autostart_eligibility()
 
     def _retry_server_session(self) -> None:
         with self._server_state_lock:
@@ -1118,6 +1438,11 @@ class TrayApp:
 
     def _on_update_available(self, info: UpdateInfo, is_manual: bool = False) -> None:
         """Offer to run or download the newer installer."""
+        if self.launch_mode == "autostart" and not is_manual:
+            # A hidden watcher must not open a dialog just because Windows
+            # started it; the offer stays available from the tray menu.
+            logger.info("Autostart launch: deferring the update offer for version %s.", info.version)
+            return
         lang = self.config.language
         today_str = datetime.now().date().isoformat()
 
@@ -1320,11 +1645,15 @@ class TrayApp:
         self._hook_icon_menu_events()
 
         logger.info("TrayApp starting event loop.")
+        self._start_autostart_watch()
+        self._start_remote_sync()
         if self.api_client is not None:
             self._start_server_request(load_hello=True)
         try:
             self._icon.run()
         finally:
             self._server_poll_stop_event.set()
+            self._remote_sync_stop_event.set()
+            self._autostart_watch_stop_event.set()
             if self.signalr_client is not None:
                 self.signalr_client.stop()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+from datetime import date
 from urllib.error import HTTPError, URLError
 
 import pytest
@@ -109,6 +110,76 @@ def test_get_current_session_uses_documented_http_fallback(monkeypatch: pytest.M
     assert request.get_method() == "GET"
     assert request.data is None
     assert result is None
+
+
+def test_get_attendance_state_parses_active_clock_in_and_overtime(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+    response = {
+        "state": "CLOCKED_IN",
+        "attendanceId": 123,
+        "clockOutAtUtc": None,
+        "canClockInWithOvertime": True,
+        "overtimeRequestId": 456,
+        "evaluatedAtUtc": "2026-11-29T11:00:00Z",
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["request"] = request
+        return _Response(response)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    state = tts_api.TrackerApiClient(_session()).get_attendance_state()
+
+    request = captured["request"]
+    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/state"
+    assert request.get_method() == "GET"
+    assert state.attendance_active is True
+    assert state.can_clock_in_with_overtime is True
+    assert state.overtime_request_id == "456"
+
+
+def test_get_tracker_timeline_fetches_the_requested_day_and_parses_finality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+    response = {
+        "employeeId": "employee-1",
+        "date": "2026-11-28",
+        "rawDataAvailable": True,
+        "sessions": [],
+        "spans": [],
+        "apps": [],
+        "clientSessions": [],
+        "segments": [],
+        "isFinal": True,
+        "finalAtUtc": "2026-11-29T08:00:00Z",
+        "resultVersion": 7,
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["request"] = request
+        return _Response(response)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    timeline = tts_api.TrackerApiClient(_session()).get_tracker_timeline(date(2026, 11, 28))
+
+    request = captured["request"]
+    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/tracker/timeline?date=2026-11-28"
+    assert timeline.work_date == "2026-11-28"
+    assert timeline.is_final is True
+    assert timeline.result_version == 7
+
+
+def test_day_final_parser_requires_all_authoritative_fields() -> None:
+    payload = {
+        "workDate": "2026-11-28",
+        "finalAtUtc": "2026-11-29T08:00:00Z",
+        "resultVersion": 7,
+    }
+    assert tts_api.parse_day_final(payload)["resultVersion"] == 7
+
+    with pytest.raises(tts_api.TrackerApiError):
+        tts_api.parse_day_final({"workDate": "2026-11-28", "resultVersion": 7})
 
 
 def test_parse_utc_iso_normalizes_offset_and_rejects_naive_time() -> None:

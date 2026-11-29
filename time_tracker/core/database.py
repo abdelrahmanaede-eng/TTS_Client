@@ -27,7 +27,7 @@ T = TypeVar("T")
 
 # Schema version written to the schema_version table. Bump it whenever a
 # migration is added; migrations themselves stay idempotent.
-SCHEMA_VERSION = 8  # v8: Remote Work segments and durable upload Outbox
+SCHEMA_VERSION = 9  # v9: durable raw-event Outbox for Remote Work sessions
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -117,6 +117,21 @@ CREATE TABLE IF NOT EXISTS remote_segment_outbox (
     FOREIGN KEY(segment_id) REFERENCES remote_activity_segments(segment_id) ON DELETE RESTRICT
 );
 
+CREATE TABLE IF NOT EXISTS remote_event_outbox (
+    event_ts INTEGER PRIMARY KEY,
+    attendance_id TEXT NOT NULL,
+    batch_id TEXT,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending', 'uploading', 'synced', 'failed', 'terminal_outside', 'terminal_refused')),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at_utc TEXT,
+    last_attempt_at_utc TEXT,
+    last_error_code TEXT,
+    server_ack_status TEXT,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS daily_summary (
     date TEXT PRIMARY KEY,
     worked_sec INTEGER NOT NULL DEFAULT 0,
@@ -137,6 +152,7 @@ CREATE INDEX IF NOT EXISTS idx_events_ts ON input_events (ts);
 CREATE INDEX IF NOT EXISTS idx_remote_work_sessions_open ON remote_work_sessions (is_open, attendance_id);
 CREATE INDEX IF NOT EXISTS idx_remote_segments_attendance ON remote_activity_segments (attendance_id, start_utc);
 CREATE INDEX IF NOT EXISTS idx_remote_outbox_state ON remote_segment_outbox (state, next_attempt_at_utc);
+CREATE INDEX IF NOT EXISTS idx_remote_event_outbox_state ON remote_event_outbox (state, next_attempt_at_utc);
 -- PERF-06 day indexes are created in _init_db() after the column migrations,
 -- because legacy tables gain the columns later in this same function.
 """
@@ -488,8 +504,35 @@ class Database:
                     remote_project_name,
                 ),
             )
+            recorded = cursor.rowcount > 0
             self._bump_day_data_version(conn, self._day_from_ts(ts))
-            return cursor.rowcount > 0
+            if remote_attendance_id:
+                # Durable raw-event Outbox: the event keeps its exact instant and
+                # is retried with identical bytes until the Server answers.
+                now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                payload = json.dumps(
+                    {"ts": int(ts), "app": app_name or "Unknown", "source": source},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                )
+                cursor.execute(
+                    """
+                    INSERT INTO remote_event_outbox (
+                        event_ts, attendance_id, payload_json, state,
+                        attempt_count, created_at_utc, updated_at_utc
+                    )
+                    VALUES (?, ?, ?, 'pending', 0, ?, ?)
+                    ON CONFLICT(event_ts) DO UPDATE SET
+                        attendance_id = excluded.attendance_id,
+                        payload_json = excluded.payload_json,
+                        state = CASE WHEN remote_event_outbox.state = 'uploading'
+                                     THEN remote_event_outbox.state ELSE 'pending' END,
+                        next_attempt_at_utc = NULL,
+                        updated_at_utc = excluded.updated_at_utc
+                    """,
+                    (int(ts), str(remote_attendance_id), payload, now_utc, now_utc),
+                )
+            return recorded
 
         return self._execute_with_retry(op)
 
@@ -790,6 +833,65 @@ class Database:
 
         return self._execute_with_retry(op)
 
+    def persist_remote_segment(
+        self,
+        *,
+        segment_id: str,
+        attendance_id: str,
+        project_id: str | None,
+        project_name: str | None,
+        application: str | None,
+        start_utc: str,
+        end_utc: str,
+        original_start_epoch: int,
+        original_end_epoch: int,
+        payload: dict[str, Any],
+    ) -> str:
+        """Store a Segment and queue it in one transaction (no crash window)."""
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        outbox_id = str(uuid.uuid4())
+        payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
+
+        def op(conn: sqlite3.Connection) -> str:
+            conn.execute(
+                """
+                INSERT INTO remote_activity_segments (
+                    segment_id, attendance_id, project_id, project_name, application,
+                    start_utc, end_utc, original_start_epoch, original_end_epoch,
+                    payload_hash, created_at_utc, updated_at_utc
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                ON CONFLICT(segment_id) DO NOTHING
+                """,
+                (
+                    str(segment_id),
+                    str(attendance_id),
+                    project_id,
+                    project_name,
+                    application,
+                    start_utc,
+                    end_utc,
+                    int(original_start_epoch),
+                    int(original_end_epoch),
+                    now_utc,
+                    now_utc,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO remote_segment_outbox (
+                    outbox_id, segment_id, batch_id, payload_json, state,
+                    attempt_count, created_at_utc, updated_at_utc
+                )
+                VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?)
+                ON CONFLICT(segment_id) DO NOTHING
+                """,
+                (outbox_id, str(segment_id), payload_json, now_utc, now_utc),
+            )
+            return str(segment_id)
+
+        return self._execute_with_retry(op)
+
     def queue_remote_activity_segment(
         self,
         *,
@@ -854,6 +956,7 @@ class Database:
         error_message: str | None = None,
         server_ack_status: str | None = None,
         batch_id: str | None = None,
+        retry_after_utc: str | None = None,
     ) -> None:
         allowed = {
             "pending",
@@ -873,8 +976,11 @@ class Database:
                 """
                 UPDATE remote_segment_outbox
                 SET state = ?,
-                    attempt_count = CASE WHEN ? IN ('uploading', 'failed') THEN attempt_count + 1 ELSE attempt_count END,
-                    next_attempt_at_utc = CASE WHEN ? = 'failed' THEN next_attempt_at_utc ELSE NULL END,
+                    attempt_count = CASE WHEN ? = 'failed' THEN attempt_count + 1 ELSE attempt_count END,
+                    next_attempt_at_utc = COALESCE(
+                        ?,
+                        CASE WHEN ? = 'failed' THEN next_attempt_at_utc ELSE NULL END
+                    ),
                     last_attempt_at_utc = ?,
                     last_error_code = ?,
                     last_error_message = ?,
@@ -888,6 +994,7 @@ class Database:
                 (
                     state,
                     state,
+                    retry_after_utc,
                     state,
                     now_utc,
                     error_code,
@@ -902,6 +1009,192 @@ class Database:
             )
 
         self._execute_with_retry(op)
+
+    def get_due_remote_segment_outbox(
+        self, limit: int = 200, now_utc: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Return pending/failed Segments whose retry time has arrived."""
+        due_at = now_utc or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT o.*, s.attendance_id, s.project_id, s.project_name,
+                       s.application, s.start_utc, s.end_utc,
+                       s.original_start_epoch, s.original_end_epoch
+                FROM remote_segment_outbox o
+                JOIN remote_activity_segments s ON s.segment_id = o.segment_id
+                WHERE o.state IN ('pending', 'failed')
+                  AND (o.next_attempt_at_utc IS NULL OR o.next_attempt_at_utc <= ?)
+                ORDER BY o.created_at_utc ASC
+                LIMIT ?
+                """,
+                (due_at, int(limit)),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return self._execute_with_retry(op)
+
+    def get_remote_segment(self, segment_id: str) -> dict[str, Any] | None:
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                """
+                SELECT segment_id, attendance_id, project_id, project_name, application,
+                       start_utc, end_utc, original_start_epoch, original_end_epoch
+                FROM remote_activity_segments WHERE segment_id = ?
+                """,
+                (str(segment_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self._execute_with_retry(op)
+
+    def delete_remote_segment(self, segment_id: str) -> None:
+        """Remove a Segment and its Outbox row after a final Server answer."""
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM remote_segment_outbox WHERE segment_id = ?", (str(segment_id),))
+            conn.execute("DELETE FROM remote_activity_segments WHERE segment_id = ?", (str(segment_id),))
+
+        self._execute_with_retry(op)
+
+    def get_due_remote_event_outbox(
+        self, limit: int = 2000, now_utc: str | None = None
+    ) -> list[dict[str, Any]]:
+        due_at = now_utc or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            rows = conn.execute(
+                """
+                SELECT event_ts, attendance_id, batch_id, payload_json, state, attempt_count
+                FROM remote_event_outbox
+                WHERE state IN ('pending', 'failed')
+                  AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?)
+                ORDER BY event_ts ASC
+                LIMIT ?
+                """,
+                (due_at, int(limit)),
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return self._execute_with_retry(op)
+
+    def update_remote_event_outbox_state(
+        self,
+        *,
+        event_ts: int,
+        state: str,
+        error_code: str | None = None,
+        retry_after_utc: str | None = None,
+        server_ack_status: str | None = None,
+        batch_id: str | None = None,
+    ) -> None:
+        allowed = {
+            "pending",
+            "uploading",
+            "synced",
+            "failed",
+            "terminal_outside",
+            "terminal_refused",
+        }
+        if state not in allowed:
+            raise ValueError(f"Invalid Remote Work event Outbox state: {state}")
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                UPDATE remote_event_outbox
+                SET state = ?,
+                    attempt_count = CASE WHEN ? IN ('uploading', 'failed')
+                                         THEN attempt_count + 1 ELSE attempt_count END,
+                    next_attempt_at_utc = COALESCE(
+                        ?,
+                        CASE WHEN ? = 'failed' THEN next_attempt_at_utc ELSE NULL END
+                    ),
+                    last_attempt_at_utc = ?,
+                    last_error_code = ?,
+                    server_ack_status = COALESCE(?, server_ack_status),
+                    batch_id = COALESCE(?, batch_id),
+                    updated_at_utc = ?
+                WHERE event_ts = ?
+                """,
+                (
+                    state,
+                    state,
+                    retry_after_utc,
+                    state,
+                    now_utc,
+                    error_code,
+                    server_ack_status,
+                    batch_id,
+                    now_utc,
+                    int(event_ts),
+                ),
+            )
+
+        self._execute_with_retry(op)
+
+    def delete_remote_event_outbox(self, event_ts: int) -> None:
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute("DELETE FROM remote_event_outbox WHERE event_ts = ?", (int(event_ts),))
+
+        self._execute_with_retry(op)
+
+    def reset_stale_remote_uploads(self) -> int:
+        """Return crash-interrupted uploads to a retryable state (same IDs/bytes)."""
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.cursor()
+            cursor.execute(
+                "UPDATE remote_segment_outbox SET state = 'failed', updated_at_utc = ? WHERE state = 'uploading'",
+                (now_utc,),
+            )
+            segments = max(0, cursor.rowcount)
+            cursor.execute(
+                "UPDATE remote_event_outbox SET state = 'failed', updated_at_utc = ? WHERE state = 'uploading'",
+                (now_utc,),
+            )
+            return segments + max(0, cursor.rowcount)
+
+        return self._execute_with_retry(op)
+
+    def discard_remote_activity(
+        self,
+        attendance_id: str,
+    ) -> int:
+        """Discard local and queued activity held for a prohibited session."""
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.cursor()
+            removed = 0
+            cursor.execute("DELETE FROM remote_event_outbox WHERE attendance_id = ?", (str(attendance_id),))
+            removed += max(0, cursor.rowcount)
+            cursor.execute(
+                """
+                DELETE FROM remote_segment_outbox
+                WHERE segment_id IN (
+                    SELECT segment_id FROM remote_activity_segments WHERE attendance_id = ?
+                )
+                """,
+                (str(attendance_id),),
+            )
+            removed += max(0, cursor.rowcount)
+            cursor.execute("DELETE FROM remote_activity_segments WHERE attendance_id = ?", (str(attendance_id),))
+            removed += max(0, cursor.rowcount)
+            event_days = [
+                str(row["day"])
+                for row in conn.execute(
+                    "SELECT DISTINCT day FROM input_events WHERE remote_attendance_id = ? AND day IS NOT NULL",
+                    (str(attendance_id),),
+                ).fetchall()
+            ]
+            cursor.execute("DELETE FROM input_events WHERE remote_attendance_id = ?", (str(attendance_id),))
+            removed += max(0, cursor.rowcount)
+            for event_day in event_days:
+                self._bump_day_data_version(conn, event_day)
+            return removed
+
+        return self._execute_with_retry(op)
 
     # ---------------------------------------------------------
     # Sessions

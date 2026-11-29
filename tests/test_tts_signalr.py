@@ -161,6 +161,7 @@ def test_initial_connection_uses_hub_url_bearer_and_invokes_hello(
         "SessionChanged",
         "SettingsChanged",
         "ReloginRequired",
+        "DayFinal",
     }
     method, arguments = hub.invocations[0]
     assert method == "Hello"

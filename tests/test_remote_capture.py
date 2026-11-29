@@ -1,0 +1,164 @@
+"""Durable Remote Work Segment collection and trackerAllowed discard."""
+
+from __future__ import annotations
+
+import tempfile
+from datetime import datetime, timezone
+from pathlib import Path
+
+from time_tracker.core.config import Config
+from time_tracker.core.database import Database
+from time_tracker.core.remote_capture import RemoteSegmentCollector
+
+BASE = 1_764_000_000  # 2025-11-24T10:40:00Z
+
+
+def _iso(epoch: int) -> str:
+    return datetime.fromtimestamp(epoch, tz=timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _db(tmp_path: Path) -> Database:
+    return Database(tmp_path / "data.db")
+
+
+def _open_session(db: Database, *, allowed: bool = True, check_in: int = BASE) -> None:
+    db.save_remote_work_session(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        check_in_utc=_iso(check_in),
+        is_open=True,
+        tracker_allowed=allowed,
+        source="hello",
+    )
+
+
+def _record(db: Database, epoch: int, app: str = "chrome.exe") -> None:
+    db.record_input_event(
+        epoch,
+        app_name=app,
+        source="input",
+        remote_attendance_id="900",
+        remote_project_id="25",
+        remote_project_name="ERP Project",
+    )
+
+
+def test_collects_and_queues_segments_once(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db)
+    _record(db, BASE)
+    _record(db, BASE + 10)
+    _record(db, BASE + 20)
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180)
+    session = db.get_active_remote_work_session()
+    assert session is not None
+
+    assert collector.collect(BASE + 300, session) == 1
+    rows = db.get_due_remote_segment_outbox()
+    assert len(rows) == 1
+    assert rows[0]["application"] == "chrome.exe"
+    assert rows[0]["attendance_id"] == "900"
+
+    # The persisted cursor prevents a restart from duplicating the Segment.
+    assert collector.collect(BASE + 900, session) == 0
+    assert len(db.get_due_remote_segment_outbox()) == 1
+
+
+def test_application_change_creates_two_segments(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db)
+    _record(db, BASE, "chrome.exe")
+    _record(db, BASE + 10, "code.exe")
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180)
+    session = db.get_active_remote_work_session()
+    assert collector.collect(BASE + 600, session) == 2
+    apps = sorted(row["application"] for row in db.get_due_remote_segment_outbox())
+    assert apps == ["chrome.exe", "code.exe"]
+
+
+def test_successive_collection_passes_never_overlap(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db)
+    for offset in range(0, 301, 30):
+        _record(db, BASE + offset)
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180)
+    session = db.get_active_remote_work_session()
+    assert collector.collect(BASE + 400, session) == 1
+
+    _record(db, BASE + 250)
+    assert collector.collect(BASE + 700, session) == 1
+
+    rows = sorted(db.get_due_remote_segment_outbox(), key=lambda row: row["original_start_epoch"])
+    assert len(rows) == 2
+    assert rows[0]["original_end_epoch"] <= rows[1]["original_start_epoch"]
+
+
+def test_prohibited_session_collects_nothing(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db, allowed=False)
+    _record(db, BASE)
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180)
+    session = db.get_active_remote_work_session()
+    assert collector.collect(BASE + 600, session) == 0
+    assert db.get_due_remote_segment_outbox() == []
+
+
+def test_discard_removes_held_evidence_and_events_for_the_session(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db)
+    _record(db, BASE)
+    db.record_input_event(BASE + 1, app_name="local-only.exe")
+    collector = RemoteSegmentCollector(db, grace_seconds=180)
+    session = db.get_active_remote_work_session()
+    assert collector.collect(BASE + 600, session) == 1
+
+    removed = collector.discard("900")
+    assert removed >= 2
+    assert db.get_due_remote_segment_outbox() == []
+    assert db.get_due_remote_event_outbox() == []
+    # Only evidence attributed to the prohibited attendance is discarded.
+    details = db.get_input_events_with_remote_details(BASE, BASE + 2)
+    assert len(details) == 1
+    assert details[0][1] == "local-only.exe"
+    assert details[0][4] is None
+
+
+def test_raw_events_enter_the_durable_outbox(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db)
+    _record(db, BASE)
+    _record(db, BASE + 10)
+    rows = db.get_due_remote_event_outbox()
+    assert [row["event_ts"] for row in rows] == [BASE, BASE + 10]
+
+
+def test_closed_session_flush_uses_original_event_instants(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db)
+    _record(db, BASE)
+    _record(db, BASE + 10)
+    db.clear_active_remote_work_sessions(source="signalr")
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180)
+    assert collector.flush(BASE + 50, "900") == 1
+    rows = db.get_due_remote_segment_outbox()
+    assert rows[0]["original_start_epoch"] == BASE
+    assert rows[0]["original_end_epoch"] == BASE + 190
+
+
+def test_config_defaults_do_not_change_for_collection() -> None:
+    # Guard: the collector uses the existing local grace period only as a
+    # boundary heuristic; it never rewrites local settings.
+    config = Config()
+    assert config.grace_period_seconds == 180
+
+
+def test_temporary_directory_is_isolated() -> None:
+    with tempfile.TemporaryDirectory() as folder:
+        db = Database(Path(folder) / "data.db")
+        assert db.get_due_remote_segment_outbox() == []

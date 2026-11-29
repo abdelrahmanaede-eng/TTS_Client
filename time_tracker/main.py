@@ -13,7 +13,7 @@ import sys
 import threading
 from datetime import date
 
-from time_tracker.system.autostart import is_autostart_enabled
+from time_tracker.system.autostart import is_autostart_enabled, is_autostart_launch
 from time_tracker.core.config import Config, load_config
 from time_tracker.core.database import Database
 from time_tracker.system.logging_setup import (
@@ -129,7 +129,14 @@ def _tracker_auth_error_text(error: TrackerAuthError, lang: str) -> str:
     return error.message
 
 
-def _authenticate_tracker_at_startup(config: Config) -> TrackerAuthSession | None:
+def _authenticate_tracker_at_startup(
+    config: Config, *, interactive: bool = True
+) -> TrackerAuthSession | None:
+    """Refresh the saved device login, prompting only for a deliberate launch.
+
+    A Windows autostart launch must not open a window or a popup (contract 3.2),
+    so it either uses a valid saved login or exits quietly for the next logon.
+    """
     from time_tracker.ui.dialogs import show_tracker_login_dialog_async
 
     profile = load_profile()
@@ -139,10 +146,11 @@ def _authenticate_tracker_at_startup(config: Config) -> TrackerAuthSession | Non
             save_profile(profile)
         except TrackerCredentialStoreError as exc:
             logging.error("Could not initialize secure TTS credential storage: %s", exc)
-            notify_user(
-                t("tracker_login_title", config.language),
-                t("tracker_login_secure_storage_error", config.language),
-            )
+            if interactive:
+                notify_user(
+                    t("tracker_login_title", config.language),
+                    t("tracker_login_secure_storage_error", config.language),
+                )
             return None
 
     prompt_error: str | None = None
@@ -160,11 +168,16 @@ def _authenticate_tracker_at_startup(config: Config) -> TrackerAuthSession | Non
             logging.info("The saved TTS device login needs attention (HTTP %s, %s).", exc.status_code, exc.code)
         except TrackerCredentialStoreError as exc:
             logging.error("Could not update secure TTS credentials: %s", exc)
-            notify_user(
-                t("tracker_login_title", config.language),
-                t("tracker_login_secure_storage_error", config.language),
-            )
+            if interactive:
+                notify_user(
+                    t("tracker_login_title", config.language),
+                    t("tracker_login_secure_storage_error", config.language),
+                )
             return None
+
+    if not interactive:
+        logging.info("Autostart launch has no usable saved ERP login; exiting quietly.")
+        return None
 
     while True:
         result: dict[str, str] = {}
@@ -232,6 +245,7 @@ def main() -> None:
     # Logging first: everything below can then be diagnosed from the file, and
     # the banner captures the environment before any subsystem can fail.
     verbose = "--verbose" in sys.argv or "-v" in sys.argv
+    autostart_launch = is_autostart_launch()
     setup_logging(level="DEBUG" if verbose else "INFO")
     install_crash_handlers()
     log_startup_banner()
@@ -296,8 +310,12 @@ def main() -> None:
             sys.exit(1)
         logging.info("Database initialized at %s", db.db_path)
 
-        # Check First-Run Privacy Consent
+        # Check First-Run Privacy Consent. An autostart launch never shows a
+        # dialog: without recorded consent the hidden watcher simply does not run.
         if not db.get_setting("privacy_consent_accepted"):
+            if autostart_launch:
+                logging.info("Autostart launch without recorded privacy consent; exiting quietly.")
+                sys.exit(0)
             logging.info("First run detected: prompting user for privacy & activity consent.")
             from time_tracker.ui.dialogs import show_consent_dialog_async, stop_ui
             consent_granted = [False]
@@ -333,11 +351,16 @@ def main() -> None:
             db.set_setting("privacy_consent_accepted", "1")
             logging.info("Privacy consent accepted and recorded.")
 
-        auth_session = _authenticate_tracker_at_startup(config)
+        auth_session = _authenticate_tracker_at_startup(
+            config, interactive=not autostart_launch
+        )
         if auth_session is None:
             logging.info("No authenticated ERP session; exiting before tracker startup.")
             sys.exit(0)
-        check_config_integrity(db, config)
+        if not autostart_launch:
+            # The integrity confirmation is a modal window; an autostart launch
+            # must stay hidden and never prompt.
+            check_config_integrity(db, config)
 
         # Respect the autostart state actually configured on this machine: the
         # installer task and the Settings toggle are the sources of truth, so a
@@ -356,7 +379,14 @@ def main() -> None:
         # Callbacks must be attached before the tracker loop starts so the very
         # first tick can already notify about a local update / reminder.
         api_client = TrackerApiClient(auth_session)
-        tray_app = TrayApp(db, config, tracker, auth_session=auth_session, api_client=api_client)
+        tray_app = TrayApp(
+            db,
+            config,
+            tracker,
+            auth_session=auth_session,
+            api_client=api_client,
+            launch_mode="autostart" if autostart_launch else "manual",
+        )
         tracker.start()
 
         # Item 1a: backfill/refresh daily_summary in the background so the tray

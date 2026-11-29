@@ -18,13 +18,16 @@ logger = logging.getLogger(__name__)
 
 RUN_KEY_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 APP_NAME = "TimeTracker"
+#: Marks a Windows logon launch so the app can stay a hidden watcher instead of
+#: behaving like a deliberate user launch (contract section 3.2).
+AUTOSTART_FLAG = "--autostart"
 
 
 def get_launch_command() -> str:
     """Return the executable command line for autostart."""
     if getattr(sys, "frozen", False):
         # Compiled executable
-        return f'"{sys.executable}"'
+        return f'"{sys.executable}" {AUTOSTART_FLAG}'
 
     # Development python script: prefer pythonw.exe if available to avoid console window
     python_exe = sys.executable
@@ -32,7 +35,13 @@ def get_launch_command() -> str:
     exe_to_use = str(pythonw_exe) if pythonw_exe.exists() else python_exe
 
     main_script = get_app_root() / "main.py"
-    return f'"{exe_to_use}" "{main_script.resolve()}"'
+    return f'"{exe_to_use}" "{main_script.resolve()}" {AUTOSTART_FLAG}'
+
+
+def is_autostart_launch(argv: list[str] | None = None) -> bool:
+    """Return True when this process was started by the Windows autostart entry."""
+    args = sys.argv if argv is None else argv
+    return AUTOSTART_FLAG in args
 
 
 def is_autostart_enabled() -> bool:

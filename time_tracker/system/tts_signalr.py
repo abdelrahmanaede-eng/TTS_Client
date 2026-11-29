@@ -21,6 +21,7 @@ from time_tracker.system.tts_api import (
     TrackerWorkSession,
     local_time_zone_id,
     parse_hello,
+    parse_day_final,
     parse_session,
     parse_settings,
 )
@@ -31,6 +32,7 @@ HUB_PATH = "/hubs/tracker"
 SESSION_CHANGED = "SessionChanged"
 SETTINGS_CHANGED = "SettingsChanged"
 RELOGIN_REQUIRED = "ReloginRequired"
+DAY_FINAL = "DayFinal"
 RECONNECT_DELAYS_SECONDS = (1, 3, 5, 10, 15)
 HELLO_TIMEOUT_SECONDS = 15
 STABLE_CONNECTION_SECONDS = 60
@@ -64,6 +66,7 @@ class TrackerSignalRClient:
         on_settings_changed: Callable[[TrackerServerSettings], None],
         on_relogin_required: Callable[[str | None], None],
         on_status_changed: Callable[[str], None],
+        on_day_final: Callable[[dict[str, Any]], None] | None = None,
         connection_factory: ConnectionFactory | None = None,
         hello_timeout: int = HELLO_TIMEOUT_SECONDS,
         reconnect_delays: tuple[int, ...] = RECONNECT_DELAYS_SECONDS,
@@ -74,6 +77,7 @@ class TrackerSignalRClient:
         self._on_settings_changed = on_settings_changed
         self._on_relogin_required = on_relogin_required
         self._on_status_changed = on_status_changed
+        self._on_day_final = on_day_final
         self._connection_factory = connection_factory or self._build_connection
         self._hello_timeout = hello_timeout
         self._reconnect_delays = reconnect_delays
@@ -154,6 +158,22 @@ class TrackerSignalRClient:
             self._on_settings_changed(settings)
         except Exception:
             logger.exception("Could not apply a TTS SettingsChanged update.")
+
+    def handle_day_final(self, arguments: Any) -> None:
+        """Validate and forward the Server's finality notification."""
+        try:
+            value = _single_argument(arguments, DAY_FINAL)
+            payload = parse_day_final(value)
+        except TrackerApiError as exc:
+            logger.warning("Ignoring invalid DayFinal payload: %s", exc.message)
+            return
+        handler = self._on_day_final
+        if handler is None:
+            return
+        try:
+            handler(payload)
+        except Exception:
+            logger.exception("Could not apply a TTS DayFinal update.")
 
     def handle_relogin_required(self, arguments: Any) -> None:
         try:
@@ -316,6 +336,7 @@ class TrackerSignalRClient:
         connection.on(SESSION_CHANGED, self.handle_session_changed)
         connection.on(SETTINGS_CHANGED, self.handle_settings_changed)
         connection.on(RELOGIN_REQUIRED, self.handle_relogin_required)
+        connection.on(DAY_FINAL, self.handle_day_final)
         connection.on_close(self._closed_event.set)
         connection.on_error(self._on_hub_error)
         self._set_status("connecting")

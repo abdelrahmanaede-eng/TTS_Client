@@ -6,7 +6,7 @@ import json
 import logging
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from typing import Any, Callable, Literal, overload
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
@@ -89,6 +89,30 @@ class TrackerServerSettings:
 
 
 @dataclass(frozen=True)
+class TrackerAttendanceState:
+    state: str
+    attendance_id: str | None
+    clock_out_at_utc: str | None
+    can_clock_in_with_overtime: bool
+    overtime_request_id: str | None
+    evaluated_at_utc: str | None
+
+    @property
+    def attendance_active(self) -> bool:
+        return self.attendance_id is not None and self.clock_out_at_utc is None
+
+
+@dataclass(frozen=True)
+class TrackerDayTimeline:
+    employee_id: str
+    work_date: str
+    is_final: bool | None
+    final_at_utc: str | None
+    result_version: int | str | None
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class TrackerShift:
     date: str | None
     start: str | None
@@ -113,6 +137,43 @@ class TrackerHelloData:
     shift: TrackerShift | None
     holidays: tuple[TrackerHoliday, ...]
     server_time_utc: str | None
+    # Optional finality metadata (contract Appendix C.5). The Server contract
+    # defines these on Hello/timeline/dashboard responses; when they are absent
+    # the Desktop simply keeps its current local behavior.
+    is_final: bool | None = None
+    final_at_utc: str | None = None
+    result_version: int | str | None = None
+
+
+@dataclass(frozen=True)
+class TrackerSegmentResult:
+    segment_id: str
+    status: str
+    attendance_id: str | None
+    project_id: str | None
+    code: str | None
+
+
+@dataclass(frozen=True)
+class TrackerSegmentBatchResult:
+    batch_id: str
+    results: tuple[TrackerSegmentResult, ...]
+    session: TrackerWorkSession | None = None
+    server_time_utc: str | None = None
+
+
+@dataclass(frozen=True)
+class TrackerEventResult:
+    ts: int
+    status: str
+    code: str | None
+
+
+@dataclass(frozen=True)
+class TrackerEventBatchResult:
+    batch_id: str
+    results: tuple[TrackerEventResult, ...]
+    server_time_utc: str | None = None
 
 
 def local_time_zone_id() -> str:
@@ -171,11 +232,44 @@ class TrackerApiClient:
         payload = self._authorized_request("GET", "/api/Attendance/tracker/current")
         return parse_session(payload)
 
+    def get_attendance_state(self) -> TrackerAttendanceState:
+        payload = self._authorized_request("GET", "/api/Attendance/state")
+        return parse_attendance_state(payload)
+
+    def get_tracker_timeline(self, work_date: date) -> TrackerDayTimeline:
+        if not isinstance(work_date, date) or isinstance(work_date, datetime):
+            raise TypeError("work_date must be a date.")
+        payload = self._authorized_request(
+            "GET",
+            f"/api/Attendance/tracker/timeline?date={work_date.isoformat()}",
+        )
+        return parse_tracker_timeline(payload)
+
+    def upload_activity_segments(
+        self, batch_id: str, segments: list[dict[str, Any]]
+    ) -> TrackerSegmentBatchResult:
+        """Upload Remote Work Segments (approved HTTP transport, Appendix B/C)."""
+        payload = self._authorized_request(
+            "POST",
+            "/api/Attendance/tracker/activity-segments",
+            {"batchId": str(batch_id), "segments": list(segments)},
+        )
+        return parse_segment_batch_result(payload)
+
+    def upload_events(self, batch_id: str, events: list[dict[str, Any]]) -> TrackerEventBatchResult:
+        """Upload raw input events (Unix seconds) to the legacy endpoint."""
+        payload = self._authorized_request(
+            "POST",
+            "/api/Attendance/tracker/events",
+            {"batchId": str(batch_id), "events": list(events)},
+        )
+        return parse_event_batch_result(payload)
+
     def _authorized_request(
         self,
         method: str,
         route: str,
-        payload: dict[str, str] | None = None,
+        payload: dict[str, Any] | None = None,
     ) -> Any:
         session = self.session
         try:
@@ -250,7 +344,7 @@ class TrackerApiClient:
         self,
         method: str,
         route: str,
-        payload: dict[str, str] | None,
+        payload: dict[str, Any] | None,
         session: TrackerAuthSession,
     ) -> Any:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
@@ -311,6 +405,9 @@ def parse_hello(payload: Any) -> TrackerHelloData:
         shift=_parse_shift(data["shift"]),
         holidays=holidays,
         server_time_utc=server_time,
+        is_final=_optional_bool(data.get("isFinal")),
+        final_at_utc=_optional_utc(data.get("finalAtUtc"), "Hello response finalAtUtc"),
+        result_version=_optional_scalar(data.get("resultVersion")),
     )
 
 
@@ -347,6 +444,145 @@ def parse_settings(value: Any) -> TrackerServerSettings | None:
         idle_threshold_seconds=_required_int(data, "idleThresholdSeconds"),
         presence_check_minutes=_required_int(data, "presenceCheckMinutes"),
     )
+
+
+def parse_attendance_state(payload: Any) -> TrackerAttendanceState:
+    data = _require_object(payload, "Attendance state response")
+    state = _required_string(data, "state")
+    attendance_id = _required_id(data, "attendanceId")
+    clock_out_at = _required_string(data, "clockOutAtUtc", nullable=True)
+    parsed_clock_out = parse_utc_iso(clock_out_at, "Attendance state clockOutAtUtc")
+    if parsed_clock_out is not None:
+        clock_out_at = _format_utc_iso(parsed_clock_out)
+    evaluated_at = _optional_utc(data.get("evaluatedAtUtc"), "Attendance state evaluatedAtUtc")
+    return TrackerAttendanceState(
+        state=state,
+        attendance_id=attendance_id,
+        clock_out_at_utc=clock_out_at,
+        can_clock_in_with_overtime=_required_bool(data, "canClockInWithOvertime"),
+        overtime_request_id=_required_id(data, "overtimeRequestId"),
+        evaluated_at_utc=evaluated_at,
+    )
+
+
+def parse_tracker_timeline(payload: Any) -> TrackerDayTimeline:
+    data = _require_object(payload, "Tracker timeline response")
+    employee_id = _required_string(data, "employeeId")
+    work_date = _required_string(data, "date")
+    try:
+        parsed_date = date.fromisoformat(work_date)
+    except ValueError as exc:
+        raise _invalid_response("Tracker timeline date must be YYYY-MM-DD.") from exc
+    if parsed_date.isoformat() != work_date:
+        raise _invalid_response("Tracker timeline date must be YYYY-MM-DD.")
+    return TrackerDayTimeline(
+        employee_id=employee_id,
+        work_date=work_date,
+        is_final=_optional_bool(data.get("isFinal")),
+        final_at_utc=_optional_utc(data.get("finalAtUtc"), "Tracker timeline finalAtUtc"),
+        result_version=_optional_scalar(data.get("resultVersion")),
+        payload=data,
+    )
+
+
+def parse_day_final(payload: Any) -> dict[str, Any]:
+    data = _require_object(payload, "DayFinal payload")
+    work_date = _required_string(data, "workDate")
+    try:
+        parsed_date = date.fromisoformat(work_date)
+    except ValueError as exc:
+        raise _invalid_response("DayFinal workDate must be YYYY-MM-DD.") from exc
+    if parsed_date.isoformat() != work_date:
+        raise _invalid_response("DayFinal workDate must be YYYY-MM-DD.")
+    final_at = _required_string(data, "finalAtUtc")
+    parsed_final_at = parse_utc_iso(final_at, "DayFinal finalAtUtc")
+    if parsed_final_at is None:
+        raise _invalid_response("DayFinal finalAtUtc is required.")
+    version = data.get("resultVersion")
+    if isinstance(version, bool) or not isinstance(version, (int, str)) or not str(version).strip():
+        raise _invalid_response("DayFinal resultVersion must be an integer or non-empty string.")
+    return {
+        "workDate": work_date,
+        "finalAtUtc": _format_utc_iso(parsed_final_at),
+        "resultVersion": version,
+    }
+
+
+def parse_segment_batch_result(payload: Any) -> TrackerSegmentBatchResult:
+    """Parse the per-Segment acknowledgment returned by the Server."""
+    data = _require_object(payload, "Segment batch response")
+    # ``batchId`` is correlation metadata only; tolerate older Server replies.
+    raw_batch_id = data.get("batchId")
+    batch_id = str(raw_batch_id) if isinstance(raw_batch_id, str) else ""
+    results_value = data.get("results")
+    if not isinstance(results_value, list):
+        raise _invalid_response("Segment batch response results must be a list.")
+    results: list[TrackerSegmentResult] = []
+    for value in results_value:
+        item = _require_object(value, "Segment result")
+        results.append(
+            TrackerSegmentResult(
+                segment_id=str(_required_string(item, "segmentId")),
+                status=str(_required_string(item, "status")),
+                attendance_id=_required_id(item, "attendanceId"),
+                project_id=_required_id(item, "projectId"),
+                code=_required_string(item, "code", nullable=True),
+            )
+        )
+    return TrackerSegmentBatchResult(
+        batch_id=batch_id,
+        results=tuple(results),
+        session=parse_session(data.get("session")),
+        server_time_utc=_optional_utc(data.get("serverTimeUtc"), "Segment batch serverTimeUtc"),
+    )
+
+
+def parse_event_batch_result(payload: Any) -> TrackerEventBatchResult:
+    """Parse the per-event acknowledgment of the legacy raw-event endpoint."""
+    data = _require_object(payload, "Event batch response")
+    raw_batch_id = data.get("batchId")
+    batch_id = str(raw_batch_id) if isinstance(raw_batch_id, str) else ""
+    results_value = data.get("results")
+    if not isinstance(results_value, list):
+        raise _invalid_response("Event batch response results must be a list.")
+    results: list[TrackerEventResult] = []
+    for value in results_value:
+        item = _require_object(value, "Event result")
+        results.append(
+            TrackerEventResult(
+                ts=_required_int(item, "ts"),
+                status=str(_required_string(item, "status")),
+                code=_required_string(item, "code", nullable=True),
+            )
+        )
+    return TrackerEventBatchResult(
+        batch_id=batch_id,
+        results=tuple(results),
+        server_time_utc=_optional_utc(data.get("serverTimeUtc"), "Event batch serverTimeUtc"),
+    )
+
+
+def _optional_bool(value: Any) -> bool | None:
+    return value if isinstance(value, bool) else None
+
+
+def _optional_scalar(value: Any) -> int | str | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (int, str)):
+        return value
+    return None
+
+
+def _optional_utc(value: Any, field_name: str) -> str | None:
+    """Normalize an optional UTC field, ignoring unusable values."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        parsed = parse_utc_iso(value, field_name)
+    except TrackerApiError:
+        return None
+    return _format_utc_iso(parsed) if parsed is not None else None
 
 
 def _parse_shift(value: Any) -> TrackerShift | None:

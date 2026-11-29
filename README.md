@@ -80,7 +80,7 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 
 ## Key Features
 
-- **Privacy-First & Local-First:** No telemetry and no administrator privileges required. ERP sign-in is required before tracking starts; tenant/email/password are sent over HTTPS only for authentication, and the password is never saved. The server URL can be changed from the login form, and the device token is encrypted with Windows DPAPI. Activity sync is not enabled yet.
+- **Privacy-First & Local-First:** No telemetry and no administrator privileges required. ERP sign-in is required before tracking starts; tenant/email/password are sent over HTTPS only for authentication, and the password is never saved. The server URL can be changed from the login form, and the device token is encrypted with Windows DPAPI. Activity is synchronized to the ERP only during an active Remote Work session whose Server project permits tracking (`trackerAllowed`); if the Server prohibits it, that activity is neither collected nor sent.
 - **Privacy-First Activity Monitoring:** Uses standard Win32 `GetLastInputInfo` through `ctypes`. **Never records keystrokes, active window titles, URLs, clipboard content, or screenshots.**
 - **First-Run Privacy Consent:** Displays an upfront transparency screen on first launch explaining exactly what is and is not monitored.
 - **Trailing Grace Period Model:** Intelligently attributes work time using a 180-second trailing grace period following input events.
@@ -223,7 +223,7 @@ The app checks at startup and once a day. If `version.json` advertises a newer v
 - Optional ERP device credentials: `%LOCALAPPDATA%\TimeTracker\tracker_device_auth.bin` (encrypted with Windows DPAPI).
 - Backups: `%USERPROFILE%\Documents\TimeTracker\Backups`; reports: `%USERPROFILE%\Documents\TimeTracker\Reports`.
 - Raw input events older than `retention_days` (default 90, `0` = forever) are aggregated into `daily_summary` and then deleted. Aggregated days remain visible in every report.
-- No telemetry or activity upload is enabled in this integration phase. The dashboard is an optional loopback-only HTTP server (`127.0.0.1`, 128-bit token, disable with `enable_dashboard_server=false`), and the optional auto-update can use either a user-configured local/UNC share or an HTTPS update URL; both are strictly opt-in.
+- No telemetry. Activity upload happens only in the Remote Work flow described below. The dashboard is an optional loopback-only HTTP server (`127.0.0.1`, 128-bit token, disable with `enable_dashboard_server=false`), and the optional auto-update can use either a user-configured local/UNC share or an HTTPS update URL; both are strictly opt-in.
 
 ## ERP Sign-in, read-only server state, and live updates (Phase 2)
 
@@ -236,7 +236,17 @@ The app checks at startup and once a day. If `version.json` advertises a newer v
 - The client connects to `/hubs/tracker` with the current access token in the documented `Authorization: Bearer` header. It invokes `Hello({clientVersion,timeZoneId})` after each connection and reconnect to refresh server state; `SessionChanged`, `SettingsChanged`, and matching `ReloginRequired` events are handled without uploading client activity.
 - Reconnects use a fresh connection and a refreshed access token, with bounded retries and a manual tray retry after repeated outages. While SignalR is unavailable, the client refreshes the current session every 15 seconds through the documented `GET /api/Attendance/tracker/current`. `SettingsChanged` updates only the in-memory settings snapshot; it does not change tracking behavior or work-hours calculations.
 - **Log out** from the tray's right-click menu revokes this device on the server, removes the saved profile, and closes the app.
-- The project and session remain server-owned and read-only. Local tracking, SQLite history, reports, and offline behavior remain local; activity-event and client-session synchronization is not implemented.
+- The project and session remain server-owned and read-only. Local tracking, SQLite history, reports, and offline behavior are unchanged.
+
+## Remote Work activity synchronization (Phase 1)
+
+- The Mobile app starts/ends Remote Work and selects the Server project; the Desktop never does. The Server's `Hello`, `GET /current`, and `SessionChanged` are the only sources of the active session.
+- While an open Mobile Remote Work session permits tracking, the Desktop uploads raw input timestamps (Unix seconds, `POST /api/Attendance/tracker/events`) and continuous foreground-application Segments (`POST /api/Attendance/tracker/activity-segments`). Nothing else is sent: no keystrokes, typed text, window titles, URLs, clipboard, or screenshots.
+- Segments use a stable client ID and remember their original UTC instants. Every item is acknowledged individually. Accepted (`saved`/`unchanged`) and finally refused (`refused`) items are removed locally; a Segment that is not wholly inside the session (`outside`) is re-split against a refreshed session with a new ID; a same-ID/different-payload answer (`conflict`) is retained for support; timeouts, `429`, `5xx`, and sign-in failures are retried with the identical bytes and bounded backoff.
+- When the active session reports `trackerAllowed: false`, the Desktop collects nothing for it and discards evidence already held for that session. This is a collection/transmission prohibition, not a "store but do not count" mode. Local TimeTracker reports are a separate concern and keep working.
+- Evidence is durable before upload (SQLite Outbox) and survives a crash or restart; interrupted uploads return to the retry queue with the same IDs. The Server remains authoritative for validation, official figures, and day finality.
+- **Autostart is a hidden watcher.** The Windows autostart entry passes `--autostart`. Such a launch shows no window and no overtime prompt, and captures nothing until the Server state proves a scheduled shift, an active Mobile clock-in, or a pending/approved overtime request covering the current time. Shift and clock-in state come from `Hello`/`current`; the overtime-request condition is wired as an explicit provider but stays inactive until the Server exposes the documented overtime-request list, because the client must not guess those values. A manual launch keeps the existing explicit overtime actions; automatic overtime prompts are suppressed only for autostart launches.
+- A Desktop shutdown, crash, or sleep never ends the official Mobile session; only the Server/Mobile lifecycle does.
 
 ---
 

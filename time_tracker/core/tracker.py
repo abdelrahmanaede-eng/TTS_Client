@@ -373,6 +373,16 @@ class ActivityTracker:
         self._remote_attendance_id: str | None = None
         self._remote_project_id: str | None = None
         self._remote_project_name: str | None = None
+        # Approved collection gates (contract 3.2 and Appendix C.1).
+        # ``_launch_mode`` is "autostart" only for a Windows logon launch;
+        # ``_autostart_eligible`` follows the authoritative Server conditions.
+        # ``_remote_activity_allowed`` is False when the active session's
+        # trackerAllowed is false (no collection/attribution for it).
+        self._launch_mode: str = "manual"
+        self._autostart_eligible: bool = False
+        self._remote_activity_allowed: bool = True
+        self._remote_session_collection_allowed: bool = True
+        self._server_tracking_enabled: bool = True
 
         # Metrics cache (P1-3): the day is recomputed at most every 30 s and the
         # week/month ranges at most once a minute, unless a mutation forces it.
@@ -500,6 +510,41 @@ class ActivityTracker:
     def remote_work_session_active(self) -> bool:
         return self._remote_work_session_active
 
+    @property
+    def launch_mode(self) -> str:
+        return self._launch_mode
+
+    @property
+    def autostart_eligible(self) -> bool:
+        return self._autostart_eligible
+
+    @property
+    def capture_allowed(self) -> bool:
+        """Whether activity may be observed right now.
+
+        A prohibited Remote Work session blocks collection for both manual and
+        automatic launches. Autostart additionally requires an authoritative
+        Server eligibility condition before it records anything.
+        """
+        if self._remote_work_session_active and not self._remote_session_collection_allowed:
+            return False
+        if self._launch_mode == "autostart" and not self._autostart_eligible:
+            return False
+        return True
+
+    @_command
+    def set_launch_mode(self, mode: str) -> None:
+        """Record whether this process was started by Windows or by the user."""
+        self._launch_mode = "autostart" if str(mode).lower() == "autostart" else "manual"
+        if self._launch_mode == "manual":
+            # A deliberate launch is never blocked by the autostart gate.
+            self._autostart_eligible = False
+
+    @_command
+    def set_autostart_eligible(self, eligible: bool) -> None:
+        """Apply the evaluated Server eligibility to the hidden watcher."""
+        self._autostart_eligible = bool(eligible)
+
     @_command
     def set_remote_work_session_active(self, active: bool) -> None:
         """Apply only server-authoritative Remote Work lifecycle state."""
@@ -508,6 +553,14 @@ class ActivityTracker:
             self._remote_attendance_id = None
             self._remote_project_id = None
             self._remote_project_name = None
+            self._remote_session_collection_allowed = True
+        self._remote_activity_allowed = self._server_tracking_enabled and self._remote_session_collection_allowed
+
+    @_command
+    def set_server_tracking_enabled(self, enabled: bool) -> None:
+        """Gate only evidence associated with the remote Tracker service."""
+        self._server_tracking_enabled = bool(enabled)
+        self._remote_activity_allowed = self._server_tracking_enabled and self._remote_session_collection_allowed
 
     @_command
     def set_remote_work_snapshot(
@@ -517,12 +570,36 @@ class ActivityTracker:
         project_id: str | None,
         project_name: str | None,
         active: bool,
+        tracker_allowed: bool = True,
     ) -> None:
-        """Keep server session/project identity separate from local project IDs."""
+        """Keep server session/project identity separate from local project IDs.
+
+        ``tracker_allowed`` is the authoritative collection permission for the
+        session. A prohibited session blocks local capture for its interval;
+        the global Tracker setting only controls remote attribution/upload.
+        """
         self._remote_work_session_active = bool(active and attendance_id)
         self._remote_attendance_id = str(attendance_id) if active and attendance_id else None
         self._remote_project_id = str(project_id) if active and project_id is not None else None
         self._remote_project_name = str(project_name) if active and project_name else None
+        self._remote_session_collection_allowed = (
+            bool(tracker_allowed) if self._remote_work_session_active else True
+        )
+        self._remote_activity_allowed = self._server_tracking_enabled and self._remote_session_collection_allowed
+
+    def _remote_event_attribution(self) -> dict[str, str | None]:
+        """Server attribution to attach to a new local event, if permitted."""
+        if not self._remote_activity_allowed:
+            return {
+                "remote_attendance_id": None,
+                "remote_project_id": None,
+                "remote_project_name": None,
+            }
+        return {
+            "remote_attendance_id": self._remote_attendance_id,
+            "remote_project_id": self._remote_project_id,
+            "remote_project_name": self._remote_project_name,
+        }
 
     @_command
     def set_current_project(self, project_id: int | None) -> None:
@@ -1026,6 +1103,11 @@ class ActivityTracker:
                 idle_ms = 0
             self._idle_seconds = idle_ms / 1000.0
             is_new_input = (dw_time != self._last_dw_time)
+            if is_new_input and not self.capture_allowed:
+                # Consume input while the hidden watcher is ineligible so a
+                # later activation cannot credit a stale pre-eligibility burst.
+                self._last_dw_time = int(dw_time)
+                is_new_input = False
         else:
             is_new_input = False
 
@@ -1039,8 +1121,9 @@ class ActivityTracker:
                 self.db.end_session("overtime", self._last_input_ts)
             is_new_input = False
 
-        # If not paused and workstation not locked, record input
-        if input_known and not self.is_paused() and not locked:
+        # If not paused and workstation not locked, record input. The capture
+        # gate keeps an ineligible autostart launch as a hidden watcher.
+        if input_known and not self.is_paused() and not locked and self.capture_allowed:
             if is_new_input:
                 self._last_dw_time = int(dw_time)
                 event_ts = self._event_timestamp(now_ts)
@@ -1054,9 +1137,7 @@ class ActivityTracker:
                     app_name=active_app,
                     source="input",
                     project_id=self._current_project_id,
-                    remote_attendance_id=self._remote_attendance_id,
-                    remote_project_id=self._remote_project_id,
-                    remote_project_name=self._remote_project_name,
+                    **self._remote_event_attribution(),
                 )
                 if self._active_check_idle_mode:
                     self._active_check_idle_mode = False
@@ -1153,6 +1234,13 @@ class ActivityTracker:
             is_work_day and (self.config.work_start_time <= now_time < self.config.work_end_time)
         )
 
+        # A Windows autostart launch must never show an automatic
+        # overtime-choice popup merely because the process started (3.2).
+        # Explicit manual overtime actions remain available from the tray.
+        if self._launch_mode == "autostart":
+            self._prev_was_in_work_window = is_in_work_window
+            return
+
         user_is_active = self._idle_seconds < self.config.grace_period_seconds
         has_open_ot = self.db.get_open_session("overtime") is not None
 
@@ -1202,14 +1290,14 @@ class ActivityTracker:
             active_app, _ = self.get_current_active_window_info()
         else:
             active_app = "Disabled"
+        if not self.capture_allowed:
+            return
         self.db.record_input_event(
             ts,
             app_name=active_app,
             source="confirm",
             project_id=self._current_project_id,
-            remote_attendance_id=self._remote_attendance_id,
-            remote_project_id=self._remote_project_id,
-            remote_project_name=self._remote_project_name,
+            **self._remote_event_attribution(),
         )
         self._last_input_ts = ts
 
@@ -1231,6 +1319,9 @@ class ActivityTracker:
 
     def _evaluate_active_check(self, now_dt: datetime, now_time_wall: float) -> None:
         """Evaluate whether to prompt user with Cattr-style 'Are you active?' presence check."""
+        if not self.capture_allowed:
+            self._active_check_cycle_start_ts = now_time_wall
+            return
         if not getattr(self.config, "active_check_enabled", True):
             self._active_check_cycle_start_ts = now_time_wall
             self._active_check_idle_mode = False
