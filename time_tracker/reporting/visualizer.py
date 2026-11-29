@@ -31,6 +31,10 @@ from dataclasses import asdict
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from typing import Any
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from time_tracker.system.tts_api import TrackerApiClient
 
 from time_tracker.core.calculator import (
     AppUsageItem,
@@ -1343,7 +1347,7 @@ def generate_dashboard_html(
       <div class="logo-badge">⏱</div>
       <div class="title-group">
         <h1>BUSSMA_TTS — Time Tracking System</h1>
-        <p>by Bussma • <a href="https://www.bussma.com" target="_blank" style="color: #38bdf8; text-decoration: none;">www.bussma.com</a> • Local Telemetry & Analytics</p>
+        <p>by Bussma • <a href="https://www.bussma.com" target="_blank" style="color: #38bdf8; text-decoration: none;">www.bussma.com</a> • Local Dashboard, plus separate Official TTS Server view</p>
       </div>
     </div>
 
@@ -1364,8 +1368,9 @@ def generate_dashboard_html(
 
   <!-- View Switcher Tabs -->
   <div class="view-tabs">
-    <button class="tab-btn active" id="tab-summary-btn" data-view="summary">📊 Activity Summary</button>
-    <button class="tab-btn" id="tab-timeline-btn" data-view="timeline">⏱ Work-Window Timeline</button>
+    <button class="tab-btn active" id="tab-summary-btn" data-view="summary">📊 Local Activity Summary</button>
+    <button class="tab-btn" id="tab-timeline-btn" data-view="timeline">⏱ Local Work-Window Timeline</button>
+    <button class="tab-btn" id="tab-official-btn" data-view="official">🏛 Official TTS Server</button>
   </div>
 
   <!-- 14-Day History Volume Bar -->
@@ -1508,6 +1513,38 @@ def generate_dashboard_html(
       <div class="timeline-track" id="track-apps"></div>
     </div>
   </div>
+
+  <!-- VIEW 3: OFFICIAL SERVER DASHBOARD -->
+  <div id="view-official" style="display: none;">
+    <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:16px;">
+      <div>
+        <div class="card-title">Official TTS Server Dashboard</div>
+        <div id="official-source-label" style="font-size:12px;color:var(--text-secondary);">Server-authoritative figures</div>
+      </div>
+      <button id="official-refresh-btn" class="btn btn-primary" type="button">Refresh from Server</button>
+    </div>
+    <div id="official-state" style="padding:16px;border:1px solid var(--border-color);border-radius:10px;color:var(--text-secondary);">
+      Loading official server data...
+    </div>
+    <div id="official-content" style="display:none;">
+      <div style="display:grid;grid-template-columns:repeat(4,minmax(140px,1fr));gap:12px;margin-bottom:16px;">
+        <div style="border:1px solid var(--border-color);border-radius:10px;padding:14px;"><div style="font-size:12px;">Active</div><div id="official-active" style="font-size:24px;font-weight:800;">-</div></div>
+        <div style="border:1px solid var(--border-color);border-radius:10px;padding:14px;"><div style="font-size:12px;">Idle</div><div id="official-idle" style="font-size:24px;font-weight:800;">-</div></div>
+        <div style="border:1px solid var(--border-color);border-radius:10px;padding:14px;"><div style="font-size:12px;">Shift</div><div id="official-shift" style="font-size:24px;font-weight:800;">-</div></div>
+        <div style="border:1px solid var(--border-color);border-radius:10px;padding:14px;"><div style="font-size:12px;">Overtime</div><div id="official-overtime" style="font-size:24px;font-weight:800;">-</div></div>
+      </div>
+      <div style="display:grid;grid-template-columns:2fr 1fr;gap:12px;">
+        <div style="border:1px solid var(--border-color);border-radius:10px;padding:14px;">
+          <div class="card-title">Official daily results</div>
+          <div id="official-days" style="margin-top:10px;font-size:13px;"></div>
+        </div>
+        <div style="border:1px solid var(--border-color);border-radius:10px;padding:14px;">
+          <div class="card-title">Finality</div>
+          <div id="official-finality" style="margin-top:10px;font-size:13px;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
 </div>
 
 <script>
@@ -1568,19 +1605,33 @@ function getEmptyDay(dateStr) {{
 function switchView(viewName) {{
   const summaryView = document.getElementById("view-summary");
   const timelineView = document.getElementById("view-timeline");
+  const officialView = document.getElementById("view-official");
   const summaryBtn = document.getElementById("tab-summary-btn");
   const timelineBtn = document.getElementById("tab-timeline-btn");
+  const officialBtn = document.getElementById("tab-official-btn");
 
   if (viewName === 'summary') {{
     summaryView.style.display = 'block';
     timelineView.style.display = 'none';
+    officialView.style.display = 'none';
     summaryBtn.classList.add('active');
     timelineBtn.classList.remove('active');
-  }} else {{
+    officialBtn.classList.remove('active');
+  }} else if (viewName === 'timeline') {{
     summaryView.style.display = 'none';
     timelineView.style.display = 'block';
+    officialView.style.display = 'none';
     summaryBtn.classList.remove('active');
     timelineBtn.classList.add('active');
+    officialBtn.classList.remove('active');
+  }} else {{
+    summaryView.style.display = 'none';
+    timelineView.style.display = 'none';
+    officialView.style.display = 'block';
+    summaryBtn.classList.remove('active');
+    timelineBtn.classList.remove('active');
+    officialBtn.classList.add('active');
+    fetchOfficialDashboardData(true);
   }}
 }}
 
@@ -2118,6 +2169,89 @@ function updateLiveRemaining() {{
 }}
 setInterval(updateLiveRemaining, 1000);
 
+let OFFICIAL_RESULT_VERSION = null;
+
+function formatOfficialMinutes(minutes) {{
+  const value = Number(minutes || 0);
+  const hours = Math.floor(value / 60);
+  const mins = value % 60;
+  return `${{hours}}h ${{String(mins).padStart(2, '0')}}m`;
+}}
+
+function escapeOfficialHtml(value) {{
+  return String(value ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;")
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#039;");
+}}
+
+async function fetchOfficialDashboardData(showLoading = false) {{
+  const state = document.getElementById("official-state");
+  const content = document.getElementById("official-content");
+  const refresh = document.getElementById("official-refresh-btn");
+  const sourceLabel = document.getElementById("official-source-label");
+  if (showLoading && state) {{
+    state.textContent = "Loading official server data...";
+    state.style.display = "block";
+  }}
+  if (content) content.style.display = "none";
+  if (refresh) refresh.textContent = "Refreshing...";
+  try {{
+    const host = location.hostname || "127.0.0.1";
+    const proto = location.protocol.startsWith("http") ? location.protocol : "http:";
+    const port = SERVER_PORT || location.port;
+    const storedToken = sessionStorage.getItem("tt_dash_token") || "";
+    const token = SERVER_TOKEN || storedToken || (new URLSearchParams(location.search).get("token")) || "";
+    const resp = await fetch(
+      `${{proto}}//${{host}}:${{port}}/api/official?date=${{encodeURIComponent(ACTIVE_DATE)}}`,
+      {{ headers: {{ "Authorization": `Bearer ${{token}}` }} }}
+    );
+    const json = await resp.json();
+    if (!resp.ok || !json.success) {{
+      throw new Error(json.message || `Server HTTP ${{resp.status}}`);
+    }}
+    const dashboard = json.dashboard || {{}};
+    const kpis = dashboard.kpis || {{}};
+    document.getElementById("official-active").textContent = formatOfficialMinutes(kpis.activeMinutes);
+    document.getElementById("official-idle").textContent = formatOfficialMinutes(kpis.idleMinutes);
+    document.getElementById("official-shift").textContent = formatOfficialMinutes(kpis.shiftMinutes);
+    document.getElementById("official-overtime").textContent = formatOfficialMinutes(kpis.overtimeMinutes);
+
+    const days = Array.isArray(dashboard.days) ? dashboard.days : [];
+    document.getElementById("official-days").innerHTML = days.map(day => {{
+      const dateLabel = escapeOfficialHtml(day.date || "");
+      const active = formatOfficialMinutes(day.activeMinutes);
+      const idle = formatOfficialMinutes(day.idleMinutes);
+      return `<div style="display:flex;justify-content:space-between;border-top:1px solid var(--border-color);padding:8px 0;"><strong>${{dateLabel}}</strong><span>Active ${{active}} | Idle ${{idle}}</span></div>`;
+    }}).join("") || "No official daily rows returned.";
+
+    const finalText = json.isFinal === true
+      ? `Finalized${{json.finalAtUtc ? " at " + escapeOfficialHtml(json.finalAtUtc) : ""}}`
+      : json.isFinal === false
+        ? "Not finalized"
+        : "Finality not provided";
+    const versionText = json.resultVersion === null || json.resultVersion === undefined
+      ? "Result version not provided"
+      : `Result version: ${{escapeOfficialHtml(json.resultVersion)}}`;
+    document.getElementById("official-finality").innerHTML =
+      `<div>${{finalText}}</div><div style="margin-top:6px;">${{versionText}}</div>`;
+    sourceLabel.textContent = `Server-authoritative data | Last refresh: ${{new Date(json.refreshedAtUtc).toLocaleString()}}`;
+    OFFICIAL_RESULT_VERSION = json.resultVersion;
+    if (state) state.style.display = "none";
+    if (content) content.style.display = "block";
+  }} catch (err) {{
+    if (state) {{
+      state.style.display = "block";
+      state.textContent = `Official server dashboard unavailable: ${{err.message}}`;
+    }}
+    if (content) content.style.display = "none";
+  }} finally {{
+    if (refresh) refresh.textContent = "Refresh from Server";
+  }}
+}}
+
 // Live Dashboard Asynchronous Synchronization (Proposal 2)
 async function fetchLiveDashboardData(userTriggered = false) {{
   const btn = document.getElementById("live-refresh-btn");
@@ -2181,6 +2315,7 @@ if (SERVER_PORT || location.port) {{
   setInterval(() => {{
     if (!document.hidden) {{
       fetchLiveDashboardData(false);
+      fetchOfficialDashboardData(false);
     }}
   }}, 60000);
 }}
@@ -2199,6 +2334,8 @@ function bindInlineHandlers() {{
   if (todayBtn) todayBtn.addEventListener('click', () => selectToday());
   const refresh = document.getElementById('live-refresh-btn');
   if (refresh) refresh.addEventListener('click', () => fetchLiveDashboardData(true));
+  const officialRefresh = document.getElementById('official-refresh-btn');
+  if (officialRefresh) officialRefresh.addEventListener('click', () => fetchOfficialDashboardData(true));
   document.querySelectorAll('[data-view]').forEach(btn => {{
     btn.addEventListener('click', () => switchView(btn.dataset.view));
   }});
@@ -2289,6 +2426,70 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 self.send_error(500, f"Error: {exc}")
             return
 
+        if parsed.path == "/api/official":
+            try:
+                date_str = params.get("date", [None])[0]
+                target_d = date.fromisoformat(date_str) if date_str else date.today()
+                api_client = getattr(srv, "api_client", None)
+                if api_client is None:
+                    body = json.dumps({
+                        "success": False,
+                        "error": "official_dashboard_unavailable",
+                        "message": "TTS Server authentication is unavailable.",
+                    }).encode("utf-8")
+                    self.send_response(503)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Cache-Control", "no-store")
+                    self.end_headers()
+                    self.wfile.write(body)
+                    return
+
+                dashboard = api_client.get_tracker_employee_dashboard(target_d, target_d)
+                timeline = api_client.get_tracker_timeline(target_d)
+                official = {
+                    "success": True,
+                    "source": "tts-server",
+                    "date": target_d.isoformat(),
+                    "dashboard": dashboard.payload,
+                    "timeline": timeline.payload,
+                    "isFinal": timeline.is_final,
+                    "finalAtUtc": timeline.final_at_utc,
+                    "resultVersion": timeline.result_version,
+                    "refreshedAtUtc": datetime.now().astimezone().isoformat(),
+                }
+                body = json.dumps(official, ensure_ascii=False).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            except Exception as exc:
+                from time_tracker.system.tts_api import TrackerApiError, TrackerReauthenticationRequired
+
+                if isinstance(exc, TrackerReauthenticationRequired):
+                    status = 401
+                    code = "reauthentication_required"
+                elif isinstance(exc, TrackerApiError):
+                    status = 401 if exc.status_code == 401 else (503 if exc.is_temporary else 502)
+                    code = exc.code
+                else:
+                    status = 502
+                    code = "official_dashboard_error"
+                body = json.dumps({
+                    "success": False,
+                    "error": code,
+                    "message": str(exc),
+                }).encode("utf-8")
+                logger.warning("Official TTS Dashboard unavailable (%s): %s", code, exc)
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+            return
+
         if parsed.path == "/api/data":
             try:
                 date_str = params.get("date", [None])[0]
@@ -2334,9 +2535,16 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
 
 
 class DashboardServer:
-    def __init__(self, db: Database, config: Config, port: int = 0) -> None:
+    def __init__(
+        self,
+        db: Database,
+        config: Config,
+        port: int = 0,
+        api_client: TrackerApiClient | None = None,
+    ) -> None:
         self.db = db
         self.config = config
+        self.api_client = api_client
         self.token = secrets.token_hex(16)
         self._httpd = socketserver.TCPServer(("127.0.0.1", port), _DashboardHttpHandler)
         self._httpd.dashboard_instance = self  # type: ignore
@@ -2362,15 +2570,20 @@ _running_dashboard_server: DashboardServer | None = None
 _dashboard_server_lock = threading.Lock()
 
 
-def get_or_start_dashboard_server(db: Database, config: Config) -> DashboardServer:
+def get_or_start_dashboard_server(
+    db: Database,
+    config: Config,
+    api_client: TrackerApiClient | None = None,
+) -> DashboardServer:
     """Return active DashboardServer or spin up a new instance."""
     global _running_dashboard_server
     with _dashboard_server_lock:
         if _running_dashboard_server is None:
-            _running_dashboard_server = DashboardServer(db, config)
+            _running_dashboard_server = DashboardServer(db, config, api_client=api_client)
         else:
             _running_dashboard_server.db = db
             _running_dashboard_server.config = config
+            _running_dashboard_server.api_client = api_client
         return _running_dashboard_server
 
 
@@ -2388,6 +2601,7 @@ def open_dashboard(
     config: Config,
     target_date: date | None = None,
     open_browser: bool = True,
+    api_client: TrackerApiClient | None = None,
 ) -> Path:
     """Compile and open the visual dashboard in the default web browser."""
     data = build_dashboard_data(db, config, target_date=target_date)
@@ -2395,7 +2609,7 @@ def open_dashboard(
     server: DashboardServer | None = None
     if getattr(config, "enable_dashboard_server", True):
         try:
-            server = get_or_start_dashboard_server(db, config)
+            server = get_or_start_dashboard_server(db, config, api_client=api_client)
         except Exception as exc:
             logger.warning("Could not start DashboardServer (%s); fallback to static file.", exc)
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+import json
 import urllib.error
 import urllib.request
 from datetime import date, datetime, time
@@ -89,6 +90,172 @@ class TestTimelineWindow(unittest.TestCase):
             self.assertIn("tt_dash_token", html)
             self.assertIn("sessionStorage.getItem", html)
             self.assertNotIn("window.location.reload()", html)
+
+
+class TestOfficialDashboardRoute(unittest.TestCase):
+    def test_official_route_returns_server_dashboard_and_finality(self) -> None:
+        class FakeApi:
+            def get_tracker_employee_dashboard(self, from_date: date, to_date: date):
+                return type("Dashboard", (), {"payload": {
+                    "employeeId": "employee-1",
+                    "from": from_date.isoformat(),
+                    "to": to_date.isoformat(),
+                    "kpis": {"activeMinutes": 420, "idleMinutes": 30, "shiftMinutes": 480},
+                    "days": [{"date": from_date.isoformat(), "activeMinutes": 420, "idleMinutes": 30}],
+                    "projects": [],
+                    "apps": [],
+                }})()
+
+            def get_tracker_timeline(self, work_date: date):
+                return type("Timeline", (), {
+                    "payload": {"employeeId": "employee-1", "date": work_date.isoformat()},
+                    "is_final": True,
+                    "final_at_utc": "2026-11-10T08:00:00Z",
+                    "result_version": 7,
+                })()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = DashboardServer(
+                Database(Path(tmp) / "srv.db"),
+                Config(),
+                port=0,
+                api_client=FakeApi(),
+            )
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv.port}/api/official?date=2026-11-09",
+                    headers={"Authorization": f"Bearer {srv.token}"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    body = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(body["success"])
+                self.assertEqual(body["source"], "tts-server")
+                self.assertEqual(body["dashboard"]["kpis"]["activeMinutes"], 420)
+                self.assertTrue(body["isFinal"])
+                self.assertEqual(body["resultVersion"], 7)
+            finally:
+                srv.shutdown()
+
+    def test_official_route_returns_result_version_changes_on_refresh(self) -> None:
+        class VersionedApi:
+            def __init__(self) -> None:
+                self.version = 7
+
+            def get_tracker_employee_dashboard(self, from_date: date, to_date: date):
+                return type("Dashboard", (), {"payload": {
+                    "employeeId": "employee-1",
+                    "from": from_date.isoformat(),
+                    "to": to_date.isoformat(),
+                    "kpis": {},
+                    "days": [],
+                    "projects": [],
+                    "apps": [],
+                }})()
+
+            def get_tracker_timeline(self, work_date: date):
+                return type("Timeline", (), {
+                    "payload": {"employeeId": "employee-1", "date": work_date.isoformat()},
+                    "is_final": True,
+                    "final_at_utc": "2026-11-10T08:00:00Z",
+                    "result_version": self.version,
+                })()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = VersionedApi()
+            srv = DashboardServer(Database(Path(tmp) / "srv.db"), Config(), port=0, api_client=api)
+            try:
+                def fetch() -> dict:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/official?date=2026-11-09",
+                        headers={"Authorization": f"Bearer {srv.token}"},
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                first = fetch()
+                api.version = 8
+                second = fetch()
+                self.assertEqual(first["resultVersion"], 7)
+                self.assertEqual(second["resultVersion"], 8)
+            finally:
+                srv.shutdown()
+
+    def test_official_route_reports_reauthentication_required(self) -> None:
+        from time_tracker.system.tts_api import TrackerReauthenticationRequired
+
+        class ReauthApi:
+            def get_tracker_employee_dashboard(self, from_date: date, to_date: date):
+                raise TrackerReauthenticationRequired(401, "tracker.relogin_required", "Sign in again.")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = DashboardServer(
+                Database(Path(tmp) / "srv.db"),
+                Config(),
+                port=0,
+                api_client=ReauthApi(),
+            )
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv.port}/api/official?date=2026-11-09",
+                    headers={"Authorization": f"Bearer {srv.token}"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+                self.fail("Expected reauthentication required.")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 401)
+                body = json.loads(exc.read().decode("utf-8"))
+                self.assertEqual(body["error"], "reauthentication_required")
+            finally:
+                srv.shutdown()
+
+    def test_official_route_maps_server_unavailable_without_local_fallback(self) -> None:
+        from time_tracker.system.tts_api import TrackerApiError
+
+        class OfflineApi:
+            def get_tracker_employee_dashboard(self, from_date: date, to_date: date):
+                raise TrackerApiError(None, "network_error", "offline")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "srv.db")
+            db.record_input_event(_ts(WORK_DAY, 10), app_name="local.exe")
+            srv = DashboardServer(db, Config(), port=0, api_client=OfflineApi())
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv.port}/api/official?date=2026-11-09",
+                    headers={"Authorization": f"Bearer {srv.token}"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+                self.fail("Expected offline server state.")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 503)
+                body = json.loads(exc.read().decode("utf-8"))
+                self.assertFalse(body["success"])
+                self.assertEqual(body["error"], "network_error")
+            finally:
+                srv.shutdown()
+
+    def test_official_route_never_returns_local_fallback_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db = Database(Path(tmp) / "srv.db")
+            db.record_input_event(_ts(WORK_DAY, 10), app_name="local.exe")
+            srv = DashboardServer(db, Config(), port=0, api_client=None)
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv.port}/api/official?date=2026-11-09",
+                    headers={"Authorization": f"Bearer {srv.token}"},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    resp.read()
+                self.fail("Expected official dashboard to be unavailable.")
+            except urllib.error.HTTPError as exc:
+                self.assertEqual(exc.code, 503)
+                body = json.loads(exc.read().decode("utf-8"))
+                self.assertFalse(body["success"])
+                self.assertEqual(body["error"], "official_dashboard_unavailable")
+            finally:
+                srv.shutdown()
 
 
 class TestDashboardReloadAuth(unittest.TestCase):

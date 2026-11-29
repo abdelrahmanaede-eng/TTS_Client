@@ -113,6 +113,20 @@ class TrackerDayTimeline:
 
 
 @dataclass(frozen=True)
+class TrackerEmployeeDashboard:
+    employee_id: str
+    employee_name: str | None
+    employee_code: str | None
+    from_date: str
+    to_date: str
+    kpis: dict[str, Any]
+    days: tuple[dict[str, Any], ...]
+    projects: tuple[dict[str, Any], ...]
+    apps: tuple[dict[str, Any], ...]
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class TrackerShift:
     date: str | None
     start: str | None
@@ -244,6 +258,26 @@ class TrackerApiClient:
             f"/api/Attendance/tracker/timeline?date={work_date.isoformat()}",
         )
         return parse_tracker_timeline(payload)
+
+    def get_tracker_employee_dashboard(
+        self,
+        from_date: date,
+        to_date: date,
+    ) -> TrackerEmployeeDashboard:
+        if not isinstance(from_date, date) or isinstance(from_date, datetime):
+            raise TypeError("from_date must be a date.")
+        if not isinstance(to_date, date) or isinstance(to_date, datetime):
+            raise TypeError("to_date must be a date.")
+        if from_date > to_date or (to_date - from_date).days > 61:
+            raise ValueError("Dashboard range must be 62 days or fewer.")
+        payload = self._authorized_request(
+            "GET",
+            (
+                "/api/Attendance/tracker/dashboard/employee/me"
+                f"?from={from_date.isoformat()}&to={to_date.isoformat()}"
+            ),
+        )
+        return parse_tracker_employee_dashboard(payload)
 
     def upload_activity_segments(
         self, batch_id: str, segments: list[dict[str, Any]]
@@ -481,6 +515,52 @@ def parse_tracker_timeline(payload: Any) -> TrackerDayTimeline:
         is_final=_optional_bool(data.get("isFinal")),
         final_at_utc=_optional_utc(data.get("finalAtUtc"), "Tracker timeline finalAtUtc"),
         result_version=_optional_scalar(data.get("resultVersion")),
+        payload=data,
+    )
+
+
+def parse_tracker_employee_dashboard(payload: Any) -> TrackerEmployeeDashboard:
+    data = _require_object(payload, "Tracker employee dashboard response")
+    employee_id = _required_string(data, "employeeId")
+    from_date = _required_string(data, "from")
+    to_date = _required_string(data, "to")
+    try:
+        parsed_from = date.fromisoformat(from_date)
+        parsed_to = date.fromisoformat(to_date)
+    except ValueError as exc:
+        raise _invalid_response("Tracker dashboard from/to must be YYYY-MM-DD.") from exc
+    if parsed_from.isoformat() != from_date or parsed_to.isoformat() != to_date:
+        raise _invalid_response("Tracker dashboard from/to must be YYYY-MM-DD.")
+    if parsed_from > parsed_to or (parsed_to - parsed_from).days > 61:
+        raise _invalid_response("Tracker dashboard range must be 62 days or fewer.")
+    kpis = _require_object(data.get("kpis"), "Tracker employee dashboard kpis")
+    days = data.get("days")
+    projects = data.get("projects")
+    apps = data.get("apps")
+    if not isinstance(days, list) or not isinstance(projects, list) or not isinstance(apps, list):
+        raise _invalid_response("Tracker employee dashboard lists must be arrays.")
+    if not all(isinstance(day, dict) for day in days):
+        raise _invalid_response("Tracker employee dashboard days must be objects.")
+    if not all(isinstance(project, dict) for project in projects):
+        raise _invalid_response("Tracker employee dashboard projects must be objects.")
+    if not all(isinstance(app, dict) for app in apps):
+        raise _invalid_response("Tracker employee dashboard apps must be objects.")
+    employee_name = data.get("employeeName")
+    employee_code = data.get("employeeCode")
+    if employee_name is not None and not isinstance(employee_name, str):
+        raise _invalid_response("Response field employeeName must be a string or null.")
+    if employee_code is not None and not isinstance(employee_code, str):
+        raise _invalid_response("Response field employeeCode must be a string or null.")
+    return TrackerEmployeeDashboard(
+        employee_id=employee_id,
+        employee_name=employee_name,
+        employee_code=employee_code,
+        from_date=from_date,
+        to_date=to_date,
+        kpis=kpis,
+        days=tuple(days),
+        projects=tuple(projects),
+        apps=tuple(apps),
         payload=data,
     )
 

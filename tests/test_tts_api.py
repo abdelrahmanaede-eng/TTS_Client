@@ -182,6 +182,85 @@ def test_day_final_parser_requires_all_authoritative_fields() -> None:
         tts_api.parse_day_final({"workDate": "2026-11-28", "resultVersion": 7})
 
 
+def test_get_official_employee_dashboard_fetches_supported_server_route(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+    response = {
+        "employeeId": "employee-1",
+        "employeeName": "Employee",
+        "employeeCode": "E-1",
+        "from": "2026-11-28",
+        "to": "2026-11-28",
+        "kpis": {
+            "activeMinutes": 420,
+            "idleMinutes": 30,
+            "shiftMinutes": 480,
+            "shiftCoveredPercent": 87.5,
+            "activeRatioPercent": 93.3,
+            "meetingMinutes": 15,
+            "breakMinutes": 20,
+            "overtimeMinutes": 60,
+            "daysWorked": 1,
+            "employeesActive": 1,
+        },
+        "days": [{"date": "2026-11-28", "activeMinutes": 420, "idleMinutes": 30}],
+        "projects": [],
+        "apps": [{"app": "chrome.exe", "minutes": 300, "percent": 71.4}],
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["request"] = request
+        return _Response(response)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    dashboard = tts_api.TrackerApiClient(_session()).get_tracker_employee_dashboard(
+        date(2026, 11, 28),
+        date(2026, 11, 28),
+    )
+
+    request = captured["request"]
+    assert request.full_url == (
+        "https://apiv2.bussma.com/api/Attendance/tracker/dashboard/employee/me"
+        "?from=2026-11-28&to=2026-11-28"
+    )
+    assert dashboard.kpis["activeMinutes"] == 420
+    assert dashboard.days[0]["date"] == "2026-11-28"
+    assert dashboard.apps[0]["app"] == "chrome.exe"
+
+
+def test_official_employee_dashboard_parser_accepts_empty_arrays() -> None:
+    dashboard = tts_api.parse_tracker_employee_dashboard({
+        "employeeId": "employee-1",
+        "employeeName": None,
+        "employeeCode": None,
+        "from": "2026-11-28",
+        "to": "2026-11-28",
+        "kpis": {},
+        "days": [],
+        "projects": [],
+        "apps": [],
+    })
+    assert dashboard.employee_name is None
+    assert dashboard.days == ()
+    assert dashboard.projects == ()
+    assert dashboard.apps == ()
+
+
+def test_official_employee_dashboard_parser_rejects_invalid_lists() -> None:
+    payload = {
+        "employeeId": "employee-1",
+        "from": "2026-11-28",
+        "to": "2026-11-28",
+        "kpis": {},
+        "days": "not-an-array",
+        "projects": [],
+        "apps": [],
+    }
+    with pytest.raises(tts_api.TrackerApiError):
+        tts_api.parse_tracker_employee_dashboard(payload)
+
+
 def test_parse_utc_iso_normalizes_offset_and_rejects_naive_time() -> None:
     parsed = tts_api.parse_utc_iso("2026-11-27T09:30:00+02:00", "session checkInUtc")
     assert parsed is not None

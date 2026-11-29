@@ -29,7 +29,7 @@ Bussma_EA/                      <- workspace root
     ├── assets/                <- icons, official logo, egypt_holidays.json
     ├── docs/                  <- DECISIONS.md, USER_GUIDE.md, test_checklist.md
     ├── scripts/               <- aggregate_reports.py and development/release tools
-    ├── tests/                 <- 28 test files / 417 tests (pytest, fully offline)
+    ├── tests/                 <- 28 test files / 425 tests (pytest, fully offline)
     ├── dist/                  <- built artifacts: TimeTracker\ app folder,
     │                             TimeTracker_Setup.exe, version.json
     ├── build_installer.bat    <- real build script (PyInstaller + Inno Setup 6)
@@ -73,7 +73,7 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 ### Current status
 - Version **1.4.5**.
 - The Desktop scope now follows the reduced TTS Server-controlled client described above.
-- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**417 passed**), and `python scripts/smoke_test.py` (**21/21 checks passed**).
+- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**425 passed**), and `python scripts/smoke_test.py` (**21/21 checks passed**).
 - The installer has not been rebuilt, and the tests do not validate against a live/deployed TTS Server.
 - Previously published test counts and installer artifacts describe earlier revisions only; they do not verify the current source.
 
@@ -163,6 +163,16 @@ build_installer.bat
 The app checks at startup and once a day. If `version.json` advertises a newer version, the tray notifies the user; on confirmation the installer's SHA-256 is verified again and the setup runs silently. After setup exits, a prompt offers **Open now** or **Later**, so the app is never launched while the installer is still running. The database and settings are preserved. Nothing is downloaded from the internet.
 
 ---
+
+## Official TTS Server Dashboard
+
+- The Visual Dashboard has separate local and official Server views.
+- The official view calls `GET /api/Attendance/tracker/dashboard/employee/me?from=...&to=...` and `GET /api/Attendance/tracker/timeline?date=...`.
+- It displays the employee KPI/day/project/app DTO fields returned by the server and optional timeline finality fields.
+- It does not calculate or substitute official figures from the local SQLite database.
+- Refreshes every 60 seconds while the dashboard is visible and supports manual refresh.
+- Authentication failures, offline server state, empty responses, and API errors are shown separately.
+- The server handoff also exposes the broader dashboard endpoints; Desktop currently implements the employee self-dashboard, the supported scope for its signed-in employee.
 
 ## Local Data, Privacy & Retention
 

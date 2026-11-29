@@ -1071,7 +1071,12 @@ class TrayApp:
 
     def _open_dashboard(self) -> None:
         try:
-            dashboard_file = open_dashboard(self.db, self.config, target_date=date.today())
+            dashboard_file = open_dashboard(
+                self.db,
+                self.config,
+                target_date=date.today(),
+                api_client=self.api_client,
+            )
             if self._icon:
                 self._icon.notify(t("notif_dashboard_opened", self.config.language), "BUSSMA_TTS")
         except Exception as exc:
