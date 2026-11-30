@@ -149,6 +149,15 @@ def build_unavailable_dashboard_data(
     return payload
 
 
+def _optional_bool_from_payload(value: object) -> bool | None:
+    """Coerce a raw payload value to bool | None, discarding non-boolean types."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    return None
+
+
 def _normalize_server_dashboard_payload(
     dto: TrackerClientDashboard,
     *,
@@ -177,6 +186,14 @@ def _normalize_server_dashboard_payload(
     raw["fetched_at_utc"] = fetched_at_utc
     raw["error_code"] = None
     raw["error_message"] = None
+
+    # Expose finality fields from the selected day's payload so the main
+    # Dashboard UI can show the result state without an extra /api/official call.
+    selected_day = days.get(selected_date, {}) or {}
+    raw["is_final"] = _optional_bool_from_payload(selected_day.get("isFinal") if "isFinal" in selected_day else raw.get("isFinal"))
+    raw["final_at_utc"] = selected_day.get("finalAtUtc") or raw.get("finalAtUtc")
+    raw["result_version"] = selected_day.get("resultVersion") if selected_day.get("resultVersion") is not None else raw.get("resultVersion")
+
     return raw
 
 
@@ -222,6 +239,20 @@ class DashboardDataService:
         with self._cache_lock:
             self._cache.clear()
 
+    @staticmethod
+    def _identity_prefix(client: "TrackerApiClient") -> str:
+        """Return a stable tenant+user key to namespace per-identity cache entries.
+
+        Uses ``tenant`` and ``email`` from the client's current session profile
+        so that switching the active account or tenant always produces a different
+        key, even when the same ``TrackerApiClient`` object is reused.
+        """
+        try:
+            profile = client.session.profile
+            return f"{profile.tenant.strip().lower()}|{profile.email.strip().lower()}|"
+        except Exception:
+            return ""
+
     def get_dashboard_data(
         self,
         target_date: date | None = None,
@@ -230,7 +261,6 @@ class DashboardDataService:
         time_zone_id: str | None = None,
     ) -> dict[str, Any]:
         d = target_date or date.today()
-        key = d.isoformat()
 
         client = self._api_client
         if client is None:
@@ -240,6 +270,11 @@ class DashboardDataService:
                 error_code="official_dashboard_unavailable",
                 error_message="TTS Server authentication is unavailable. Sign in to view dashboard metrics.",
             )
+
+        # Include tenant+user identity in the cache key so that switching the
+        # active account or tenant never surfaces a previous user's cached data,
+        # even if the same TrackerApiClient object is reused with replace_session().
+        key = self._identity_prefix(client) + d.isoformat()
 
         now_mono = _time.monotonic()
         if not force_refresh:
@@ -956,6 +991,7 @@ def generate_dashboard_html(
       <div class="current-date-badge" id="date-display">{data['date_display']}</div>
       <button id="live-refresh-btn" class="btn btn-primary" title="تحديث من خادم TTS / Refresh from TTS Server">🔄 Refresh</button>
       <span id="live-status-badge" style="font-size: 11px; color: #4ade80; background: rgba(34, 197, 94, 0.15); border: 1px solid rgba(34, 197, 94, 0.4); padding: 5px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">● TTS Server</span>
+      <span id="result-finality-badge" style="font-size: 11px; display: none; padding: 5px 10px; border-radius: 12px; border: 1px solid transparent; align-items: center; gap: 4px;" title="Result finality status from TTS Server"></span>
     </div>
   </header>
 
@@ -1536,6 +1572,7 @@ function initDateControls() {{
 function updateServerStatusBanner(rootData) {{
   const banner = document.getElementById("server-status-banner");
   const badge = document.getElementById("live-status-badge");
+  const finalityBadge = document.getElementById("result-finality-badge");
   const status = (rootData && rootData.status) || "ok";
   const errMsg = (rootData && rootData.error_message) || "";
   const fetchedAt = (rootData && rootData.fetched_at_utc) ? new Date(rootData.fetched_at_utc).toLocaleTimeString() : "";
@@ -1575,6 +1612,55 @@ function updateServerStatusBanner(rootData) {{
       badge.style.color = "#f87171";
       badge.style.borderColor = "rgba(239, 68, 68, 0.4)";
       badge.style.background = "rgba(239, 68, 68, 0.15)";
+    }}
+  }}
+
+  // Update the result finality badge so the user always sees whether the
+  // current day's figures are final or still subject to server corrections.
+  // When data is stale the finality itself may be stale, so render amber
+  // to distinguish it clearly from a fresh final/live result.
+  if (finalityBadge) {{
+    const isFinal = rootData && (rootData.is_final !== undefined ? rootData.is_final : null);
+    const resultVersion = rootData && (rootData.result_version !== undefined ? rootData.result_version : null);
+    const isStale = status === "stale";
+    if (status !== "ok" && status !== "stale") {{
+      // unavailable / unauthenticated — hide the badge entirely
+      finalityBadge.style.display = "none";
+    }} else if (isStale) {{
+      // Stale cache: show finality info in amber so user knows figures may be outdated
+      if (isFinal !== null) {{
+        const stateLabel = isFinal ? "Final" : "Live";
+        const verLabel = resultVersion !== null && resultVersion !== undefined ? ` v${{resultVersion}}` : "";
+        finalityBadge.textContent = `⚠ ${{stateLabel}}${{verLabel}} (stale)`;
+        finalityBadge.style.display = "inline-flex";
+        finalityBadge.style.color = "#fbbf24";
+        finalityBadge.style.borderColor = "rgba(245, 158, 11, 0.4)";
+        finalityBadge.style.background = "rgba(245, 158, 11, 0.12)";
+        finalityBadge.title = "Finality status is from cached data — server may have newer results";
+      }} else {{
+        finalityBadge.style.display = "none";
+      }}
+    }} else if (isFinal === true) {{
+      const verLabel = resultVersion !== null && resultVersion !== undefined ? ` v${{resultVersion}}` : "";
+      finalityBadge.textContent = `✔ Final${{verLabel}}`;
+      finalityBadge.style.display = "inline-flex";
+      finalityBadge.style.color = "#4ade80";
+      finalityBadge.style.borderColor = "rgba(34, 197, 94, 0.4)";
+      finalityBadge.style.background = "rgba(34, 197, 94, 0.12)";
+      finalityBadge.title = rootData.final_at_utc
+        ? `Finalized at ${{new Date(rootData.final_at_utc).toLocaleString()}}`
+        : "Result finalized by TTS Server";
+    }} else if (isFinal === false) {{
+      const verLabel = resultVersion !== null && resultVersion !== undefined ? ` v${{resultVersion}}` : "";
+      finalityBadge.textContent = `⟳ Live${{verLabel}}`;
+      finalityBadge.style.display = "inline-flex";
+      finalityBadge.style.color = "#60a5fa";
+      finalityBadge.style.borderColor = "rgba(96, 165, 250, 0.4)";
+      finalityBadge.style.background = "rgba(96, 165, 250, 0.12)";
+      finalityBadge.title = "Result not yet finalized — server may revise figures";
+    }} else {{
+      // is_final is null/missing — no finality info available
+      finalityBadge.style.display = "none";
     }}
   }}
 }}
@@ -1640,6 +1726,12 @@ function selectDay(dateStr) {{
   const hasDay = Boolean(DAYS[dateStr]);
   CURRENT_DATA = DAYS[dateStr] || getEmptyDay(dateStr);
   renderSelectedDay();
+  // Refresh the finality badge for the newly selected day's data.
+  updateServerStatusBanner(Object.assign({{}}, ROOT_DATA, {{
+    is_final: CURRENT_DATA.isFinal !== undefined ? CURRENT_DATA.isFinal : ROOT_DATA.is_final,
+    final_at_utc: CURRENT_DATA.finalAtUtc !== undefined ? CURRENT_DATA.finalAtUtc : ROOT_DATA.final_at_utc,
+    result_version: CURRENT_DATA.resultVersion !== undefined ? CURRENT_DATA.resultVersion : ROOT_DATA.result_version,
+  }}));
   if (!hasDay && (SERVER_PORT || location.port)) {{
     fetchLiveDashboardData(false);
   }}

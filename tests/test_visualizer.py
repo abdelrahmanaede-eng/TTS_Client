@@ -175,6 +175,36 @@ class _MockDashboardApi:
         return item
 
 
+class _MockApiClientWithSession:
+    """Minimal TrackerApiClient stand-in that supports replace_session() and exposes session.profile."""
+
+    class _Profile:
+        def __init__(self, tenant: str, email: str) -> None:
+            self.tenant = tenant
+            self.email = email
+
+    class _Session:
+        def __init__(self, tenant: str, email: str) -> None:
+            self.profile = _MockApiClientWithSession._Profile(tenant, email)
+
+    def __init__(self, payloads: list[dict[str, Any] | Exception], tenant: str, email: str) -> None:
+        self._payloads = list(payloads)
+        self._session = self._Session(tenant, email)
+
+    @property
+    def session(self):
+        return self._session
+
+    def replace_session(self, tenant: str, email: str) -> None:
+        self._session = self._Session(tenant, email)
+
+    def get_client_dashboard(self, target_date=None, time_zone_id=None) -> dict[str, Any]:
+        item = self._payloads.pop(0) if len(self._payloads) > 1 else self._payloads[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
 class TestVisualizer(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -359,6 +389,89 @@ class TestVisualizer(unittest.TestCase):
         )
         self.assertTrue(out_file.exists())
         self.assertGreater(out_file.stat().st_size, 1000)
+
+    def test_cache_key_includes_tenant_and_user_identity(self):
+        """Cache entries for different tenant/user combos must never mix."""
+        d = date(2026, 11, 9)
+        payload_a = _sample_server_payload(d, worked_hours=4.0, worked_formatted="4h 00m")
+        payload_b = _sample_server_payload(d, worked_hours=7.0, worked_formatted="7h 00m")
+
+        api_a = _MockApiClientWithSession([payload_a], tenant="tenant-a", email="user@a.com")
+        api_b = _MockApiClientWithSession([payload_b], tenant="tenant-b", email="user@b.com")
+
+        service_a = DashboardDataService(api_a, cache_ttl_seconds=60.0)
+        service_b = DashboardDataService(api_b, cache_ttl_seconds=60.0)
+
+        data_a = service_a.get_dashboard_data(d)
+        data_b = service_b.get_dashboard_data(d)
+
+        # Different identities must yield the correct per-user figures.
+        self.assertEqual(data_a["worked_hours"], 4.0)
+        self.assertEqual(data_b["worked_hours"], 7.0)
+
+    def test_replace_session_with_new_identity_bypasses_old_cache(self):
+        """Switching tenant/email via replace_session must not serve previous user's cached data."""
+        d = date(2026, 11, 9)
+        payload_user1 = _sample_server_payload(d, worked_hours=3.0, worked_formatted="3h 00m")
+        payload_user2 = _sample_server_payload(d, worked_hours=8.0, worked_formatted="8h 00m")
+
+        api = _MockApiClientWithSession(
+            [payload_user1, payload_user2],
+            tenant="corp",
+            email="alice@corp.com",
+        )
+        service = DashboardDataService(api, cache_ttl_seconds=60.0)
+
+        # First fetch caches under alice's identity key.
+        data1 = service.get_dashboard_data(d)
+        self.assertEqual(data1["worked_hours"], 3.0)
+
+        # Now switch to a different user inside the same client object.
+        api.replace_session("corp", "bob@corp.com")
+
+        # Bob must get a fresh fetch, not Alice's cached result.
+        data2 = service.get_dashboard_data(d)
+        self.assertEqual(data2["worked_hours"], 8.0)
+
+    def test_is_final_and_result_version_exposed_in_normalized_payload(self):
+        """Finality fields from the server payload must be present in the normalized data."""
+        d = date(2026, 11, 9)
+        payload = _sample_server_payload(d)
+        # Inject finality fields into the selected day's payload as the server would.
+        d_str = d.isoformat()
+        payload["days"][d_str]["isFinal"] = True
+        payload["days"][d_str]["finalAtUtc"] = "2026-11-09T22:00:00Z"
+        payload["days"][d_str]["resultVersion"] = 2
+
+        api = _MockDashboardApi([payload])
+        data = build_dashboard_data(self.db, self.config, target_date=d, api_client=api)
+
+        self.assertIs(data["is_final"], True)
+        self.assertEqual(data["final_at_utc"], "2026-11-09T22:00:00Z")
+        self.assertEqual(data["result_version"], 2)
+
+    def test_is_final_false_exposed_when_not_yet_finalized(self):
+        """is_final=False must pass through so the UI can show the live-result badge."""
+        d = date(2026, 11, 9)
+        payload = _sample_server_payload(d)
+        d_str = d.isoformat()
+        payload["days"][d_str]["isFinal"] = False
+        payload["days"][d_str]["resultVersion"] = 0
+
+        api = _MockDashboardApi([payload])
+        data = build_dashboard_data(self.db, self.config, target_date=d, api_client=api)
+
+        self.assertIs(data["is_final"], False)
+        self.assertEqual(data["result_version"], 0)
+
+    def test_result_finality_badge_in_html(self):
+        """The HTML output must contain the result-finality-badge element."""
+        d = date(2026, 11, 9)
+        api = _MockDashboardApi([_sample_server_payload(d)])
+        data = build_dashboard_data(self.db, self.config, target_date=d, api_client=api)
+        html = generate_dashboard_html(data)
+        self.assertIn("result-finality-badge", html)
+        self.assertIn("updateServerStatusBanner", html)
 
 
 if __name__ == "__main__":
