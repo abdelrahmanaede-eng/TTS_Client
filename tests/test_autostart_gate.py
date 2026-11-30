@@ -258,6 +258,10 @@ def _eligibility_app(*, snapshot, load_state, hello_received, attendance_state, 
         remote_session_collection_allowed = True
         server_tracking_enabled = False
         server_app_tracking_enabled = False
+        # _apply_attendance_clock reads the current value before mirroring the
+        # server attendance state into it.
+        clocked_in = False
+        session_today = False
 
         def set_server_eligible(self, eligible: bool) -> None:
             self.server_eligible = eligible
@@ -396,6 +400,7 @@ def test_day_final_refresh_caches_only_the_announced_version(
         is_final=True,
         final_at_utc="2026-11-29T15:30:00.000Z",
         result_version=timeline_version,
+        segments=(),
         payload={},
     )
     app = object.__new__(TrayApp)

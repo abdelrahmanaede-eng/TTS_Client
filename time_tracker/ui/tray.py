@@ -51,7 +51,13 @@ from time_tracker.ui.dialogs import (
     win32_message_box,
 )
 from time_tracker.localization.i18n import t
-from time_tracker.system.logging_setup import describe_exception, get_log_dir, open_log_folder, set_level
+from time_tracker.system.logging_setup import (
+    describe_exception,
+    get_log_dir,
+    log_throttled,
+    open_log_folder,
+    set_level,
+)
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.ui.banner import MissingClockinBanner
 from time_tracker.system.updater import UpdateInfo, check_for_update, launch_installer
@@ -167,6 +173,7 @@ class TrayApp:
         self.api_client = api_client
         self.launch_mode = "autostart" if str(launch_mode).lower() == "autostart" else "manual"
         self._last_eligibility_reason: str | None = None
+        self._last_eligibility_logged: bool | None = None
         self._remote_sync_stop_event = threading.Event()
         self._remote_sync_thread: threading.Thread | None = None
         self._eligibility_watch_stop_event = threading.Event()
@@ -1014,7 +1021,10 @@ class TrayApp:
                 self._attendance_state_status = "reauth_required"
                 self._attendance_state_received_monotonic = None
         except TrackerApiError as exc:
-            logger.warning(
+            log_throttled(
+                logger,
+                logging.WARNING,
+                "eligibility_refresh",
                 "Could not refresh attendance/overtime eligibility "
                 "(status=%s, code=%s): %s",
                 exc.status_code,
@@ -1103,7 +1113,13 @@ class TrayApp:
             ),
         )
         result = policy.eligibility
-        if result.eligible != self.tracker.server_eligible or result.reason != self._last_eligibility_reason:
+        # Only log on an actual eligibility change. Comparing against
+        # tracker.server_eligible (which is capture_allowed, i.e. also gated by
+        # pause / tracking settings) used to re-log the same line every poll.
+        if (
+            result.eligible != getattr(self, "_last_eligibility_logged", None)
+            or result.reason != getattr(self, "_last_eligibility_reason", None)
+        ):
             logger.info(
                 "Server capture eligibility: eligible=%s reason=%s (shift=%s attendance=%s overtime=%s)",
                 result.eligible,
@@ -1112,6 +1128,7 @@ class TrayApp:
                 result.attendance_active,
                 result.overtime_active,
             )
+            self._last_eligibility_logged = result.eligible
             self._last_eligibility_reason = result.reason
         self.tracker.set_server_eligible(policy.capture_allowed)
         self.tracker.set_server_tracking_enabled(policy.tracking_enabled)
@@ -1448,7 +1465,10 @@ class TrayApp:
             with self._server_state_lock:
                 self._server_load_state = "reauth_required"
         except TrackerApiError as exc:
-            logger.warning(
+            log_throttled(
+                logger,
+                logging.WARNING,
+                "tts_server_state_load",
                 "Could not load TTS server state (status=%s, code=%s): %s",
                 exc.status_code,
                 exc.code,

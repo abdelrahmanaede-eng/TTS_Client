@@ -1080,7 +1080,7 @@ class ActivityTracker:
         # Interval has elapsed! Check idle time via GetLastInputInfo
         if self._idle_seconds < interval_sec:
             # Real input occurred within the interval: no popup, time counts as active as usual.
-            logger.info(
+            logger.debug(
                 "ActiveCheck: interval (%.0fs) elapsed but user is active (idle=%.0fs) — resetting cycle.",
                 interval_sec, self._idle_seconds,
             )

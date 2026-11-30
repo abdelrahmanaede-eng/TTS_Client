@@ -181,7 +181,8 @@ class RemoteSegmentCollector:
                 created += 1
         self._store_cursor(end_exclusive)
         if created:
-            logger.info("Collected %d Remote Work Segment(s) into the upload Outbox.", created)
+            # Fires on every 30s sync cycle; keep it for --verbose sessions only.
+            logger.debug("Collected %d Remote Work Segment(s) into the upload Outbox.", created)
         return created
 
     def _store_segment(

@@ -559,11 +559,17 @@ def test_mobile_clockout_notifies_only_after_server_confirms_capture_stopped(
 
     app._on_signalr_session_changed(None)
 
+    # A one-shot Outside Shift notice is also emitted: the snapshot has no
+    # shift and the fresh attendance is now clocked out.
     assert notifications == [
         (
             "The TTS Server confirmed your mobile clock-out. Activity recording has stopped.",
             "TTS Server",
-        )
+        ),
+        (
+            "You are currently outside your scheduled shift. Activity is not counted automatically.",
+            "Outside Shift",
+        ),
     ]
 
 

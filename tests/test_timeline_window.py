@@ -106,6 +106,8 @@ class TestOfficialDashboardRoute(unittest.TestCase):
                     "is_final": True,
                     "final_at_utc": "2026-11-10T08:00:00Z",
                     "result_version": 7,
+                    # The official route builds timeline blocks from segments.
+                    "segments": (),
                 })()
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -152,6 +154,7 @@ class TestOfficialDashboardRoute(unittest.TestCase):
                     "is_final": True,
                     "final_at_utc": "2026-11-10T08:00:00Z",
                     "result_version": self.version,
+                    "segments": (),
                 })()
 
         with tempfile.TemporaryDirectory() as tmp:

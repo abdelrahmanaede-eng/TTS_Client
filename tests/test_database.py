@@ -16,7 +16,8 @@ class TestConfig(unittest.TestCase):
             cfg_path = Path(tmp_dir) / "config.json"
             cfg = load_config(cfg_path)
             self.assertFalse(hasattr(cfg, "daily_target_hours"))
-            self.assertEqual(cfg.grace_period_seconds, 180)
+            # BRD FR-06.2: default idle threshold is 5 minutes (300 seconds).
+            self.assertEqual(cfg.grace_period_seconds, 300)
             self.assertEqual(cfg.tick_interval_seconds, 5)
             self.assertTrue(cfg.autostart_enabled)
             self.assertTrue(cfg_path.exists())

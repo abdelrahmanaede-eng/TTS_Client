@@ -12,6 +12,7 @@ from signalrcore.hub_connection_builder import HubConnectionBuilder
 from signalrcore.protocol.json_hub_protocol import JsonHubProtocol
 
 from time_tracker.core.config import APP_VERSION
+from time_tracker.system.logging_setup import log_throttled
 from time_tracker.system.tts_api import (
     TrackerApiClient,
     TrackerApiError,
@@ -246,7 +247,10 @@ class TrackerSignalRClient:
                     self._set_status("reauth_required")
                     return
                 except TrackerApiError as exc:
-                    logger.warning(
+                    log_throttled(
+                        logger,
+                        logging.WARNING,
+                        "tts_token_refresh",
                         "Could not refresh the TTS token before reconnecting "
                         "(status=%s, code=%s): %s",
                         exc.status_code,
@@ -269,7 +273,10 @@ class TrackerSignalRClient:
                 self._set_status("reauth_required")
                 return
             except TrackerApiError as exc:
-                logger.warning(
+                log_throttled(
+                    logger,
+                    logging.WARNING,
+                    "tts_hub_connect",
                     "Could not connect to the TTS hub (status=%s, code=%s): %s",
                     exc.status_code,
                     exc.code,
@@ -280,7 +287,13 @@ class TrackerSignalRClient:
                 self._set_status("disconnected")
                 continue
             except Exception as exc:
-                logger.warning("Could not connect to the TTS hub: %s", exc)
+                log_throttled(
+                    logger,
+                    logging.WARNING,
+                    "tts_hub_connect",
+                    "Could not connect to the TTS hub: %s",
+                    exc,
+                )
                 failures += 1
                 first_connection = False
                 self._set_status("disconnected")

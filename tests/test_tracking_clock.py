@@ -8,6 +8,7 @@ collection but is not a clock-in: it must never create a work session, show the
 
 from __future__ import annotations
 
+import threading
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
@@ -249,6 +250,12 @@ def test_attendance_state_maps_to_clock_states(tmp_path) -> None:
     tracker.set_server_eligible(True)
     app = object.__new__(TrayApp)
     app.tracker = tracker
+    # _apply_attendance_clock guards one-shot clock-out notifications with the
+    # tray's state lock and needs a language for the notification text.
+    app._server_state_lock = threading.RLock()
+    app._clockout_notifications_seen = set()
+    app.config = SimpleNamespace(language="en")
+    app._on_notification = lambda message, title: None
 
     active = SimpleNamespace(
         attendance_active=True,

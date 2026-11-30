@@ -4,6 +4,7 @@ Everything that decides "where do messages go and what happens on a crash"
 lives here so ``main.py`` stays a bootstrap file:
 
 * rotating UTF-8 files (main log + a WARNING/ERROR-only log + native faults),
+* ``log_throttled`` so a flapping service cannot flood the log with repeats,
 * millisecond timestamps, thread names, module:line and a per-run session id,
 * an environment banner written once per start (version, PID, OS, frozen?),
 * ``sys.excepthook`` / ``threading.excepthook`` so a dying worker thread can
@@ -36,6 +37,7 @@ import platform
 import sys
 import tempfile
 import threading
+import time
 import traceback
 import uuid
 import zipfile
@@ -94,6 +96,53 @@ class _ContextFilter(logging.Filter):
         record.session_id = self.session_id
         record.pid = os.getpid()
         return True
+
+
+#: Repeated warnings (a failing token refresh, an ERP outage, ...) would
+#: otherwise write the same line every few seconds until the log is unusable.
+#: ``log_throttled`` keeps the first occurrence and a periodic count instead.
+DEDUP_WINDOW_SECONDS = 60.0
+_dedup_lock = threading.Lock()
+_dedup_state: dict[str, tuple[int, float | None]] = {}
+
+
+def log_throttled(
+    logger: logging.Logger,
+    level: int,
+    key: str,
+    msg: str,
+    *args: Any,
+    window_seconds: float = DEDUP_WINDOW_SECONDS,
+    **kwargs: Any,
+) -> None:
+    """Write ``msg`` once per ``key`` per ``window_seconds``.
+
+    The first record is written immediately. Repeats inside the window are
+    counted silently; when the window expires, one summary line reports how
+    many were collapsed before the next record is written. Distinct keys stay
+    independent, so a genuinely different warning is never hidden.
+    """
+    state_key = f"{logger.name}:{key}"
+    now = time.monotonic()
+    with _dedup_lock:
+        state = _dedup_state.get(state_key)
+        if state is not None and state[1] is not None:
+            suppressed, first = state
+            if now - first <= window_seconds:
+                _dedup_state[state_key] = (suppressed + 1, first)
+                return
+        suppressed = state[0] if state is not None else 0
+        _dedup_state[state_key] = (0, now)
+
+    if suppressed:
+        logger.log(
+            level,
+            "%s: %d similar message(s) suppressed in the previous %.0fs.",
+            key,
+            suppressed,
+            window_seconds,
+        )
+    logger.log(level, msg, *args, **kwargs)
 
 
 def is_frozen() -> bool:
@@ -263,6 +312,8 @@ def reset_logging() -> None:
     global _CONFIGURED, _FAULT_STREAM, _FATAL_SHOWN
 
     _FATAL_SHOWN = False
+    with _dedup_lock:
+        _dedup_state.clear()
 
     for handler in list(_ROOT.handlers):
         if getattr(handler, "_timetracker", False):

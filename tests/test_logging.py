@@ -8,6 +8,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest import mock
 
 import time_tracker.system.logging_setup as logging_setup
 from time_tracker.core.config import Config, load_config, normalize_log_level
@@ -110,8 +111,6 @@ class TestLogFiles(LoggingSetUpCase):
         self.assertGreaterEqual(logging.getLogger("PIL").level, logging.WARNING)
 
     def test_setup_falls_back_to_temp_when_data_dir_is_unwritable(self) -> None:
-        from unittest import mock
-
         with mock.patch.object(logging_setup, "get_app_dir", side_effect=OSError("denied")):
             path = logging_setup.setup_logging(
                 "INFO", log_dir=None, console=False, enable_faults=False
@@ -131,6 +130,51 @@ class TestLogFiles(LoggingSetUpCase):
         self.assertEqual(len(handlers), 1)
         self.assertIsInstance(handlers[0], logging.handlers.RotatingFileHandler)
         self.assertEqual(handlers[0].encoding.lower().replace("-", ""), "utf8")
+
+
+class TestThrottledLogging(LoggingSetUpCase):
+    def test_repeats_inside_window_are_collapsed_into_one_line(self) -> None:
+        self.configure("DEBUG")
+        log = logging.getLogger("throttle")
+        clock = iter([0.0, 0.5, 1.0, 61.0])
+        with mock.patch.object(
+            logging_setup.time, "monotonic", side_effect=lambda: next(clock)
+        ):
+            for reason in ("network_error", "network_error", "http_error", "network_error"):
+                logging_setup.log_throttled(
+                    log, logging.WARNING, "token_refresh",
+                    "token refresh failed: %s", reason,
+                )
+
+        text = self.main_text()
+        self.assertEqual(text.count("token refresh failed"), 2)
+        self.assertIn("2 similar message(s) suppressed", text)
+        self.assertIn("network_error", text)
+
+    def test_distinct_keys_are_never_suppressed(self) -> None:
+        self.configure("DEBUG")
+        log = logging.getLogger("throttle")
+        with mock.patch.object(logging_setup.time, "monotonic", return_value=0.0):
+            logging_setup.log_throttled(log, logging.WARNING, "a", "warning-a")
+            logging_setup.log_throttled(log, logging.WARNING, "b", "warning-b")
+
+        text = self.main_text()
+        self.assertIn("warning-a", text)
+        self.assertIn("warning-b", text)
+
+    def test_reset_clears_throttle_state(self) -> None:
+        self.configure("DEBUG")
+        log = logging.getLogger("throttle")
+        with mock.patch.object(logging_setup.time, "monotonic", return_value=0.0):
+            logging_setup.log_throttled(log, logging.WARNING, "reset-key", "first-run")
+        logging_setup.reset_logging()
+        self.configure("DEBUG")
+        with mock.patch.object(logging_setup.time, "monotonic", return_value=0.0):
+            logging_setup.log_throttled(log, logging.WARNING, "reset-key", "second-run")
+
+        text = self.main_text()
+        self.assertIn("first-run", text)
+        self.assertIn("second-run", text)
 
 
 class TestCrashHandlers(LoggingSetUpCase):
