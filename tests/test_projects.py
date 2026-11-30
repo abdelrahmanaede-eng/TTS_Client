@@ -75,7 +75,7 @@ class TestProjectAttribution(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.tmp_dir.name) / "data.db")
-        self.config = Config(work_days=["Sun", "Mon", "Tue", "Wed", "Thu"])
+        self.config = Config()
         self.day = date(2026, 11, 9)  # Monday
 
         self.alpha = self.db.add_project("Alpha")

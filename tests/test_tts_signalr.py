@@ -1,19 +1,22 @@
 from __future__ import annotations
 
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
 from signalrcore.hub.errors import UnAuthorizedHubError
 
-from time_tracker.core.config import Config
+from time_tracker.core.config import APP_VERSION, Config
 from time_tracker.core.database import Database
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.system import tts_signalr
 from time_tracker.system.tts_api import (
+    TrackerAttendanceState,
     TrackerHelloData,
     TrackerReauthenticationRequired,
     TrackerServerSettings,
+    TrackerShift,
     TrackerWorkSession,
 )
 from time_tracker.system.tts_auth import TrackerAuthProfile, TrackerAuthSession
@@ -165,7 +168,7 @@ def test_initial_connection_uses_hub_url_bearer_and_invokes_hello(
     }
     method, arguments = hub.invocations[0]
     assert method == "Hello"
-    assert arguments == [{"clientVersion": "1.4.5", "timeZoneId": "Africa/Cairo"}]
+    assert arguments == [{"clientVersion": APP_VERSION, "timeZoneId": "Africa/Cairo"}]
     assert snapshots[0].session is not None
     assert snapshots[0].session.project_name == "ERP Project"
 
@@ -441,6 +444,140 @@ def test_signalr_session_update_dispatches_tray_mutation_to_ui_thread(
     assert len(queued) == 1
     queued[0][0]()
     assert updates == ["rebuilt"]
+
+
+@pytest.mark.parametrize("has_remote_session", [True, False])
+def test_mobile_clockout_notifies_only_after_server_confirms_capture_stopped(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+    has_remote_session: bool,
+) -> None:
+    from time_tracker.ui import tray
+
+    database = Database(tmp_path / "tracker.db")
+    api_client = _ApiClient()
+    closed_state = TrackerAttendanceState(
+        "clockedOut",
+        "attendance-1",
+        "2026-11-29T15:00:00Z",
+        False,
+        None,
+        "2026-11-29T15:00:01Z",
+    )
+    api_client.get_attendance_state = lambda: closed_state
+    tracker = ActivityTracker(database, Config())
+    app = tray.TrayApp(database, Config(), tracker, api_client=api_client)
+    tracker._server_eligible = True
+    tracker._server_tracking_enabled = True
+    tracker._remote_work_session_active = has_remote_session
+    tracker._remote_session_collection_allowed = True
+    session = TrackerWorkSession("attendance-1", "project-1", "Project", None, True, True)
+    settings = TrackerServerSettings(True, True, 180, 3)
+    now = time.monotonic()
+    app._server_snapshot = TrackerHelloData(
+        session if has_remote_session else None,
+        settings,
+        None,
+        (),
+        None,
+    )
+    app._server_load_state = "ready"
+    app._hello_received_monotonic = now
+    app._settings_received_monotonic = now
+    app._attendance_state = TrackerAttendanceState(
+        "clockedIn", "attendance-1", None, False, None, None
+    )
+    app._attendance_state_status = "ready"
+    app._attendance_state_received_monotonic = now
+    app._had_active_remote_session = has_remote_session
+    app._request_remote_flush = lambda _attendance_id: None
+    notifications: list[tuple[str, str]] = []
+    app._on_notification = lambda message, title: notifications.append((message, title))
+
+    class _ImmediateThread:
+        def __init__(self, *, target, args, name, daemon):
+            self.target = target
+            self.args = args
+
+        def start(self) -> None:
+            self.target(*self.args)
+
+    monkeypatch.setattr(tray.threading, "Thread", _ImmediateThread)
+
+    app._on_signalr_session_changed(None)
+
+    assert notifications == [
+        (
+            "The TTS Server confirmed your mobile clock-out. Activity recording has stopped.",
+            "TTS Server",
+        )
+    ]
+
+
+def test_mobile_session_end_does_not_claim_recording_stopped_if_shift_still_allows_it(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    from datetime import datetime, timedelta, timezone
+
+    from time_tracker.ui import tray
+
+    database = Database(tmp_path / "tracker.db")
+    api_client = _ApiClient()
+    api_client.get_attendance_state = lambda: TrackerAttendanceState(
+        "clockedOut",
+        "attendance-1",
+        "2026-11-29T15:00:00Z",
+        False,
+        None,
+        "2026-11-29T15:00:01Z",
+    )
+    tracker = ActivityTracker(database, Config())
+    app = tray.TrayApp(database, Config(), tracker, api_client=api_client)
+    tracker._server_eligible = True
+    tracker._server_tracking_enabled = True
+    tracker._remote_work_session_active = True
+    tracker._remote_session_collection_allowed = True
+    session = TrackerWorkSession("attendance-1", "project-1", "Project", None, True, True)
+    settings = TrackerServerSettings(True, True, 180, 3)
+    now_utc = datetime.now(timezone.utc)
+    shift = TrackerShift(
+        now_utc.date().isoformat(),
+        "09:00",
+        "17:00",
+        "UTC",
+        False,
+        (now_utc - timedelta(hours=1)).isoformat(),
+        (now_utc + timedelta(hours=1)).isoformat(),
+    )
+    now = time.monotonic()
+    app._server_snapshot = TrackerHelloData(session, settings, shift, (), None)
+    app._server_load_state = "ready"
+    app._hello_received_monotonic = now
+    app._settings_received_monotonic = now
+    app._attendance_state = TrackerAttendanceState(
+        "clockedIn", "attendance-1", None, False, None, None
+    )
+    app._attendance_state_status = "ready"
+    app._attendance_state_received_monotonic = now
+    app._had_active_remote_session = True
+    app._request_remote_flush = lambda _attendance_id: None
+    notifications: list[tuple[str, str]] = []
+    app._on_notification = lambda message, title: notifications.append((message, title))
+
+    class _ImmediateThread:
+        def __init__(self, *, target, args, name, daemon):
+            self.target = target
+            self.args = args
+
+        def start(self) -> None:
+            self.target(*self.args)
+
+    monkeypatch.setattr(tray.threading, "Thread", _ImmediateThread)
+
+    app._on_signalr_session_changed(None)
+
+    assert notifications == []
 
 
 def test_logout_confirmation_does_not_block_tray_and_handles_both_answers(

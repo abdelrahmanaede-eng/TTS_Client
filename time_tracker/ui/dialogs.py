@@ -1782,9 +1782,7 @@ def show_settings_dialog_async(
     on_save: Callable[[Config], None],
     db: Any | None = None,
 ) -> None:
-    """Full visual settings window allowing total control over work hours,
-    work days, holidays, notifications, language, app tracking, projects,
-    retention, updates, and auto backup/export.
+    """Full visual settings window for local preferences and maintenance.
 
     ``db`` is optional and only used by the Projects tab and the CSV export button.
     """
@@ -1821,7 +1819,7 @@ def show_settings_dialog_async(
             notebook = ttk.Notebook(root)
             notebook.pack(fill="both", expand=True, padx=15, pady=10)
 
-            # Tab 1: General & Working Hours
+            # Tab 1: General and local preview targets
             tab_general, tab_general_outer = make_scrollable(notebook)
             notebook.add(tab_general_outer, text=t("tab_general", lang))
 
@@ -1855,191 +1853,35 @@ def show_settings_dialog_async(
                 lang=lang, font=("Segoe UI", 9), command=lambda: _switch_language("ar"),
             ).pack(side="left", padx=15)
 
-            wh_frame = tk.LabelFrame(tab_general, text=f" {t('sec_work_hours', lang)} ", bg="#f8f9fa", font=("Segoe UI", 9, "bold"), padx=10, pady=5)
-            wh_frame.pack(fill="x", padx=15, pady=5)
-
-            tk.Label(wh_frame, text=t("lbl_work_start", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=0, column=0, sticky="e", pady=5, padx=5)
-            start_entry = tk.Entry(wh_frame, font=("Segoe UI", 9), width=8)
-            start_entry.insert(0, config.work_start)
-            start_entry.grid(row=0, column=1, sticky="w", pady=5, padx=5)
-
-            tk.Label(wh_frame, text=t("lbl_work_end", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=0, column=2, sticky="e", pady=5, padx=5)
-            end_entry = tk.Entry(wh_frame, font=("Segoe UI", 9), width=8)
-            end_entry.insert(0, config.work_end)
-            end_entry.grid(row=0, column=3, sticky="w", pady=5, padx=5)
-
-            tk.Label(wh_frame, text=t("lbl_daily_target", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=1, column=0, sticky="e", pady=5, padx=5)
-            target_entry = tk.Entry(wh_frame, font=("Segoe UI", 9), width=8)
-            target_entry.insert(0, str(config.daily_target_hours))
-            target_entry.grid(row=1, column=1, sticky="w", pady=5, padx=5)
-
-            tk.Label(wh_frame, text=t("lbl_weekly_target", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=1, column=2, sticky="e", pady=5, padx=5)
-            weekly_entry = tk.Entry(wh_frame, font=("Segoe UI", 9), width=8)
-            weekly_entry.insert(0, str(config.weekly_target_hours))
-            weekly_entry.grid(row=1, column=3, sticky="w", pady=5, padx=5)
-
-            # Work Days checkboxes
-            days_frame = tk.LabelFrame(tab_general, text=f" {t('sec_work_days', lang)} ", bg="#f8f9fa", font=("Segoe UI", 9, "bold"), padx=10, pady=5)
-            days_frame.pack(fill="x", padx=15, pady=10)
-
-            all_days = [
-                ("Sun", t("day_Sun", lang)),
-                ("Mon", t("day_Mon", lang)),
-                ("Tue", t("day_Tue", lang)),
-                ("Wed", t("day_Wed", lang)),
-                ("Thu", t("day_Thu", lang)),
-                ("Fri", t("day_Fri", lang)),
-                ("Sat", t("day_Sat", lang)),
-            ]
-
-            day_vars: dict[str, tk.BooleanVar] = {}
-            for i, (day_code, day_label) in enumerate(all_days):
-                v = tk.BooleanVar(value=day_code in config.work_days)
-                day_vars[day_code] = v
-                make_selection_widget(
-                    days_frame, "Checkbutton",
-                    text=day_label,
-                    variable=v,
-                    lang=lang,
-                    font=("Segoe UI", 8),
-                ).grid(row=i // 4, column=i % 4, sticky="w", padx=4, pady=3)
-
-            # Tab 2: Holidays
-            tab_holidays, tab_holidays_outer = make_scrollable(notebook)
-            notebook.add(tab_holidays_outer, text=t("tab_holidays", lang))
-
-            from time_tracker.localization.egypt_holidays import (
-                count_new_holidays,
-                get_egyptian_holidays,
-                get_holiday_name,
-                list_supported_years,
-            )
-
             tk.Label(
-                tab_holidays,
-                text=t("holidays_desc", lang),
-                font=("Segoe UI", 8),
-                bg="#f8f9fa",
-                fg="#6c757d",
-            ).pack(anchor="w", padx=15, pady=(10, 5))
-
-            # Dates are stored separately from the displayed text: the list now
-            # shows "2026-01-07 — Coptic Christmas" while config still gets only
-            # the YYYY-MM-DD value on Save.
-            holiday_dates: list[str] = sorted({str(h) for h in (config.holidays or [])})
-
-            h_list_frame = tk.Frame(tab_holidays, bg="#f8f9fa")
-            h_list_frame.pack(fill="x", padx=15, pady=5)
-
-            holidays_listbox = tk.Listbox(h_list_frame, font=("Segoe UI", 9), selectmode="single", height=10)
-            holidays_listbox.pack(side="left", fill="both", expand=True)
-
-            h_scroll = tk.Scrollbar(h_list_frame, orient="vertical", command=holidays_listbox.yview)
-            h_scroll.pack(side="right", fill="y")
-            holidays_listbox.config(yscrollcommand=h_scroll.set)
-
-            def holiday_label(value: str) -> str:
-                name = get_holiday_name(value, lang)
-                label = f"{value}  —  {name}" if name else value
-                return bidi_text(label, lang)
-
-            def refresh_holidays_list(select_date: str | None = None) -> None:
-                dates = sorted(set(holiday_dates))
-                holidays_listbox.delete(0, tk.END)
-                for value in dates:
-                    holidays_listbox.insert(tk.END, holiday_label(value))
-                if select_date is not None and select_date in dates:
-                    index = dates.index(select_date)
-                    holidays_listbox.selection_set(index)
-                    holidays_listbox.see(index)
-
-            refresh_holidays_list()
-            lang_change_hooks.append(lambda: refresh_holidays_list())
-
-            h_add_frame = tk.Frame(tab_holidays, bg="#f8f9fa")
-            h_add_frame.pack(fill="x", padx=15, pady=10)
-
-            new_date_entry = tk.Entry(h_add_frame, font=("Segoe UI", 9), width=12)
-            new_date_entry.insert(0, date.today().strftime("%Y-%m-%d"))
-            new_date_entry.pack(side="left", padx=5)
-
-            def add_holiday() -> None:
-                val = new_date_entry.get().strip()
-                try:
-                    datetime.strptime(val, "%Y-%m-%d")
-                except ValueError:
-                    messagebox.showerror("Invalid Date", "Please enter date as YYYY-MM-DD", parent=root)
-                    return
-                if val not in holiday_dates:
-                    holiday_dates.append(val)
-                    refresh_holidays_list(select_date=val)
-
-            def remove_holiday() -> None:
-                sel = holidays_listbox.curselection()
-                if not sel:
-                    return
-                dates = sorted(set(holiday_dates))
-                if sel[0] >= len(dates):
-                    return
-                holiday_dates[:] = [d for d in holiday_dates if d != dates[sel[0]]]
-                refresh_holidays_list()
-
-            tk.Button(h_add_frame, text=t("btn_add_date", lang), command=add_holiday, font=("Segoe UI", 8), bg="#e9ecef").pack(side="left", padx=3)
-            tk.Button(h_add_frame, text=t("btn_remove_selected", lang), command=remove_holiday, font=("Segoe UI", 8), bg="#e9ecef").pack(side="left", padx=3)
-
-            def import_egypt_holidays() -> None:
-                """Merge the bundled Egyptian holidays of the selected year (offline)."""
-                try:
-                    year = int(year_spin.get().strip())
-                except (ValueError, tk.TclError):
-                    year = date.today().year
-
-                new_dates = get_egyptian_holidays(year)
-                if not new_dates:
-                    messagebox.showinfo("Egypt Holidays", t("egypt_no_data", lang), parent=root)
-                    return
-
-                existing = list(holiday_dates)
-                added = count_new_holidays(existing, new_dates)
-                holiday_dates[:] = sorted(set(existing) | set(new_dates))
-                refresh_holidays_list()
-                messagebox.showinfo(
-                    "Egypt Holidays",
-                    t("egypt_imported_msg", lang, count=added),
-                    parent=root,
-                )
-
-            year_frame = tk.Frame(h_add_frame, bg="#f8f9fa")
-            year_frame.pack(side="left", padx=(0, 6))
-
-            tk.Label(
-                year_frame,
-                text=t("holidays_year_label", lang),
+                tab_general,
+                text=t("server_schedule_note", lang),
                 font=("Segoe UI", 8),
                 bg="#f8f9fa",
                 fg="#4b5563",
-            ).pack(side="left", padx=(0, 4))
+                wraplength=520,
+                justify="left",
+            ).pack(anchor="w", padx=18, pady=(12, 4))
 
-            supported_years = list_supported_years() or [date.today().year]
-            year_spin = tk.Spinbox(
-                year_frame,
-                from_=min(supported_years),
-                to=max(max(supported_years), date.today().year),
-                width=6,
-                font=("Segoe UI", 8),
+            targets_frame = tk.LabelFrame(
+                tab_general,
+                text=f" {t('sec_local_targets', lang)} ",
+                bg="#f8f9fa",
+                font=("Segoe UI", 9, "bold"),
+                padx=10,
+                pady=5,
             )
-            year_spin.delete(0, tk.END)
-            default_year = date.today().year if date.today().year in supported_years else supported_years[-1]
-            year_spin.insert(0, str(default_year))
-            year_spin.pack(side="left")
+            targets_frame.pack(fill="x", padx=15, pady=10)
 
-            tk.Button(
-                h_add_frame,
-                text="🇪🇬 " + t("btn_import_egypt_holidays", lang),
-                command=import_egypt_holidays,
-                font=("Segoe UI", 8),
-                bg="#e0f2fe",
-            ).pack(side="left", padx=5)
+            tk.Label(targets_frame, text=t("lbl_daily_target", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=0, column=0, sticky="e", pady=5, padx=5)
+            target_entry = tk.Entry(targets_frame, font=("Segoe UI", 9), width=8)
+            target_entry.insert(0, str(config.daily_target_hours))
+            target_entry.grid(row=0, column=1, sticky="w", pady=5, padx=5)
+
+            tk.Label(targets_frame, text=t("lbl_weekly_target", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=0, column=2, sticky="e", pady=5, padx=5)
+            weekly_entry = tk.Entry(targets_frame, font=("Segoe UI", 9), width=8)
+            weekly_entry.insert(0, str(config.weekly_target_hours))
+            weekly_entry.grid(row=0, column=3, sticky="w", pady=5, padx=5)
 
             # Tab 3: Reminders & Features
             tab_features, tab_features_outer = make_scrollable(notebook)
@@ -2047,7 +1889,6 @@ def show_settings_dialog_async(
 
             autostart_var = tk.BooleanVar(value=config.autostart_enabled)
             app_tracking_var = tk.BooleanVar(value=getattr(config, "enable_app_tracking", True))
-            eod_var = tk.BooleanVar(value=config.enable_end_of_day_notification)
             stretch_remind_var = tk.BooleanVar(value=config.enable_stretch_reminder)
             auto_backup_var = tk.BooleanVar(value=config.enable_auto_weekly_backup)
             active_check_var = tk.BooleanVar(value=getattr(config, "active_check_enabled", True))
@@ -2056,7 +1897,6 @@ def show_settings_dialog_async(
                 (t("feat_autostart", lang), autostart_var),
                 (t("feat_app_tracking", lang), app_tracking_var),
                 (t("feat_active_check", lang), active_check_var),
-                (t("feat_eod", lang), eod_var),
                 (t("feat_stretch", lang), stretch_remind_var),
                 (t("feat_auto_backup", lang), auto_backup_var),
             ]
@@ -2383,36 +2223,16 @@ def show_settings_dialog_async(
             bottom_frame.pack(fill="x", pady=15, padx=20)
 
             def save_all() -> None:
-                s_val = start_entry.get().strip()
-                e_val = end_entry.get().strip()
                 try:
                     t_val = float(target_entry.get().strip())
                     w_val = float(weekly_entry.get().strip())
-                    start_dt = datetime.strptime(s_val, "%H:%M")
-                    end_dt = datetime.strptime(e_val, "%H:%M")
                 except ValueError:
                     messagebox.showerror(
                         "Invalid Input",
-                        "Please verify times (HH:MM) and target hours.",
+                        "Please verify the daily and weekly target hours.",
                         parent=root,
                     )
                     return
-
-                # D4: the working window must move forward in time.
-                if end_dt <= start_dt:
-                    messagebox.showerror(
-                        t("settings_title", lang),
-                        t("err_work_end_before_start", lang),
-                        parent=root,
-                    )
-                    return
-
-                selected_days = [d for d, v in day_vars.items() if v.get()]
-                if not selected_days:
-                    messagebox.showerror("Error", "Please select at least one work day.", parent=root)
-                    return
-
-                current_holidays = sorted(set(holiday_dates))
 
                 try:
                     act_int = max(1, min(60, int(interval_spin.get().strip())))
@@ -2430,17 +2250,12 @@ def show_settings_dialog_async(
                     backup_keep_val = max(1, int(getattr(config, "backup_keep_count", 8)))
 
                 updated_cfg = Config(
-                    work_start=s_val,
-                    work_end=e_val,
-                    work_days=selected_days,
                     daily_target_hours=t_val,
                     weekly_target_hours=w_val,
                     grace_period_seconds=config.grace_period_seconds,
                     tick_interval_seconds=config.tick_interval_seconds,
                     autostart_enabled=autostart_var.get(),
                     language=lang_var.get(),
-                    holidays=current_holidays,
-                    enable_end_of_day_notification=eod_var.get(),
                     enable_stretch_reminder=stretch_remind_var.get(),
                     stretch_reminder_minutes=config.stretch_reminder_minutes,
                     enable_auto_weekly_backup=auto_backup_var.get(),

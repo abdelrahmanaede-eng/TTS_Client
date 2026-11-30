@@ -1,8 +1,8 @@
 """Configuration manager for TimeTracker.
 
 Handles loading, validating, and saving the configuration file located at
-%LOCALAPPDATA%\\TimeTracker\\config.json.
-Supports schedule, autostart, privacy, retention, backup, and support settings.
+%LOCALAPPDATA%\\TimeTracker\\config.json. Official schedules and holidays are
+server-owned; obsolete local schedule keys are removed when an old config loads.
 """
 
 from __future__ import annotations
@@ -10,19 +10,14 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
-from dataclasses import asdict, dataclass, field
-from datetime import time
+from dataclasses import asdict, dataclass
 import tempfile
 from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 
-VALID_DAYS = {"Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"}
-TIME_REGEX = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
-DATE_REGEX = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-APP_VERSION = "1.4.5"
+APP_VERSION = "1.4.7"
 DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/abdelrahmanaede-eng/TimeTracker-Updates/main/version.json"
 
 #: Levels accepted by ``logging_setup`` / ``log_level`` in config.json.
@@ -30,17 +25,12 @@ LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_LOG_LEVEL = "INFO"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "work_start": "09:30",
-    "work_end": "17:30",
-    "work_days": ["Sun", "Mon", "Tue", "Wed", "Thu"],
     "daily_target_hours": 8.0,
     "weekly_target_hours": 40.0,
     "grace_period_seconds": 180,
     "tick_interval_seconds": 5,
     "autostart_enabled": True,
     "language": "en",
-    "holidays": [],
-    "enable_end_of_day_notification": True,
     "enable_stretch_reminder": True,
     "stretch_reminder_minutes": 120,
     "enable_auto_weekly_backup": True,
@@ -118,17 +108,12 @@ def resolve_writable_dir(candidates: list[Path], fallback: Path) -> Path:
 
 @dataclass
 class Config:
-    work_start: str = "09:30"
-    work_end: str = "17:30"
-    work_days: list[str] = field(default_factory=lambda: ["Sun", "Mon", "Tue", "Wed", "Thu"])
     daily_target_hours: float = 8.0
     weekly_target_hours: float = 40.0
     grace_period_seconds: int = 180
     tick_interval_seconds: int = 5
     autostart_enabled: bool = True
     language: str = "en"
-    holidays: list[str] = field(default_factory=list)
-    enable_end_of_day_notification: bool = True
     enable_stretch_reminder: bool = True
     stretch_reminder_minutes: int = 120
     enable_auto_weekly_backup: bool = True
@@ -143,16 +128,6 @@ class Config:
     enable_dashboard_server: bool = True
     # Logging verbosity: DEBUG, INFO, WARNING, ERROR or CRITICAL (default INFO).
     log_level: str = DEFAULT_LOG_LEVEL
-
-    @property
-    def work_start_time(self) -> time:
-        parts = self.work_start.split(":")
-        return time(int(parts[0]), int(parts[1]))
-
-    @property
-    def work_end_time(self) -> time:
-        parts = self.work_end.split(":")
-        return time(int(parts[0]), int(parts[1]))
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -170,31 +145,13 @@ def is_valid_config(data: Any) -> bool:
     if not isinstance(data, dict):
         return False
 
-    required_keys = ["work_start", "work_end", "work_days", "daily_target_hours"]
+    required_keys = ["daily_target_hours"]
     for key in required_keys:
         if key not in data:
             return False
 
-    # Check times
-    if not (isinstance(data["work_start"], str) and TIME_REGEX.match(data["work_start"])):
-        return False
-    if not (isinstance(data["work_end"], str) and TIME_REGEX.match(data["work_end"])):
-        return False
-
-    # Check work days
-    if not isinstance(data["work_days"], list):
-        return False
-    if not data["work_days"] or not all(d in VALID_DAYS for d in data["work_days"]):
-        return False
-
     # Check numeric bounds
     if not (isinstance(data["daily_target_hours"], (int, float)) and data["daily_target_hours"] > 0):
-        return False
-
-    # A working window must move forward in time: night shifts are not
-    # supported (D4). Comparing "HH:MM" strings lexicographically is exact for
-    # zero-padded 24-hour times.
-    if data["work_end"] <= data["work_start"]:
         return False
 
     return True
@@ -220,24 +177,13 @@ def load_config(path: Path | None = None) -> Config:
         merged: dict[str, Any] = dict(DEFAULT_CONFIG)
         merged.update(data)
 
-        # Sanitize holidays
-        holidays_clean = [
-            h.strip() for h in merged.get("holidays", [])
-            if isinstance(h, str) and DATE_REGEX.match(h.strip())
-        ]
-
         cfg = Config(
-            work_start=str(merged["work_start"]),
-            work_end=str(merged["work_end"]),
-            work_days=list(merged["work_days"]),
             daily_target_hours=float(merged["daily_target_hours"]),
             weekly_target_hours=float(merged.get("weekly_target_hours", 40.0)),
             grace_period_seconds=int(merged.get("grace_period_seconds", 180)),
             tick_interval_seconds=int(merged.get("tick_interval_seconds", 5)),
             autostart_enabled=bool(merged.get("autostart_enabled", True)),
             language=str(merged.get("language", "en")).lower() if str(merged.get("language", "en")).lower() in ("en", "ar") else "en",
-            holidays=holidays_clean,
-            enable_end_of_day_notification=bool(merged.get("enable_end_of_day_notification", True)),
             enable_stretch_reminder=bool(merged.get("enable_stretch_reminder", True)),
             stretch_reminder_minutes=int(merged.get("stretch_reminder_minutes", 120)),
             enable_auto_weekly_backup=bool(merged.get("enable_auto_weekly_backup", True)),
@@ -252,6 +198,9 @@ def load_config(path: Path | None = None) -> Config:
             enable_dashboard_server=bool(merged.get("enable_dashboard_server", True)),
             log_level=normalize_log_level(merged.get("log_level", DEFAULT_LOG_LEVEL)),
         )
+        if {"work_start", "work_end", "work_days", "holidays"}.intersection(data):
+            logger.info("Removing obsolete local work schedule from configuration.")
+            cfg.save(config_path)
         return cfg
 
     except Exception as exc:

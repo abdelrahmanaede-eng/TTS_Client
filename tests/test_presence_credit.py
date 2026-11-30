@@ -37,10 +37,6 @@ def _metrics(d: date, events: list[int], sessions: list[dict[str, Any]], credits
         target_date=d,
         events=events,
         sessions=sessions,
-        work_start=time(9, 30),
-        work_end=time(17, 30),
-        work_days=WORK_DAYS,
-        holidays=[],
         daily_target_hours=8.0,
         grace_seconds=180,
         is_live=False,
@@ -268,9 +264,6 @@ class TestTrackerPresenceCredit(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.tmp_dir.name) / "test.db")
         self.config = Config(
-            work_start="09:30",
-            work_end="17:30",
-            work_days=WORK_DAYS,
             daily_target_hours=8.0,
             grace_period_seconds=180,
             active_check_enabled=True,

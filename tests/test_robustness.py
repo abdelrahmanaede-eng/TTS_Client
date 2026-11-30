@@ -85,9 +85,6 @@ class TestDayAndClockChanges(unittest.TestCase):
         # Both Monday and Tuesday are work days, so the overtime state machine is
         # the only thing that closes the session across midnight.
         self.config = Config(
-            work_start="09:30",
-            work_end="17:30",
-            work_days=["Mon", "Tue"] + WORK_DAYS,
             grace_period_seconds=180,
             active_check_enabled=False,
         )
@@ -162,10 +159,6 @@ class TestMeetingOverlappingBreak(unittest.TestCase):
             target_date=d,
             events=[],
             sessions=sessions,
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=WORK_DAYS,
-            holidays=[],
             daily_target_hours=8.0,
             grace_seconds=180,
             is_live=False,
@@ -284,7 +277,7 @@ class TestCsvExport(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.tmp_path = Path(self.tmp_dir.name)
         self.db = Database(self.tmp_path / "data.db")
-        self.config = Config(work_days=WORK_DAYS)
+        self.config = Config()
         self.day = date(2026, 11, 9)
         pid = self.db.add_project("مشروع ألف")
         base = _ts(self.day, 10, 0)

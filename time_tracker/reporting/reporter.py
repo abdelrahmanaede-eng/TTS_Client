@@ -245,8 +245,8 @@ def export_report(
         # totals of purged days stay exactly the same.
         metrics = get_day_metrics(db, config, cur_date, half_day_dates=half_day_dates)
         # B17: identical row policy to the CSV export. A day is listed when it has
-        # data or when it is a working day (an absent workday is still reported).
-        if not _day_has_data(db, cur_date) and not (metrics.is_work_day and not metrics.is_holiday):
+        # data. The local client has no authoritative work calendar for empty days.
+        if not _day_has_data(db, cur_date) and not metrics.has_activity:
             cur_date += timedelta(days=1)
             continue
 
@@ -732,7 +732,7 @@ def _daily_summary_rows(
             m.worked_seconds > 0 or m.meeting_seconds > 0
             or m.break_seconds > 0 or m.overtime_seconds > 0
         )
-        if has_data or (m.is_work_day and not m.is_holiday):
+        if has_data or m.has_activity:
             rows.append([
                 cur.isoformat(),
                 m.day_name,

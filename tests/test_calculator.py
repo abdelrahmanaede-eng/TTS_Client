@@ -7,7 +7,7 @@ work-window clipping, non-work days, meeting-active union, and midnight splittin
 from __future__ import annotations
 
 import unittest
-from datetime import date, time
+from datetime import date
 
 from time_tracker.core.calculator import (
     calculate_active_seconds,
@@ -18,7 +18,6 @@ from time_tracker.core.calculator import (
     events_to_active_intervals,
     format_duration_hm,
     get_day_boundaries,
-    get_work_window_for_day,
     intersect_intervals,
     merge_intervals,
     split_session_by_days,
@@ -90,48 +89,28 @@ class TestCalculatorCore(unittest.TestCase):
         self.assertEqual(strict_sec, 14 * 60)
         self.assertEqual(live_sec, (14 + 3) * 60)
 
-    def test_work_window_clipping(self) -> None:
-        """Activity outside work hours on a work day is clipped to the work window."""
+    def test_activity_is_counted_without_a_local_work_window(self) -> None:
+        """Activity before and after the former schedule window remains observable."""
         target_date = date(2026, 11, 9)  # Monday (work day)
         day_start, _ = get_day_boundaries(target_date)
-
-        # Work window 09:30 to 17:30
-        work_start = time(9, 30)
-        work_end = time(17, 30)
-        work_days = ["Sun", "Mon", "Tue", "Wed", "Thu"]
-
-        # Activity 1: 09:00 to 09:57 with 1-min intervals.
-        # Inside work window (starts 09:30): 09:30 to 09:57 (27 min), plus 3 min grace at 09:57 -> 30 min (1800s).
         ev_morning = [day_start + 9 * 3600 + i * 60 for i in range(58)]  # i=0 (09:00) to i=57 (09:57)
-
-        # Activity 2: 17:00 to 18:00 with 1-min intervals.
-        # Inside work window (ends 17:30): 17:00 to 17:30 -> 30 min (1800s). Everything after 17:30 is clipped.
         ev_evening = [day_start + 17 * 3600 + i * 60 for i in range(61)]  # 17:00 to 18:00
 
-        all_events = ev_morning + ev_evening
         metrics = calculate_day_metrics(
             target_date=target_date,
-            events=all_events,
+            events=ev_morning + ev_evening,
             sessions=[],
-            work_start=work_start,
-            work_end=work_end,
-            work_days=work_days,
-            daily_target_hours=8.0,
-            grace_seconds=180,
-            is_live=False,
         )
 
-        # Total worked hours should be exactly 30m + 30m = 60m = 1.00 hour (3600s)
-        self.assertEqual(metrics.worked_seconds, 3600)
-        self.assertEqual(metrics.worked_hours, 1.0)
+        self.assertEqual(metrics.worked_seconds, 7380)
+        self.assertEqual(metrics.worked_hours, 2.05)
         self.assertEqual(metrics.overtime_seconds, 0)
-        self.assertEqual(metrics.remaining_hours, 7.0)
+        self.assertEqual(metrics.remaining_hours, 5.95)
 
-    def test_non_work_day_without_and_with_overtime(self) -> None:
-        """On a Friday (non-work day), activity is ignored unless accepted as Overtime."""
+    def test_weekend_activity_is_not_classified_by_local_calendar(self) -> None:
+        """A local weekday setting cannot suppress activity on a Friday."""
         target_date = date(2026, 11, 13)  # Friday (non-work day)
         day_start, _ = get_day_boundaries(target_date)
-        work_days = ["Sun", "Mon", "Tue", "Wed", "Thu"]
 
         # 2 hours of activity from 10:00 to 12:00
         events = [day_start + 10 * 3600 + i * 60 for i in range(121)]
@@ -141,11 +120,8 @@ class TestCalculatorCore(unittest.TestCase):
             target_date=target_date,
             events=events,
             sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
         )
-        self.assertEqual(metrics_no_ot.worked_seconds, 0)
+        self.assertEqual(metrics_no_ot.worked_seconds, 2 * 3600 + 180)
         self.assertEqual(metrics_no_ot.overtime_seconds, 0)
 
         # Case B: Overtime session accepted covering 10:00 to 12:00
@@ -159,11 +135,8 @@ class TestCalculatorCore(unittest.TestCase):
             target_date=target_date,
             events=events,
             sessions=[ot_session],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
         )
-        self.assertEqual(metrics_with_ot.worked_seconds, 0)
+        self.assertEqual(metrics_with_ot.worked_seconds, 180)
         self.assertEqual(metrics_with_ot.overtime_seconds, 2 * 3600)
         self.assertEqual(metrics_with_ot.overtime_hours, 2.0)
 
@@ -187,9 +160,6 @@ class TestCalculatorCore(unittest.TestCase):
             target_date=target_date,
             events=active_events,
             sessions=[meeting],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=["Sun", "Mon", "Tue", "Wed", "Thu"],
         )
 
         # Span from 10:00 to 11:00 is exactly 60 minutes (3600s).
@@ -231,133 +201,12 @@ class TestCalculatorCore(unittest.TestCase):
             target_date=target_date,
             events=events,
             sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=["Sun", "Mon", "Tue", "Wed", "Thu"],
             daily_target_hours=8.0,
         )
         # B12: a finished day keeps the 180 s tail of its last event (5 h + 3 min).
         self.assertEqual(metrics.worked_hours, 5.05)
         self.assertEqual(metrics.target_hours, 8.0)
         self.assertEqual(metrics.remaining_hours, 2.95)
-
-    def test_late_arrival_calculation(self) -> None:
-        """late_seconds measures first activity beyond work_start + grace."""
-        target_date = date(2026, 11, 9)  # Monday (work day)
-        day_start, _ = get_day_boundaries(target_date)
-        work_days = ["Sun", "Mon", "Tue", "Wed", "Thu"]
-
-        # First activity at 11:00 -> late = 11:00 - (09:30 + 3m grace) = 1h 27m
-        late_events = [day_start + 11 * 3600 + i * 60 for i in range(31)]
-        late_metrics = calculate_day_metrics(
-            target_date=target_date,
-            events=late_events,
-            sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
-            grace_seconds=180,
-        )
-        self.assertEqual(late_metrics.late_seconds, 1 * 3600 + 27 * 60)
-        self.assertEqual(late_metrics.late_formatted, "1h 27m")
-
-        # First activity at 09:30 (on time) -> no late
-        on_time_events = [day_start + 9 * 3600 + 30 * 60 + i * 60 for i in range(31)]
-        on_time_metrics = calculate_day_metrics(
-            target_date=target_date,
-            events=on_time_events,
-            sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
-            grace_seconds=180,
-        )
-        self.assertEqual(on_time_metrics.late_seconds, 0)
-
-        # First activity within grace (09:32) -> still on time
-        grace_events = [day_start + 9 * 3600 + 32 * 60 + i * 60 for i in range(31)]
-        grace_metrics = calculate_day_metrics(
-            target_date=target_date,
-            events=grace_events,
-            sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
-            grace_seconds=180,
-        )
-        self.assertEqual(grace_metrics.late_seconds, 0)
-
-        # Non-work day: never late
-        friday = date(2026, 11, 13)
-        f_day_start, _ = get_day_boundaries(friday)
-        friday_events = [f_day_start + 11 * 3600 + i * 60 for i in range(31)]
-        friday_metrics = calculate_day_metrics(
-            target_date=friday,
-            events=friday_events,
-            sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
-        )
-        self.assertEqual(friday_metrics.late_seconds, 0)
-
-    def test_shift_remaining_countdown(self) -> None:
-        """shift_remaining_seconds counts down to work_end for the live day."""
-        target_date = date(2026, 11, 9)  # Monday (work day)
-        day_start, _ = get_day_boundaries(target_date)
-        work_days = ["Sun", "Mon", "Tue", "Wed", "Thu"]
-        events = [day_start + 11 * 3600 + i * 60 for i in range(31)]
-
-        # Live at 15:00 -> 17:30 - 15:00 = 2h 30m
-        mid_shift = calculate_day_metrics(
-            target_date=target_date,
-            events=events,
-            sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
-            is_live=True,
-            now_ts=day_start + 15 * 3600,
-        )
-        self.assertEqual(mid_shift.shift_remaining_seconds, 2 * 3600 + 30 * 60)
-
-        # Live before work start -> full shift length (8h)
-        before_shift = calculate_day_metrics(
-            target_date=target_date,
-            events=[],
-            sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
-            is_live=True,
-            now_ts=day_start + 8 * 3600,
-        )
-        self.assertEqual(before_shift.shift_remaining_seconds, 8 * 3600)
-
-        # Live after shift end -> 0
-        after_shift = calculate_day_metrics(
-            target_date=target_date,
-            events=events,
-            sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
-            is_live=True,
-            now_ts=day_start + 18 * 3600,
-        )
-        self.assertEqual(after_shift.shift_remaining_seconds, 0)
-
-        # Past day (not live) -> 0 regardless of activity
-        past_day = calculate_day_metrics(
-            target_date=target_date,
-            events=events,
-            sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
-            is_live=False,
-        )
-        self.assertEqual(past_day.shift_remaining_seconds, 0)
 
     def test_calculate_app_usage(self) -> None:
         """Verify active application time breakdown and percentages."""
@@ -394,33 +243,16 @@ class TestCalculatorCore(unittest.TestCase):
         self.assertAlmostEqual(app_map["chrome.exe"].percentage, 41.7, places=1)
         self.assertAlmostEqual(app_map["excel.exe"].percentage, 16.7, places=1)
 
-    def test_holiday_treated_as_non_work_day(self) -> None:
-        """Official holidays in config act as non-work days (like Friday/Saturday)."""
-        target_date = date(2026, 11, 9)  # Monday
-        work_days = ["Sun", "Mon", "Tue", "Wed", "Thu"]
-        holidays = ["2026-11-09"]  # Monday marked as holiday
-
-        # Work window should be None on holiday
-        win = get_work_window_for_day(
-            target_date, time(9, 30), time(17, 30), work_days, holidays=holidays
-        )
-        self.assertIsNone(win)
-
     def test_half_day_mode_target(self) -> None:
         """Half-day mode uses 4.0h target hours."""
         target_date = date(2026, 11, 9)
         day_start, _ = get_day_boundaries(target_date)
-        work_days = ["Sun", "Mon", "Tue", "Wed", "Thu"]
-
         # 3 hours of activity
         events = [day_start + 10 * 3600 + i * 60 for i in range(181)]
         metrics = calculate_day_metrics(
             target_date=target_date,
             events=events,
             sessions=[],
-            work_start=time(9, 30),
-            work_end=time(17, 30),
-            work_days=work_days,
             daily_target_hours=4.0,  # Half-day
         )
         # 3 h of activity plus the 3-minute day-close tail (B12).

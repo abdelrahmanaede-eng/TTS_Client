@@ -3,8 +3,7 @@
 Covers the product decisions D1-D6 and the P0/P1 items:
 
 * D2 break accounting (disjoint from Worked/Overtime/Meeting)
-* D3 non-work day activity is Overtime only
-* D4 work window validation
+* D3 no local schedule is inferred for workday or overtime classification
 * D5 presence-confirmation credit cap
 * D6 export folder choice
 * P0-4 half-day target, P0-5 i18n keys, P0-6 dialog flag, P0-7 update path
@@ -34,7 +33,7 @@ from time_tracker.core.calculator import (
     half_day_target_hours,
     presence_credit_intervals,
 )
-from time_tracker.core.config import APP_VERSION, DEFAULT_CONFIG, Config, is_valid_config, load_config
+from time_tracker.core.config import APP_VERSION, Config, is_valid_config, load_config
 from time_tracker.core.database import SCHEMA_VERSION, Database
 from time_tracker.localization.i18n import TRANSLATIONS
 from time_tracker.reporting.reporter import documents_folder_is_cloud_synced, export_csv_bundle
@@ -42,9 +41,6 @@ from time_tracker.core.retention import get_day_metrics
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.system.updater import is_plain_filename, resolve_installer_path
 from time_tracker.reporting.visualizer import build_dashboard_data, generate_dashboard_html
-
-WORK_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu"]
-
 
 def _ts(d: date, hour: int, minute: int = 0) -> int:
     return int(datetime.combine(d, dt_time(hour, minute)).timestamp())
@@ -55,16 +51,11 @@ def _metrics(
     events: list[int],
     sessions: list[dict[str, Any]],
     daily_target: float = 8.0,
-    holidays: list[str] | None = None,
 ) -> Any:
     return calculate_day_metrics(
         target_date=d,
         events=events,
         sessions=sessions,
-        work_start=dt_time(9, 30),
-        work_end=dt_time(17, 30),
-        work_days=WORK_DAYS,
-        holidays=holidays or [],
         daily_target_hours=daily_target,
         grace_seconds=180,
         is_live=False,
@@ -127,19 +118,18 @@ class TestBreakAccounting(unittest.TestCase):
         events = [_ts(d, 9, 30) + i * 60 for i in range(10 * 60 + 1)]
         ot = _session("overtime", _ts(d, 17, 30), _ts(d, 19, 30), source="auto")
         m = _metrics(d, events, [ot])
-        self.assertEqual(m.worked_seconds, 8 * 3600)
+        self.assertEqual(m.worked_seconds, 8 * 3600 + 180)
         self.assertEqual(m.overtime_seconds, 2 * 3600)
         # The evening is overtime, never break.
         self.assertEqual(m.break_seconds, 0)
 
-    def test_lunch_gap_inside_window_is_break(self) -> None:
-        """D2: unworked time inside the work window is break."""
+    def test_idle_gaps_are_not_inferred_as_breaks(self) -> None:
+        """Without a server-owned shift, idle gaps cannot be classified as breaks."""
         d = date(2026, 11, 9)
         events = [_ts(d, 9, 30) + i * 60 for i in range(121)]  # 09:30–11:30
         events += [_ts(d, 12, 30) + i * 60 for i in range(121)]  # 12:30–14:30
         m = _metrics(d, events, [])
-        # 11:33 (end of the tail) .. 12:30 is the lunch gap = 57 minutes.
-        self.assertEqual(m.break_seconds, 57 * 60)
+        self.assertEqual(m.break_seconds, 0)
 
     def test_manual_break_overlapping_typing_is_not_double_counted(self) -> None:
         """D2: break is disjoint from Worked, even for a manual break session."""
@@ -171,16 +161,11 @@ class TestBreakAccounting(unittest.TestCase):
                 sessions.append(_session("break", s, s + rng.randrange(300, 3600)))
 
             m = _metrics(d, events, sessions)
-            # D1: on a work day, meeting time is a subset of Worked + Overtime.
-            # (On a non-work day without accepted overtime the meeting is reported
-            # but booked as neither, per D3.)
-            if m.is_work_day:
-                self.assertLessEqual(m.meeting_seconds, m.worked_seconds + m.overtime_seconds + 1)
-            # D2: break never exceeds the inside-window presence span.
-            win_start, win_end = get_day_boundaries(d)
-            win_start = max(win_start, _ts(d, 9, 30))
-            win_end = min(win_end, _ts(d, 17, 30))
-            self.assertLessEqual(m.break_seconds, max(0, win_end - win_start))
+            self.assertLessEqual(
+                m.meeting_seconds,
+                m.worked_seconds + m.overtime_seconds + m.unclassified_meeting_seconds + 1,
+            )
+            self.assertLessEqual(m.break_seconds, 24 * 3600)
             # Nothing is negative.
             self.assertGreaterEqual(min(m.worked_seconds, m.overtime_seconds, m.break_seconds), 0)
 
@@ -189,20 +174,19 @@ class TestBreakAccounting(unittest.TestCase):
 # D3 / P1-2: non-work days
 # ---------------------------------------------------------------------------
 
-class TestNonWorkDayOvertime(unittest.TestCase):
-    def test_saturday_meeting_without_overtime_is_not_worked(self) -> None:
-        """D3: a weekend meeting without accepted overtime is never Worked."""
+class TestScheduleFreeClassification(unittest.TestCase):
+    def test_weekend_meeting_is_observed_worked_time(self) -> None:
+        """A weekday or local holiday setting cannot suppress observed activity."""
         saturday = date(2026, 11, 7)
         meeting = _session("meeting", _ts(saturday, 10, 0), _ts(saturday, 12, 0))
         m = _metrics(saturday, [], [meeting])
-        self.assertFalse(m.is_work_day)
-        self.assertEqual(m.worked_seconds, 0)
+        self.assertTrue(m.has_activity)
+        self.assertEqual(m.worked_seconds, 2 * 3600)
         self.assertEqual(m.overtime_seconds, 0)
         # The meeting itself is still reported.
         self.assertEqual(m.meeting_seconds, 2 * 3600)
 
-    def test_saturday_meeting_with_overtime_is_overtime(self) -> None:
-        """D3: the same activity counts as Overtime once it is accepted."""
+    def test_explicit_overtime_interval_remains_separately_recorded(self) -> None:
         saturday = date(2026, 11, 7)
         meeting = _session("meeting", _ts(saturday, 10, 0), _ts(saturday, 12, 0))
         ot = _session("overtime", _ts(saturday, 10, 0), _ts(saturday, 12, 0), source="auto")
@@ -210,11 +194,11 @@ class TestNonWorkDayOvertime(unittest.TestCase):
         self.assertEqual(m.worked_seconds, 0)
         self.assertEqual(m.overtime_seconds, 2 * 3600)
 
-    def test_holiday_activity_without_overtime_is_not_worked(self) -> None:
+    def test_activity_is_not_classified_by_local_holiday(self) -> None:
         d = date(2026, 11, 9)
         events = [_ts(d, 10, 0) + i * 60 for i in range(60)]
-        m = _metrics(d, events, [], holidays=["2026-11-09"])
-        self.assertEqual(m.worked_seconds, 0)
+        m = _metrics(d, events, [])
+        self.assertEqual(m.worked_seconds, 62 * 60)
         self.assertEqual(m.overtime_seconds, 0)
 
 
@@ -222,45 +206,27 @@ class TestNonWorkDayOvertime(unittest.TestCase):
 # D4 / P0-2: work window validation
 # ---------------------------------------------------------------------------
 
-class TestWorkWindowValidation(unittest.TestCase):
-    def _data(self, **overrides: Any) -> dict[str, Any]:
-        data = {
-            "work_start": "09:00",
-            "work_end": "17:00",
-            "work_days": ["Mon"],
-            "daily_target_hours": 8.0,
-        }
-        data.update(overrides)
-        return data
-
-    def test_valid_window_accepted(self) -> None:
-        self.assertTrue(is_valid_config(self._data()))
-
-    def test_reversed_window_rejected(self) -> None:
-        """D4: night shifts are not supported."""
-        self.assertFalse(is_valid_config(self._data(work_start="17:30", work_end="09:00")))
-
-    def test_equal_window_rejected(self) -> None:
-        self.assertFalse(is_valid_config(self._data(work_start="09:00", work_end="09:00")))
-
-    def test_load_config_falls_back_to_defaults(self) -> None:
-        """An invalid file must never block startup: defaults are used instead."""
+class TestLegacyScheduleConfigMigration(unittest.TestCase):
+    def test_obsolete_schedule_values_are_removed_from_config(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "config.json"
             path.write_text(
                 json.dumps(
                     {
-                        "work_start": "20:00",
-                        "work_end": "08:00",
-                        "work_days": ["Mon"],
+                        "work_start": "invalid",
+                        "work_end": "invalid",
+                        "work_days": [],
+                        "holidays": ["2026-11-09"],
                         "daily_target_hours": 8.0,
                     }
                 ),
                 encoding="utf-8",
             )
             cfg = load_config(path)
-            self.assertEqual(cfg.work_start, DEFAULT_CONFIG["work_start"])
-            self.assertEqual(cfg.work_end, DEFAULT_CONFIG["work_end"])
+            self.assertTrue(is_valid_config({"daily_target_hours": 8.0}))
+            self.assertFalse(any(hasattr(cfg, key) for key in ("work_start", "work_end", "work_days", "holidays")))
+            saved = json.loads(path.read_text(encoding="utf-8"))
+            self.assertFalse(any(key in saved for key in ("work_start", "work_end", "work_days", "holidays")))
 
 
 # ---------------------------------------------------------------------------
@@ -289,7 +255,7 @@ class TestPresenceCapAndHalfDay(unittest.TestCase):
             cfg = Config(daily_target_hours=6.0)
             d = date(2026, 11, 9)
             metrics = get_day_metrics(db, cfg, d, half_day_dates={d})
-            self.assertEqual(metrics.target_hours, 3.0)
+            self.assertEqual(metrics.target_hours, 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -457,9 +423,6 @@ class TestPauseFlag(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.tmp.name) / "pause.db")
         self.config = Config(
-            work_start="09:30",
-            work_end="17:30",
-            work_days=WORK_DAYS,
             daily_target_hours=8.0,
             active_check_enabled=False,
         )
@@ -540,9 +503,6 @@ class TestSmallFixes(unittest.TestCase):
         self.update_dir = Path(self.tmp.name) / "updates"
         self.update_dir.mkdir()
         self.config = Config(
-            work_start="09:30",
-            work_end="17:30",
-            work_days=WORK_DAYS,
             active_check_enabled=False,
             update_source_path=str(self.update_dir),
         )
@@ -639,8 +599,7 @@ class TestExportsAndDashboard(unittest.TestCase):
             end = date(2026, 11, 10)
             for i in range(30):
                 day = end - timedelta(days=i)
-                if day.strftime("%a") in WORK_DAYS:
-                    db.record_input_event(_ts(day, 10, 0))
+                db.record_input_event(_ts(day, 10, 0))
             data = build_dashboard_data(db, Config(), end)
             # Only the 14-day working set is compiled in full; older days are
             # summary-only payloads (item 1 keeps those summaries fresh).

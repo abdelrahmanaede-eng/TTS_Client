@@ -48,7 +48,7 @@ def _tracker(tmp_path, clock: Clock) -> tuple[ActivityTracker, Database]:
     db = Database(tmp_path / "data.db")
     # Keep the automatic GitHub update check out of the test.
     db.set_setting("last_update_check_date", clock.now().date().isoformat())
-    config = Config(work_start="09:30", work_end="17:30", work_days=["Mon", "Tue", "Wed", "Thu", "Sun"])
+    config = Config()
     tracker = ActivityTracker(
         db=db,
         config=config,

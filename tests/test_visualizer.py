@@ -78,7 +78,7 @@ class TestVisualizer(unittest.TestCase):
 
         self.assertIn("<!DOCTYPE html>", html)
         self.assertIn("BUSSMA_TTS — Time Tracking System", html)
-        self.assertIn("Interactive Work-Window Timeline", html)
+        self.assertIn("Interactive Activity Timeline", html)
         self.assertIn("Top Applications", html)
         self.assertIn("Hourly Activity Breakdown", html)
         self.assertIn("Recorded Sessions Log", html)

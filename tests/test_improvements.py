@@ -112,7 +112,7 @@ class TestProposal2DashboardServerAndApi(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.tmp.name) / "test.db")
-        self.config = Config(work_days=["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])
+        self.config = Config()
 
     def tearDown(self) -> None:
         stop_dashboard_server()
@@ -166,7 +166,7 @@ class TestProposal3PDFExport(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.tmp.name) / "test.db")
-        self.config = Config(work_days=["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])
+        self.config = Config()
 
     def tearDown(self) -> None:
         self.tmp.cleanup()

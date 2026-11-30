@@ -1,4 +1,4 @@
-"""Tests for the work-window (instead of fixed 24h) dashboard timeline."""
+"""Tests for the activity-based timeline with no local work calendar."""
 
 from __future__ import annotations
 
@@ -29,20 +29,20 @@ def _ts(d: date, hour: int, minute: int = 0) -> int:
 
 
 class TestTimelineWindow(unittest.TestCase):
-    def test_work_window_with_margin(self) -> None:
+    def test_empty_day_uses_full_calendar_day(self) -> None:
         cfg = Config()
         start, end = _timeline_window(WORK_DAY, [], [], [], cfg)
-        self.assertEqual(datetime.fromtimestamp(start).strftime("%H:%M"), "09:00")
-        self.assertEqual(datetime.fromtimestamp(end).strftime("%H:%M"), "18:00")
+        self.assertEqual(datetime.fromtimestamp(start).strftime("%H:%M"), "00:00")
+        self.assertEqual(datetime.fromtimestamp(end).strftime("%H:%M"), "00:00")
 
-    def test_window_expands_for_overtime(self) -> None:
+    def test_window_centers_on_observed_activity(self) -> None:
         cfg = Config()
         events = [_ts(WORK_DAY, 20)]
         start, end = _timeline_window(WORK_DAY, events, [], [], cfg)
-        self.assertLessEqual(datetime.fromtimestamp(start).hour, 9)
-        self.assertGreaterEqual(datetime.fromtimestamp(end).hour, 20)
+        self.assertEqual(datetime.fromtimestamp(start).strftime("%H:%M"), "19:30")
+        self.assertEqual(datetime.fromtimestamp(end).strftime("%H:%M"), "20:30")
 
-    def test_blocks_use_window_not_24h(self) -> None:
+    def test_blocks_use_observed_activity_window_not_24h(self) -> None:
         cfg = Config()
         events = [_ts(WORK_DAY, 10), _ts(WORK_DAY, 11)]
         window = _timeline_window(WORK_DAY, events, [], [], cfg)
@@ -60,7 +60,7 @@ class TestTimelineWindow(unittest.TestCase):
         self.assertTrue(old_worked)
         self.assertGreater(
             worked[0]["width_pct"], old_worked[0]["width_pct"] * 2,
-            "the work-window view should make the same block at least twice as wide",
+            "the activity-window view should make the same block at least twice as wide",
         )
         self.assertLessEqual(worked[0]["start_pct"] + worked[0]["width_pct"], 100.0)
 
@@ -75,11 +75,11 @@ class TestTimelineWindow(unittest.TestCase):
             db.record_input_event(_ts(WORK_DAY, 10), app_name="chrome.exe")
             data = build_dashboard_data(db, Config(), WORK_DAY)
             win = data.get("timeline_window") or {}
-            self.assertEqual(win.get("start_label"), "09:00")
-            self.assertEqual(win.get("end_label"), "18:00")
+            self.assertEqual(win.get("start_label"), "09:30")
+            self.assertEqual(win.get("end_label"), "10:30")
 
             html = generate_dashboard_html(data)
-            self.assertIn("Interactive Work-Window Timeline", html)
+            self.assertIn("Interactive Activity Timeline", html)
             self.assertIn("timeline_window", html)
             self.assertIn("CURRENT_DATA.timeline_window", html)
             self.assertNotIn("Interactive 24-Hour Timeline Stream", html)

@@ -81,35 +81,6 @@ def enforce_single_instance() -> None:
 
 
 
-def check_config_integrity(db: Database, config: Config) -> None:
-    """Detect if work_end or work_days changed and confirm on startup to prevent accidental edits."""
-    prev_end = db.get_setting("known_work_end")
-    prev_days = db.get_setting("known_work_days")
-    curr_days_str = ",".join(sorted(config.work_days))
-
-    if prev_end and prev_days:
-        if prev_end != config.work_end or prev_days != curr_days_str:
-            res = ctypes.windll.user32.MessageBoxW(
-                0,
-                f"TimeTracker configuration change detected:\n\n"
-                f"• Work End: {prev_end} → {config.work_end}\n"
-                f"• Work Days: {prev_days} → {curr_days_str}\n\n"
-                f"Do you want to confirm and apply these changes?",
-                "TimeTracker — Config Change Confirmation",
-                0x24,  # MB_YESNO | MB_ICONQUESTION
-            )
-            if res != 6:  # IDYES is 6
-                # Revert to previous
-                config.work_end = prev_end
-                config.work_days = prev_days.split(",")
-                config.save()
-                logging.info("Config changes reverted based on user prompt.")
-                return
-
-    db.set_setting("known_work_end", config.work_end)
-    db.set_setting("known_work_days", curr_days_str)
-
-
 def _tracker_auth_error_text(error: TrackerAuthError, lang: str) -> str:
     messages = {
         "auth.invalid_credentials": "tracker_login_invalid_credentials",
@@ -347,11 +318,6 @@ def main() -> None:
         if auth_session is None:
             logging.info("No authenticated ERP session; exiting before tracker startup.")
             sys.exit(0)
-        if not autostart_launch:
-            # The integrity confirmation is a modal window; an autostart launch
-            # must stay hidden and never prompt.
-            check_config_integrity(db, config)
-
         # Respect the autostart state actually configured on this machine: the
         # installer task and the Settings toggle are the sources of truth, so a
         # user who unchecked "start with Windows" is never silently overridden.

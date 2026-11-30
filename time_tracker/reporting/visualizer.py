@@ -45,7 +45,6 @@ from time_tracker.core.calculator import (
     events_to_active_intervals,
     format_duration_hm,
     get_day_boundaries,
-    get_work_window_for_day,
     intersect_intervals,
     merge_intervals,
     subtract_intervals,
@@ -92,11 +91,6 @@ def _get_hourly_breakdown(
 ) -> list[dict[str, Any]]:
     """Compute per-hour breakdown (hours 0..23) of worked, meeting, break, and overtime seconds."""
     day_start_ts, day_end_ts = get_day_boundaries(target_date)
-    work_win = get_work_window_for_day(
-        target_date, config.work_start_time, config.work_end_time, config.work_days, config.holidays
-    )
-    is_work_day = work_win is not None
-
     # Base active intervals
     active_intervals = events_to_active_intervals(events, config.grace_period_seconds, is_live=False)
     active_intervals = clip_intervals(active_intervals, day_start_ts, day_end_ts)
@@ -126,20 +120,8 @@ def _get_hourly_breakdown(
     worked_intervals = []
     overtime_active = []
 
-    if is_work_day and work_win:
-        w_start, w_end = work_win
-        in_win = clip_intervals(active_or_meeting, w_start, w_end)
-        worked_intervals.extend(in_win)
-
-        outside_win = subtract_intervals(active_or_meeting, [(w_start, w_end)])
-        overtime_active.extend(intersect_intervals(outside_win, ot_intervals))
-
-        # Meetings outside work hours not in OT count as worked
-        out_meetings = intersect_intervals(meeting_intervals, outside_win)
-        worked_intervals.extend(subtract_intervals(out_meetings, ot_intervals))
-    else:
-        overtime_active.extend(intersect_intervals(active_or_meeting, ot_intervals))
-        worked_intervals.extend(subtract_intervals(meeting_intervals, ot_intervals))
+    overtime_active.extend(intersect_intervals(active_or_meeting, ot_intervals))
+    worked_intervals.extend(subtract_intervals(active_or_meeting, overtime_active))
 
     final_worked = subtract_intervals(merge_intervals(worked_intervals), ot_intervals)
     final_ot = merge_intervals(overtime_active)
@@ -176,10 +158,8 @@ def _timeline_window(
 ) -> tuple[int, int]:
     """Return the visible timeline span for a day.
 
-    Instead of a fixed 00:00–24:00 ruler, use the configured working window plus
-    the actual first/last activity (so overtime stays visible), with a small
-    margin. This makes a normal 09:30–17:30 day fill the track instead of ~1/3
-    of it. Falls back to 08:00–18:00 for a day with no data and no work window.
+    Use the actual first/last activity with a small margin. When no activity is
+    available, show the full calendar day rather than assuming a work schedule.
     """
     day_start, day_end = get_day_boundaries(d)
     margin = 30 * 60
@@ -194,15 +174,10 @@ def _timeline_window(
             if value is not None and day_start <= int(value) < day_end:
                 stamps.append(int(value))
 
-    work_win = get_work_window_for_day(
-        d, config.work_start_time, config.work_end_time, config.work_days, config.holidays
-    )
-    if work_win:
-        start, end = work_win[0] - margin, work_win[1] + margin
-    elif stamps:
+    if stamps:
         start, end = min(stamps) - margin, max(stamps) + margin
     else:
-        start, end = day_start + 8 * 3600, day_start + 18 * 3600
+        start, end = day_start, day_end
 
     if stamps:
         start, end = min(start, min(stamps) - margin), max(end, max(stamps) + margin)
@@ -308,11 +283,6 @@ def _get_status_timeline_blocks(
     """Convert status (Worked, Meeting, Break, Overtime) into horizontal timeline blocks."""
     day_start_ts, day_end_ts = get_day_boundaries(target_date)
     win_start, win_end = window or (day_start_ts, day_end_ts)
-    work_win = get_work_window_for_day(
-        target_date, config.work_start_time, config.work_end_time, config.work_days, config.holidays
-    )
-    is_work_day = work_win is not None
-
     blocks: list[dict[str, Any]] = []
 
     # 1. Sessions first
@@ -348,19 +318,9 @@ def _get_status_timeline_blocks(
 
     for st, et in pure_active:
         if et > st:
-            # Determine if this was inside or outside work hours
-            in_work = False
-            if is_work_day and work_win:
-                win_s, win_e = work_win
-                if st >= win_s and et <= win_e:
-                    in_work = True
-
-            btype = "worked" if in_work else "idle_activity"
-            blabel = "Active (Worked)" if in_work else "Active (Off-hours)"
-
             blocks.append({
-                "type": btype,
-                "label": blabel,
+                "type": "worked",
+                "label": "Tracked activity",
                 "start_ts": st,
                 "end_ts": et,
                 "duration_sec": et - st,
@@ -632,7 +592,7 @@ def _build_single_day_data(
         "date_str": d.strftime("%Y-%m-%d"),
         "date_display": d.strftime("%A, %B %d, %Y"),
         "day_name": metrics.day_name,
-        "is_work_day": metrics.is_work_day,
+        "has_activity": metrics.has_activity,
         "worked_hours": metrics.worked_hours,
         "worked_formatted": metrics.worked_formatted,
         "target_hours": metrics.target_hours,
@@ -647,9 +607,6 @@ def _build_single_day_data(
         "break_formatted": metrics.break_formatted,
         "remaining_hours": metrics.remaining_hours,
         "remaining_formatted": metrics.remaining_formatted,
-        "shift_remaining_formatted": metrics.shift_remaining_formatted,
-        "late_seconds": metrics.late_seconds,
-        "late_formatted": metrics.late_formatted,
         "first_activity": metrics.first_activity_formatted,
         "last_activity": metrics.last_activity_formatted,
         "total_events": len(events),
@@ -665,9 +622,6 @@ def _build_single_day_data(
         "is_summarized": is_summarized,
         "projects": [] if summary_only else project_breakdown(db, config, d, d),
         "config": {
-            "work_start": config.work_start,
-            "work_end": config.work_end,
-            "work_days": config.work_days,
             "daily_target": config.daily_target_hours,
         }
     }
@@ -1392,7 +1346,7 @@ def generate_dashboard_html(
     <div class="kpi-card kpi-ot">
       <div class="kpi-title">Overtime</div>
       <div class="kpi-val" id="kpi-val-ot">{data['overtime_formatted']}</div>
-      <div class="kpi-sub">Outside normal hours</div>
+      <div class="kpi-sub">Explicitly recorded locally</div>
     </div>
     <div class="kpi-card kpi-meeting">
       <div class="kpi-title">Meetings (in Worked)</div>
@@ -1404,15 +1358,10 @@ def generate_dashboard_html(
       <div class="kpi-val" id="kpi-val-break">{data['break_formatted']}</div>
       <div class="kpi-sub">Gaps & recorded breaks</div>
     </div>
-    <div class="kpi-card kpi-late">
-      <div class="kpi-title">Late Arrival</div>
-      <div class="kpi-val" id="kpi-val-late">{data['late_formatted']}</div>
-      <div class="kpi-sub" id="kpi-sub-late">First: {data['first_activity']} | Last: {data['last_activity']}</div>
-    </div>
     <div class="kpi-card kpi-rem">
-      <div class="kpi-title">Remaining</div>
-      <div class="kpi-val" id="kpi-val-rem">{data['shift_remaining_formatted']}</div>
-      <div class="kpi-sub" id="kpi-sub-rem">Until shift end at {data['config']['work_end']}</div>
+      <div class="kpi-title">Remaining to Local Goal</div>
+      <div class="kpi-val" id="kpi-val-rem">{data['remaining_formatted']}</div>
+      <div class="kpi-sub" id="kpi-sub-rem">Daily target: {data['target_hours']}h</div>
     </div>
   </div>
 
@@ -1497,7 +1446,7 @@ def generate_dashboard_html(
   <div id="view-timeline" style="display: none;">
     <div class="timeline-container">
       <div class="card-title" style="margin-bottom: 20px;">
-        <span id="timeline-title">Interactive Work-Window Timeline</span>
+        <span id="timeline-title">Interactive Activity Timeline</span>
         <span style="font-size: 12px; color: var(--text-secondary);">Hover over any segment to inspect duration and details</span>
       </div>
 
@@ -1560,13 +1509,13 @@ function getEmptyDay(dateStr) {{
   const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const dName = isNaN(dt.getTime()) ? "" : dayNames[dt.getDay()];
   const display = isNaN(dt.getTime()) ? dateStr : dt.toLocaleDateString("en-US", {{ weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }});
-  const targetH = (ROOT_DATA.config && ROOT_DATA.config.daily_target) ? ROOT_DATA.config.daily_target : 8.0;
+  const targetH = 0.0;
 
   return {{
     date_str: dateStr,
     date_display: display,
     day_name: dName,
-    is_work_day: true,
+    has_activity: false,
     worked_hours: 0.0,
     worked_formatted: "00h 00m",
     target_hours: targetH,
@@ -1579,9 +1528,6 @@ function getEmptyDay(dateStr) {{
     break_formatted: "00h 00m",
     remaining_hours: targetH,
     remaining_formatted: `${{String(Math.floor(targetH)).padStart(2, '0')}}h 00m`,
-    shift_remaining_formatted: "00h 00m",
-    late_seconds: 0,
-    late_formatted: "00h 00m",
     first_activity: "—",
     last_activity: "—",
     total_events: 0,
@@ -1820,8 +1766,8 @@ function renderTimeline() {{
   const title = document.getElementById("timeline-title");
   if (title) {{
     title.innerText = win.start_label
-      ? `Interactive Work-Window Timeline  ·  ${{win.start_label}} – ${{win.end_label}}`
-      : 'Interactive Work-Window Timeline';
+      ? `Interactive Activity Timeline  -  ${{win.start_label}} to ${{win.end_label}}`
+      : 'Interactive Activity Timeline';
   }}
   if (ruler) {{
     ruler.innerHTML = "";
@@ -1992,19 +1938,10 @@ function selectDay(dateStr) {{
   const kBreak = document.getElementById("kpi-val-break");
   if (kBreak) kBreak.innerText = CURRENT_DATA.break_formatted;
 
-  const kLate = document.getElementById("kpi-val-late");
-  const kLateSub = document.getElementById("kpi-sub-late");
-  if (kLate) kLate.innerText = CURRENT_DATA.late_formatted || "00h 00m";
-  if (kLateSub) kLateSub.innerText = `First: ${{CURRENT_DATA.first_activity}} | Last: ${{CURRENT_DATA.last_activity}}`;
-
   const kRem = document.getElementById("kpi-val-rem");
   const kRemSub = document.getElementById("kpi-sub-rem");
-  if (kRem) kRem.innerText = CURRENT_DATA.shift_remaining_formatted || CURRENT_DATA.remaining_formatted;
-  if (kRemSub) {{
-    const cfgEnd = (CURRENT_DATA.config && CURRENT_DATA.config.work_end) || (ROOT_DATA.config && ROOT_DATA.config.work_end) || "";
-    kRemSub.innerText = cfgEnd ? `Until shift end at ${{cfgEnd}}` : "Until shift end";
-  }}
-  updateLiveRemaining();
+  if (kRem) kRem.innerText = CURRENT_DATA.remaining_formatted;
+  if (kRemSub) kRemSub.innerText = `Daily target: ${{CURRENT_DATA.target_hours}}h`;
 
   const appsCount = document.getElementById("apps-active-count");
   if (appsCount) appsCount.innerText = `${{(CURRENT_DATA.app_usage || []).length}} apps active`;
@@ -2138,36 +2075,6 @@ function renderProjects() {{
 function localDateStr(d) {{
   return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0");
 }}
-
-function parseHm(str) {{
-  if (!str) return null;
-  const parts = str.split(":");
-  const h = parseInt(parts[0], 10);
-  const m = parseInt(parts[1] || "0", 10);
-  if (isNaN(h) || isNaN(m)) return null;
-  return {{ h, m }};
-}}
-
-function updateLiveRemaining() {{
-  const el = document.getElementById("kpi-val-rem");
-  if (!el) return;
-  const cfg = (CURRENT_DATA && CURRENT_DATA.config) || ROOT_DATA.config || {{}};
-  const endT = parseHm(cfg.work_end);
-  const startT = parseHm(cfg.work_start);
-  const now = new Date();
-  // Countdown ticks live only for today; other days keep their stored value.
-  if (!endT || !startT || ACTIVE_DATE !== localDateStr(now)) return;
-  const nowMin = now.getHours() * 60 + now.getMinutes() + now.getSeconds() / 60.0;
-  const startMin = startT.h * 60 + startT.m;
-  const endMin = endT.h * 60 + endT.m;
-  let remMin = 0;
-  if (nowMin < startMin) remMin = endMin - startMin;
-  else if (nowMin < endMin) remMin = endMin - nowMin;
-  const hours = Math.floor(remMin / 60);
-  const mins = Math.floor(remMin % 60);
-  el.innerText = `${{String(hours).padStart(2, "0")}}h ${{String(mins).padStart(2, "0")}}m`;
-}}
-setInterval(updateLiveRemaining, 1000);
 
 let OFFICIAL_RESULT_VERSION = null;
 

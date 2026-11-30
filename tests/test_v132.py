@@ -73,7 +73,7 @@ class TestAutomaticAggregation(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.tmp.name) / "agg.db")
-        self.config = Config(work_days=["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"])
+        self.config = Config()
         self.today = date.today()
         self.days = [self.today - timedelta(days=i) for i in range(1, 61)]
         for i, d in enumerate(self.days):

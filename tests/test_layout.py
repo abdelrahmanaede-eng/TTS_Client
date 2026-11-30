@@ -128,7 +128,7 @@ class TestDialogsUseHelpers(unittest.TestCase):
 
     def test_settings_uses_scrollable_tabs(self) -> None:
         source = DIALOGS_PATH.read_text(encoding="utf-8")
-        self.assertEqual(source.count("make_scrollable(notebook)"), 4)
+        self.assertEqual(source.count("make_scrollable(notebook)"), 3)
         self.assertIn("_switch_language", source)
 
     def test_mouse_wheel_does_not_hijack_other_widgets(self) -> None:

@@ -64,9 +64,6 @@ class TestTrackerActiveCheck(unittest.TestCase):
 
         # Work window 09:30 to 17:30 on Mondays
         self.config = Config(
-            work_start="09:30",
-            work_end="17:30",
-            work_days=["Mon", "Tue", "Wed", "Thu", "Sun"],
             daily_target_hours=8.0,
             grace_period_seconds=180,
             active_check_enabled=True,
@@ -140,9 +137,6 @@ class TestTrackerActiveCheck(unittest.TestCase):
             target_date=d,
             events=[t0],
             sessions=[],
-            work_start=self.config.work_start_time,
-            work_end=self.config.work_end_time,
-            work_days=self.config.work_days,
             daily_target_hours=8.0,
             grace_seconds=180,
             is_live=False,
@@ -184,9 +178,6 @@ class TestTrackerActiveCheck(unittest.TestCase):
             target_date=d,
             events=events,
             sessions=[],
-            work_start=self.config.work_start_time,
-            work_end=self.config.work_end_time,
-            work_days=self.config.work_days,
             daily_target_hours=8.0,
             grace_seconds=180,
             is_live=False,
@@ -233,9 +224,6 @@ class TestTrackerActiveCheck(unittest.TestCase):
 
         # Settings dialog saves new config with interval = 3 minutes (180s)
         updated_config = Config(
-            work_start="09:30",
-            work_end="17:30",
-            work_days=["Mon", "Tue", "Wed", "Thu", "Sun"],
             daily_target_hours=8.0,
             grace_period_seconds=180,
             active_check_enabled=True,

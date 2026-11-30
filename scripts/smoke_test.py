@@ -44,7 +44,6 @@ from time_tracker.reporting.visualizer import build_dashboard_data  # noqa: E402
 MONDAY = date(2026, 11, 2)
 SATURDAY = date(2026, 11, 7)
 TODAY = date(2026, 11, 11)
-WORK_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
 
 RESULTS: list[tuple[str, bool, str]] = []
 
@@ -92,10 +91,6 @@ def _at(day: date, hour: int, minute: int = 0) -> datetime:
 
 def make_config(**overrides: Any) -> Config:
     base = dict(
-        work_start="09:30",
-        work_end="17:30",
-        work_days=WORK_DAYS,
-        holidays=[],
         language="en",
         enable_app_tracking=False,
         active_check_enabled=False,

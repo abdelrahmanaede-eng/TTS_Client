@@ -42,7 +42,7 @@ class TestRtlWiring(unittest.TestCase):
 
         self.assertIsNone(re.search(r"(?<!t)tk\.Checkbutton\(", SOURCE))
         self.assertIsNone(re.search(r"(?<!t)tk\.Radiobutton\(", SOURCE))
-        self.assertGreaterEqual(SOURCE.count('make_selection_widget('), 8)
+        self.assertGreaterEqual(SOURCE.count('make_selection_widget('), 7)
 
     def test_settings_dialog_builds_with_factory(self) -> None:
         start = SOURCE.index("def show_settings_dialog_async(")

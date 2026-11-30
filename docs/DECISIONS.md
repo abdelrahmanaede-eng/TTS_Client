@@ -157,17 +157,17 @@ Every persisted setting is listed here. `GET`/defaults live in `config.py` (`DEF
 
 | Key | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `work_start` | `"HH:MM"` | `"09:30"` | Start of the working window (*default, configurable*). |
-| `work_end` | `"HH:MM"` | `"17:30"` | End of the working window (*default, configurable*). |
-| `work_days` | list of `Mon`…`Sun` | `["Sun","Mon","Tue","Wed","Thu"]` | Work days; other days are non-working unless overtime is accepted. |
+| `work_start` | `"HH:MM"` | `"09:30"` | Legacy local-history working window; no longer editable or authoritative for Server attendance. |
+| `work_end` | `"HH:MM"` | `"17:30"` | Legacy local-history working window; no longer editable or authoritative for Server attendance. |
+| `work_days` | list of `Mon`…`Sun` | `["Sun","Mon","Tue","Wed","Thu"]` | Legacy local-history work days; official shifts come from TTS Server. |
 | `daily_target_hours` | float | `8.0` | Daily target (*default, configurable*); half-day mode temporarily halves it. |
 | `weekly_target_hours` | float | `40.0` | Weekly target used by summaries. |
 | `grace_period_seconds` | int | `180` | Trailing grace credited after each input event. |
 | `tick_interval_seconds` | int | `5` | Tracker polling interval. |
 | `autostart_enabled` | bool | `true` | Register the app in the per-user Windows Startup folder. |
 | `language` | `"en"` / `"ar"` | `"en"` | UI language; switches tray, dialogs, dashboard and notifications. |
-| `holidays` | list of `YYYY-MM-DD` | `[]` | Official holidays; managed manually or via the Egyptian holiday import. |
-| `enable_end_of_day_notification` | bool | `true` | Toast summary at `work_end`. |
+| `holidays` | list of `YYYY-MM-DD` | `[]` | Legacy local-history dates; official holidays come from TTS Server. |
+| `enable_end_of_day_notification` | bool | `true` | Removed; old config values are ignored. |
 | `enable_meeting_reminder` | bool | `true` | Alert when a meeting runs too long. |
 | `meeting_reminder_minutes` | int | `120` | Threshold for the meeting reminder. |
 | `enable_stretch_reminder` | bool | `true` | Continuous-work stretch reminder. |
@@ -406,6 +406,8 @@ These six decisions are authoritative for the calculator, `retention`/`daily_sum
 ---
 
 ## 24. Phase 1 - P0 Fixes (v1.3.1)
+
+> Historical v1.3.1 behavior below is superseded. Current behavior: Server owns official shifts/holidays; Desktop `Config` has no local schedule or holiday fields. Loading an older config removes `work_start`, `work_end`, `work_days`, and `holidays`. Local reports count captured activity without schedule-based workday, holiday, lateness, shift-end, or overtime inference. Previously aggregated local summaries are retained as historical local data. The local end-of-day summary is removed.
 
 ### Decision
 1. **P0-1 Break accounting** implemented as D2; `manual_break_seconds` and `idle_break_seconds` were replaced by one disjoint `break_seconds` in `calculator.py`.

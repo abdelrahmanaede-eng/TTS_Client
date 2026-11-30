@@ -1,8 +1,7 @@
 """Pure calculation functions for TimeTracker.
 
 Implements the trailing grace period model, interval algebra,
-work-window clipping, overtime/meeting classification, holidays,
-half-day target overrides, and day/range summary metrics.
+observed-activity metrics, half-day target overrides, and day/range summaries.
 No database or UI dependencies so it is completely unit-testable.
 """
 
@@ -412,27 +411,6 @@ def half_day_target_hours(daily_target_hours: float) -> float:
         return 4.0
 
 
-def get_work_window_for_day(
-    d: date,
-    work_start: time,
-    work_end: time,
-    work_days: Sequence[str],
-    holidays: Sequence[str] = (),
-) -> Interval | None:
-    """Return (work_start_ts, work_end_ts) if d is a work day and not a holiday, else None."""
-    # Check holidays list (e.g. "YYYY-MM-DD")
-    if holidays and d.isoformat() in holidays:
-        return None
-
-    day_name = d.strftime("%a")
-    if day_name not in work_days:
-        return None
-
-    dt_start = datetime.combine(d, work_start)
-    dt_end = datetime.combine(d, work_end)
-    return int(dt_start.timestamp()), int(dt_end.timestamp())
-
-
 # =====================================================================
 # 4. Active Applications Usage
 # =====================================================================
@@ -552,7 +530,7 @@ def calculate_project_usage(
 class DayMetrics:
     target_date: date
     day_name: str
-    is_work_day: bool
+    has_activity: bool
     first_activity_ts: int | None
     last_activity_ts: int | None
     worked_seconds: int
@@ -565,12 +543,6 @@ class DayMetrics:
     # out-of-hours meeting whose overtime was not accepted). Reported separately
     # so the numbers can be audited instead of vanishing (D3, item 2).
     unclassified_meeting_seconds: int = 0
-    is_holiday: bool = False
-    # Time left until the official shift end (work_end), independent of the
-    # daily target; 0 once the shift is over or for past days.
-    shift_remaining_seconds: int = 0
-    # Arrival after work_start (beyond the grace period); 0 when on time.
-    late_seconds: int = 0
 
     @property
     def worked_hours(self) -> float:
@@ -625,14 +597,6 @@ class DayMetrics:
         return format_duration_hm(self.remaining_seconds)
 
     @property
-    def shift_remaining_formatted(self) -> str:
-        return format_duration_hm(self.shift_remaining_seconds)
-
-    @property
-    def late_formatted(self) -> str:
-        return format_duration_hm(self.late_seconds)
-
-    @property
     def first_activity_formatted(self) -> str:
         if self.first_activity_ts is None:
             return "-"
@@ -657,17 +621,13 @@ def calculate_day_metrics(
     target_date: date,
     events: Sequence[int],
     sessions: Sequence[dict[str, Any]],
-    work_start: time,
-    work_end: time,
-    work_days: Sequence[str],
-    holidays: Sequence[str] = (),
     daily_target_hours: float = 8.0,
     grace_seconds: int = 180,
     is_live: bool = False,
     now_ts: int | None = None,
     confirm_credits: Sequence[Interval] = (),
 ) -> DayMetrics:
-    """Calculate Worked, Overtime, Meeting, Break, and Remaining for target_date.
+    """Calculate locally observed activity metrics without inferring a schedule.
 
     ``confirm_credits`` holds intervals already credited by confirmed presence
     checks (see :func:`presence_credit_intervals`).  They are merged with the
@@ -675,12 +635,6 @@ def calculate_day_metrics(
     """
     day_start_ts, day_end_ts = get_day_boundaries(target_date)
     day_name = target_date.strftime("%a")
-
-    work_win = get_work_window_for_day(
-        target_date, work_start, work_end, work_days, holidays=holidays
-    )
-    is_work_day = (work_win is not None)
-    is_holiday = bool(holidays) and target_date.isoformat() in holidays
 
     # 1. Filter events on this day
     day_events = sorted([e for e in events if day_start_ts <= e < day_end_ts])
@@ -734,32 +688,12 @@ def calculate_day_metrics(
     worked_intervals: list[Interval] = []
     overtime_active_intervals: list[Interval] = []
 
-    if is_work_day and work_win is not None:
-        win_start, win_end = work_win
-        # Activity inside work window -> Worked
-        in_window = clip_intervals(active_or_meeting, win_start, win_end)
-        worked_intervals.extend(in_window)
-
-        # Outside work window on work day:
-        outside_window = subtract_intervals(active_or_meeting, [(win_start, win_end)])
-
-        # Outside + in accepted overtime -> Overtime
-        ot_part = intersect_intervals(outside_window, overtime_intervals)
-        overtime_active_intervals.extend(ot_part)
-
-        # Meetings outside the work window are booked only when an accepted
-        # overtime session covers them. Anything left over is reported as
-        # unclassified meeting time below, never silently counted as Worked (D3).
-        outside_meetings = intersect_intervals(meeting_intervals, outside_window)
-        if outside_meetings and overtime_intervals:
-            overtime_active_intervals.extend(
-                intersect_intervals(outside_meetings, overtime_intervals)
-            )
-    else:
-        # Non-work day or Holiday (D3): time counts as Overtime only when an
-        # accepted overtime session covers it. It is never booked as Worked.
-        ot_part = intersect_intervals(active_or_meeting, overtime_intervals)
-        overtime_active_intervals.extend(ot_part)
+    overtime_active_intervals.extend(
+        intersect_intervals(active_or_meeting, overtime_intervals)
+    )
+    worked_intervals.extend(
+        subtract_intervals(active_or_meeting, overtime_active_intervals)
+    )
 
     # Final merged sets (ensuring disjointness)
     final_worked = merge_intervals(worked_intervals)
@@ -773,19 +707,9 @@ def calculate_day_metrics(
     unclassified_meeting_seconds = total_duration_seconds(
         subtract_intervals(meeting_intervals, merge_intervals(final_worked + final_overtime))
     )
-    target_seconds = int(daily_target_hours * 3600) if is_work_day else 0
+    has_activity = bool(day_events or meeting_intervals or overtime_intervals or break_intervals)
+    target_seconds = int(daily_target_hours * 3600) if has_activity else 0
     remaining_seconds = max(0, target_seconds - worked_seconds)
-
-    # Shift-end countdown and late-arrival are about the official schedule,
-    # not the daily target, so they are tracked separately.
-    shift_remaining_seconds = 0
-    if is_work_day and work_win is not None:
-        win_start, win_end = work_win
-        if is_live:
-            if current_ts < win_start:
-                shift_remaining_seconds = win_end - win_start
-            else:
-                shift_remaining_seconds = max(0, win_end - current_ts)
 
     # Update first/last activity if meetings or breaks happened
     extra_intervals = meeting_intervals + break_intervals
@@ -796,39 +720,17 @@ def calculate_day_metrics(
         first_activity_ts = min(first_activity_ts, e_first) if first_activity_ts is not None else e_first
         last_activity_ts = max(last_activity_ts, e_last) if last_activity_ts is not None else e_last
 
-    # Late arrival: first activity beyond work_start + grace (schedule-based,
-    # independent of the daily target).
-    late_seconds = 0
-    if is_work_day and work_win is not None:
-        win_start, _win_end = work_win
-        if first_activity_ts is not None and first_activity_ts > win_start + grace_seconds:
-            late_seconds = first_activity_ts - (win_start + grace_seconds)
-
-    # Break (D2): manual break/pause sessions UNION the unworked time inside the
-    # work window, always disjoint from Worked, Overtime and Meeting. Idle time
-    # outside the work window (evenings, weekends) is never reported as Break.
+    # Breaks are only explicit local break sessions. Without an authoritative
+    # shift window, idle gaps cannot safely be classified as breaks.
     busy_intervals = merge_intervals(final_worked + final_overtime + meeting_intervals)
-    break_spans: list[Interval] = list(break_intervals)
-    if (
-        is_work_day
-        and work_win is not None
-        and first_activity_ts is not None
-        and last_activity_ts is not None
-    ):
-        win_start, win_end = work_win
-        span_start = max(first_activity_ts, win_start)
-        span_end = min(last_activity_ts, win_end)
-        if span_end > span_start:
-            break_spans.extend(subtract_intervals([(span_start, span_end)], busy_intervals))
-
     break_seconds = total_duration_seconds(
-        subtract_intervals(merge_intervals(break_spans), busy_intervals)
+        subtract_intervals(break_intervals, busy_intervals)
     )
 
     return DayMetrics(
         target_date=target_date,
         day_name=day_name,
-        is_work_day=is_work_day,
+        has_activity=has_activity,
         first_activity_ts=first_activity_ts,
         last_activity_ts=last_activity_ts,
         worked_seconds=worked_seconds,
@@ -838,7 +740,4 @@ def calculate_day_metrics(
         meeting_seconds=meeting_seconds,
         break_seconds=break_seconds,
         unclassified_meeting_seconds=unclassified_meeting_seconds,
-        shift_remaining_seconds=shift_remaining_seconds,
-        late_seconds=late_seconds,
-        is_holiday=is_holiday,
     )

@@ -8,6 +8,7 @@ from urllib.error import HTTPError, URLError
 import pytest
 
 from time_tracker.system import tts_api
+from time_tracker.core.config import APP_VERSION
 from time_tracker.system.tts_auth import (
     TrackerAuthError,
     TrackerAuthProfile,
@@ -85,7 +86,7 @@ def test_hello_sends_documented_payload_and_parses_server_state(monkeypatch: pyt
     assert request.get_method() == "POST"
     assert request.get_header("Authorization") == "Bearer access-token"
     assert request.get_header("X-tenant") == "tenant"
-    assert json.loads(request.data) == {"clientVersion": "1.4.5", "timeZoneId": "Africa/Cairo"}
+    assert json.loads(request.data) == {"clientVersion": APP_VERSION, "timeZoneId": "Africa/Cairo"}
     assert result.session is not None
     assert result.session.project_name == "ERP Project"
     assert result.settings is not None

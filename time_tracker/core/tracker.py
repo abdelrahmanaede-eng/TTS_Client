@@ -319,7 +319,6 @@ class ActivityTracker:
 
         # Local pause and reminders
         self._pause_until_ts: int | None = None
-        self._last_eod_notified_date: date | None = None
         self._last_stretch_reminder_ts: int = 0
 
         self._remote_work_session_active: bool = False
@@ -995,29 +994,6 @@ class ActivityTracker:
         now_time = now_dt.time()
         lang = self.config.language
 
-        # 1. End of Day Notification at work_end (e.g. 17:30)
-        if self.capture_allowed and self.config.enable_end_of_day_notification:
-            is_work_day = (now_dt.strftime("%a") in self.config.work_days) and (now_dt.strftime("%Y-%m-%d") not in self.config.holidays)
-            # Only inside a short window after the shift end (B18): starting the
-            # app at 22:00 must not fire "Worked 0h 00m of 8h".
-            shift_end = datetime.combine(today, self.config.work_end_time)
-            if (
-                is_work_day
-                and shift_end <= now_dt <= shift_end + timedelta(minutes=30)
-                and self._last_eod_notified_date != today
-            ):
-                self._last_eod_notified_date = today
-                if self._today_metrics and self.on_notification:
-                    target_h = int(self._today_metrics.target_hours)
-                    msg = t(
-                        "notif_eod_summary",
-                        lang,
-                        worked=self._today_metrics.worked_formatted,
-                        target=target_h,
-                    )
-                    title = "BUSSMA_TTS — " + ("ملخص نهاية اليوم" if lang == "ar" else "End of Day Summary")
-                    self.on_notification(msg, title)
-
         # Continuous 2-Hour Work Reminder (Health Stretch)
         if self.config.enable_stretch_reminder:
             stretch_threshold_sec = self.config.stretch_reminder_minutes * 60
@@ -1117,7 +1093,7 @@ class ActivityTracker:
                         logger.error("Weekly retention cleanup failed: %s", exc)
 
     def _range_totals(self, start_d: date, end_d: date, today: date) -> tuple[int, int]:
-        """Return ``(worked_seconds, work_days)`` for [start_d, end_d].
+        """Return ``(worked_seconds, active_days)`` for [start_d, end_d].
 
         Raw events are used where available; days already purged by the retention
         policy are read from ``daily_summary`` so historical totals stay intact.
@@ -1134,7 +1110,7 @@ class ActivityTracker:
         records_by_day = bucket_records_by_day(records)
 
         worked = 0
-        work_days_count = 0
+        active_days_count = 0
         cur = start_d
         while cur <= end_d:
             key = cur.isoformat()
@@ -1153,10 +1129,6 @@ class ActivityTracker:
                     target_date=cur,
                     events=d_ev,
                     sessions=d_sess,
-                    work_start=self.config.work_start_time,
-                    work_end=self.config.work_end_time,
-                    work_days=self.config.work_days,
-                    holidays=self.config.holidays,
                     daily_target_hours=self.config.daily_target_hours,
                     grace_seconds=self.config.grace_period_seconds,
                     is_live=(cur == today),
@@ -1164,11 +1136,11 @@ class ActivityTracker:
                 )
 
             worked += metrics.worked_seconds
-            if metrics.is_work_day:
-                work_days_count += 1
+            if metrics.has_activity:
+                active_days_count += 1
             cur += timedelta(days=1)
 
-        return worked, work_days_count
+        return worked, active_days_count
 
     @_command
     def _refresh_metrics(self, force: bool = False) -> None:
@@ -1205,9 +1177,9 @@ class ActivityTracker:
 
             # Monthly aggregation
             start_month = today.replace(day=1)
-            month_worked, work_days_count = self._range_totals(start_month, today, today)
+            month_worked, active_days_count = self._range_totals(start_month, today, today)
             self._month_worked_seconds = month_worked
-            self._month_target_seconds = int(work_days_count * self.config.daily_target_hours * 3600)
+            self._month_target_seconds = int(active_days_count * self.config.daily_target_hours * 3600)
             self._period_totals_ts = now_wall
             changed = True
 

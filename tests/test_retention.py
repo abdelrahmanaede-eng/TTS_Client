@@ -31,18 +31,14 @@ class TestRetentionAggregation(unittest.TestCase):
         self.tmp_path = Path(self.tmp_dir.name)
         self.db = Database(self.tmp_path / "data.db")
         self.config = Config(
-            work_start="09:30",
-            work_end="17:30",
-            work_days=["Sun", "Mon", "Tue", "Wed", "Thu"],
             daily_target_hours=8.0,
             grace_period_seconds=180,
             enable_retention_cleanup=True,
             retention_days=30,
         )
-        # "Today" is a Monday; the old day is 63 days earlier (also a Monday).
+        # "Today" and the old day are both dates with tracked activity.
         self.today = date(2026, 11, 9)
         self.old_day = self.today - timedelta(days=63)
-        self.assert_day_is_workday(self.old_day)
 
         # One hour of activity on the old day, 10:00-11:00.
         base = _ts(self.old_day, 10, 0)
@@ -61,9 +57,6 @@ class TestRetentionAggregation(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
-
-    def assert_day_is_workday(self, d: date) -> None:
-        self.assertIn(d.strftime("%a"), self.config.work_days)
 
     def _snapshot(self) -> dict[str, int | float]:
         m = get_day_metrics(self.db, self.config, self.old_day)

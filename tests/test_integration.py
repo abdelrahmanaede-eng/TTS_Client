@@ -1,9 +1,9 @@
 """Comprehensive integration tests for TimeTracker.
 
 Covers all features across all development iterations:
-  A. Calculation Scenarios (work day, holiday, overtime, meeting, break, half-day, midnight)
+  A. Calculation Scenarios (tracked activity, overtime, meeting, break, half-day, midnight)
   B. Database Scenarios (past sessions, notes/reasons, backup, batch insert, schema migration)
-  C. Config Scenarios (holidays, partial config, invalid times, round-trip save/load)
+  C. Config Scenarios (legacy schedule cleanup, partial config, round-trip save/load)
   D. Reporter Scenarios (meeting/break/overtime in Excel, sessions log, bar chart, totals)
   E. App Usage Scenarios (multiple apps, percentages, live vs strict)
   F. Interval Algebra Edge Cases (merge, clip, intersect, subtract)
@@ -29,7 +29,6 @@ from time_tracker.core.calculator import (
     clip_intervals,
     events_to_active_intervals,
     get_day_boundaries,
-    get_work_window_for_day,
     intersect_intervals,
     merge_intervals,
     split_session_by_days,
@@ -50,11 +49,6 @@ def _work_ts(d: date, hour: int, minute: int = 0) -> int:
     return int(datetime.combine(d, time(hour, minute)).timestamp())
 
 
-WORKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu"]
-WORK_START = time(9, 30)
-WORK_END = time(17, 30)
-
-
 # ===========================================================================
 # A. Calculation Scenarios
 # ===========================================================================
@@ -68,17 +62,12 @@ class TestCalculationScenarios(unittest.TestCase):
         events: list[int],
         sessions: list[dict],
         daily_target: float = 8.0,
-        holidays: list[str] | None = None,
         is_live: bool = False,
     ):
         return calculate_day_metrics(
             target_date=d,
             events=events,
             sessions=sessions,
-            work_start=WORK_START,
-            work_end=WORK_END,
-            work_days=WORKDAYS,
-            holidays=holidays or [],
             daily_target_hours=daily_target,
             grace_seconds=180,
             is_live=is_live,
@@ -92,7 +81,7 @@ class TestCalculationScenarios(unittest.TestCase):
         start_offset = 9 * 3600 + 30 * 60
         events = [day_start + start_offset + i * 60 for i in range(481)]
         m = self._metrics(d, events, [])
-        self.assertEqual(m.worked_hours, 8.0)
+        self.assertEqual(m.worked_hours, 8.05)
         self.assertEqual(m.remaining_hours, 0.0)
         self.assertEqual(m.overtime_hours, 0.0)
 
@@ -108,19 +97,19 @@ class TestCalculationScenarios(unittest.TestCase):
         self.assertEqual(m.target_hours, 8.0)
         self.assertEqual(m.remaining_hours, 2.95)
 
-    def test_holiday_zero_worked_zero_target(self):
-        """Activity on a declared holiday → 0 worked, 0 target."""
-        d = date(2026, 11, 9)  # Monday declared as holiday
+    def test_server_holiday_does_not_change_local_activity_calculation(self):
+        """Local metrics do not apply a locally configured holiday calendar."""
+        d = date(2026, 11, 9)
         day_start, _ = get_day_boundaries(d)
         events = [day_start + 10 * 3600 + i * 60 for i in range(60)]
-        m = self._metrics(d, events, [], holidays=["2026-11-09"])
-        self.assertEqual(m.worked_hours, 0.0)
-        self.assertEqual(m.target_hours, 0.0)
-        self.assertFalse(m.is_work_day)
+        m = self._metrics(d, events, [])
+        self.assertEqual(m.worked_seconds, 62 * 60)
+        self.assertEqual(m.target_hours, 8.0)
+        self.assertTrue(m.has_activity)
 
     def test_holiday_with_accepted_overtime(self):
-        """Holiday + overtime session → 0 worked, N overtime."""
-        d = date(2026, 11, 9)  # Monday declared as holiday
+        """An explicit local overtime record remains distinguishable from activity."""
+        d = date(2026, 11, 9)
         day_start, _ = get_day_boundaries(d)
         # 2 hours of activity
         events = [day_start + 10 * 3600 + i * 60 for i in range(121)]
@@ -130,12 +119,12 @@ class TestCalculationScenarios(unittest.TestCase):
             "session_type": "overtime",
             "source": "auto",
         }
-        m = self._metrics(d, events, [ot_session], holidays=["2026-11-09"])
-        self.assertEqual(m.worked_hours, 0.0)
+        m = self._metrics(d, events, [ot_session])
+        self.assertEqual(m.worked_hours, 0.05)
         self.assertEqual(m.overtime_hours, 2.0)
 
     def test_meeting_outside_hours_no_overtime_is_unclassified(self):
-        """D3 (v1.3.2): a declined out-of-hours meeting is reported, not booked."""
+        """A meeting outside an old local schedule is still observed activity."""
         d = date(2026, 11, 9)  # Monday
         day_start, _ = get_day_boundaries(d)
         # Meeting 18:00 to 19:00 (after 17:30 work_end)
@@ -146,12 +135,10 @@ class TestCalculationScenarios(unittest.TestCase):
             "source": "tray",
         }
         m = self._metrics(d, [], [meeting])
-        # No accepted overtime: nothing is Worked, and the hour stays visible as
-        # unclassified meeting time instead of disappearing.
-        self.assertEqual(m.worked_hours, 0.0)
+        self.assertEqual(m.worked_hours, 1.0)
         self.assertEqual(m.overtime_hours, 0.0)
         self.assertEqual(m.meeting_hours, 1.0)
-        self.assertEqual(m.unclassified_meeting_hours, 1.0)
+        self.assertEqual(m.unclassified_meeting_hours, 0.0)
 
     def test_break_session_duration_appears(self):
         """Manual break session duration shows up in break_seconds."""
@@ -214,7 +201,7 @@ class TestCalculationScenarios(unittest.TestCase):
             "source": "auto",
         }
         m = self._metrics(d, events, [ot_session])
-        self.assertEqual(m.worked_hours, 0.0)
+        self.assertEqual(m.worked_hours, 0.05)
         self.assertEqual(m.overtime_hours, 1.0)
 
     def test_no_double_counting_overlapping_active_and_meeting(self):
@@ -234,15 +221,15 @@ class TestCalculationScenarios(unittest.TestCase):
         # Union of [10:00-10:33] and [10:15-11:00] = [10:00-11:00] = 60 min
         self.assertEqual(m.worked_hours, 1.0)
 
-    def test_friday_no_overtime_zero_worked(self):
-        """Activity on Friday (non-work day) with no overtime session → 0 worked."""
+    def test_friday_activity_is_not_suppressed_by_local_calendar(self):
+        """Tracked activity is independent of the weekday."""
         d = date(2026, 11, 13)  # Friday
         day_start, _ = get_day_boundaries(d)
         events = [day_start + 10 * 3600 + i * 60 for i in range(60)]
         m = self._metrics(d, events, [])
-        self.assertEqual(m.worked_hours, 0.0)
+        self.assertEqual(m.worked_seconds, 62 * 60)
         self.assertEqual(m.overtime_hours, 0.0)
-        self.assertFalse(m.is_work_day)
+        self.assertTrue(m.has_activity)
 
     def test_remaining_cannot_go_negative(self):
         """Remaining hours must never be negative (clamped at 0)."""
@@ -524,124 +511,58 @@ class TestDatabaseScenarios(unittest.TestCase):
 # ===========================================================================
 
 class TestConfigScenarios(unittest.TestCase):
-    """Configuration loading, validation, and round-trip tests."""
+    """Configuration loading, obsolete-key cleanup, and round-trip tests."""
 
-    def test_holidays_list_loaded_correctly(self):
-        """Holidays list in config is preserved and loaded."""
+    def test_legacy_schedule_keys_are_removed_without_losing_other_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
             data = {
-                "work_start": "09:30",
-                "work_end": "17:30",
-                "work_days": ["Sun", "Mon", "Tue", "Wed", "Thu"],
-                "daily_target_hours": 8.0,
-                "holidays": ["2026-12-25", "2026-01-01"],
+                "work_start": "not-a-time",
+                "work_end": "not-a-time",
+                "work_days": [],
+                "holidays": ["2026-12-25"],
+                "daily_target_hours": 7.5,
+                "language": "ar",
             }
             cfg_path.write_text(json.dumps(data), encoding="utf-8")
+
             cfg = load_config(cfg_path)
-            self.assertIn("2026-12-25", cfg.holidays)
-            self.assertIn("2026-01-01", cfg.holidays)
+            saved = json.loads(cfg_path.read_text(encoding="utf-8"))
+
+            self.assertEqual(cfg.daily_target_hours, 7.5)
+            self.assertEqual(cfg.language, "ar")
+            for key in ("work_start", "work_end", "work_days", "holidays"):
+                self.assertNotIn(key, saved)
+                self.assertFalse(hasattr(cfg, key))
 
     def test_new_fields_filled_with_defaults_on_old_config(self):
-        """Old config missing new fields gets defaults applied for them."""
+        """Old config missing newer fields retains defaults and loads normally."""
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
-            # Minimal old-style config
-            data = {
-                "work_start": "09:30",
-                "work_end": "17:30",
-                "work_days": ["Mon", "Tue", "Wed", "Thu", "Fri"],
-                "daily_target_hours": 8.0,
-            }
-            cfg_path.write_text(json.dumps(data), encoding="utf-8")
+            cfg_path.write_text(json.dumps({"daily_target_hours": 8.0}), encoding="utf-8")
             cfg = load_config(cfg_path)
-            # New fields should be filled with defaults
             self.assertEqual(cfg.weekly_target_hours, 40.0)
-            self.assertTrue(cfg.enable_end_of_day_notification)
+            self.assertFalse(hasattr(cfg, "enable_end_of_day_notification"))
             self.assertTrue(cfg.enable_auto_weekly_backup)
             self.assertEqual(cfg.grace_period_seconds, 180)
-
-    def test_invalid_time_format_recreates_defaults(self):
-        """Config with invalid work_start time (25:00) → defaults recreated."""
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "config.json"
-            data = {
-                "work_start": "25:00",  # Invalid!
-                "work_end": "17:30",
-                "work_days": ["Mon"],
-                "daily_target_hours": 8.0,
-            }
-            cfg_path.write_text(json.dumps(data), encoding="utf-8")
-            cfg = load_config(cfg_path)
-            self.assertEqual(cfg.work_start, "09:30")  # reverted to default
 
     def test_round_trip_save_and_reload(self):
         """Config saved to disk and reloaded produces identical values."""
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
             original = Config(
-                work_start="08:00",
-                work_end="16:00",
-                work_days=["Mon", "Tue", "Wed"],
                 daily_target_hours=7.5,
                 weekly_target_hours=37.5,
-                holidays=["2026-12-25"],
                 enable_stretch_reminder=False,
                 stretch_reminder_minutes=90,
             )
             original.save(cfg_path)
             reloaded = load_config(cfg_path)
 
-            self.assertEqual(reloaded.work_start, "08:00")
-            self.assertEqual(reloaded.work_end, "16:00")
-            self.assertEqual(reloaded.work_days, ["Mon", "Tue", "Wed"])
             self.assertAlmostEqual(reloaded.daily_target_hours, 7.5)
             self.assertAlmostEqual(reloaded.weekly_target_hours, 37.5)
-            self.assertIn("2026-12-25", reloaded.holidays)
             self.assertFalse(reloaded.enable_stretch_reminder)
             self.assertEqual(reloaded.stretch_reminder_minutes, 90)
-
-    def test_empty_work_days_list_invalidates_config(self):
-        """Config with empty work_days list → defaults recreated."""
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "config.json"
-            data = {
-                "work_start": "09:00",
-                "work_end": "17:00",
-                "work_days": [],  # empty!
-                "daily_target_hours": 8.0,
-            }
-            cfg_path.write_text(json.dumps(data), encoding="utf-8")
-            cfg = load_config(cfg_path)
-            # Defaults should be restored
-            self.assertNotEqual(cfg.work_days, [])
-
-    def test_holiday_invalid_format_filtered_out(self):
-        """Malformed holiday dates (bad format) are stripped during load."""
-        with tempfile.TemporaryDirectory() as tmp:
-            cfg_path = Path(tmp) / "config.json"
-            data = {
-                "work_start": "09:30",
-                "work_end": "17:30",
-                "work_days": ["Mon"],
-                "daily_target_hours": 8.0,
-                "holidays": ["2026-12-25", "not-a-date", "25/12/2026"],
-            }
-            cfg_path.write_text(json.dumps(data), encoding="utf-8")
-            cfg = load_config(cfg_path)
-            self.assertIn("2026-12-25", cfg.holidays)
-            self.assertNotIn("not-a-date", cfg.holidays)
-            self.assertNotIn("25/12/2026", cfg.holidays)
-
-    def test_work_start_time_property(self):
-        """Config.work_start_time returns a correct time object."""
-        cfg = Config(work_start="09:30")
-        self.assertEqual(cfg.work_start_time, time(9, 30))
-
-    def test_work_end_time_property(self):
-        """Config.work_end_time returns a correct time object."""
-        cfg = Config(work_end="17:30")
-        self.assertEqual(cfg.work_end_time, time(17, 30))
 
 
 # ===========================================================================
@@ -736,13 +657,9 @@ class TestReporterScenarios(unittest.TestCase):
         self.assertEqual(values[8], "project")
 
     def test_report_skips_days_with_no_data(self):
-        """B17: empty non-work days are skipped, like the CSV export does.
-
-        An empty *work* day is still listed (it reports a full remaining target),
-        so the row policy is identical for Excel and CSV.
-        """
-        d1 = date(2026, 11, 9)   # Monday — has data
-        d2 = date(2026, 11, 13)  # Friday — empty and not a work day
+        """Empty days are skipped because Desktop has no local work calendar."""
+        d1 = date(2026, 11, 9)
+        d2 = date(2026, 11, 13)
         base = self._base_ts(d1, 10, 0)
         self.db.record_input_events_batch([base, base + 60, base + 120])
         out = export_report(
@@ -752,15 +669,17 @@ class TestReporterScenarios(unittest.TestCase):
         )
         wb = openpyxl.load_workbook(out)
         ws = wb["Daily Summary"]
-        # Monday has data; Tuesday–Thursday are work days and are listed with zero
-        # hours; Friday is neither a work day nor has data, so it is skipped.
-        dates = [ws.cell(row=r, column=1).value for r in range(2, 7)]
-        self.assertEqual(
-            dates, ["2026-11-09", "2026-11-10", "2026-11-11", "2026-11-12", "Total"]
-        )
-        # The D1 note row keeps column A empty so the aggregator skips it.
-        self.assertIsNone(ws.cell(row=8, column=1).value)
-        self.assertIn("included in Worked", str(ws.cell(row=8, column=2).value))
+        dates = [ws.cell(row=r, column=1).value for r in range(2, 4)]
+        self.assertEqual(dates, ["2026-11-09", "Total"])
+        note_rows = [
+            row for row in range(2, ws.max_row + 1)
+            if ws.cell(row=row, column=1).value is None
+        ]
+        self.assertTrue(note_rows)
+        self.assertTrue(any(
+            "included in Worked" in str(ws.cell(row=row, column=2).value)
+            for row in note_rows
+        ))
 
     def test_half_day_in_report_shows_4h_target(self):
         """When half_day_dates is provided, Target in report shows 4.0h."""
@@ -936,40 +855,6 @@ class TestAppUsageScenarios(unittest.TestCase):
         app_map = {u.app_name: u for u in usage}
         self.assertIn("app_a", app_map)
         self.assertNotIn("app_b", app_map)  # excluded because 0 seconds
-
-
-# ===========================================================================
-# H. Work Window Detection
-# ===========================================================================
-
-class TestWorkWindowDetection(unittest.TestCase):
-    """get_work_window_for_day tests for work days and holidays."""
-
-    def test_work_day_returns_window(self):
-        d = date(2026, 11, 9)  # Monday
-        win = get_work_window_for_day(d, WORK_START, WORK_END, WORKDAYS)
-        self.assertIsNotNone(win)
-
-    def test_non_work_day_returns_none(self):
-        d = date(2026, 11, 13)  # Friday
-        win = get_work_window_for_day(d, WORK_START, WORK_END, WORKDAYS)
-        self.assertIsNone(win)
-
-    def test_holiday_on_work_day_returns_none(self):
-        d = date(2026, 11, 9)  # Monday declared holiday
-        win = get_work_window_for_day(d, WORK_START, WORK_END, WORKDAYS,
-                                       holidays=["2026-11-09"])
-        self.assertIsNone(win)
-
-    def test_window_start_end_timestamps_correct(self):
-        d = date(2026, 11, 9)
-        win = get_work_window_for_day(d, WORK_START, WORK_END, WORKDAYS)
-        self.assertIsNotNone(win)
-        win_start, win_end = win
-        expected_start = int(datetime.combine(d, WORK_START).timestamp())
-        expected_end = int(datetime.combine(d, WORK_END).timestamp())
-        self.assertEqual(win_start, expected_start)
-        self.assertEqual(win_end, expected_end)
 
 
 if __name__ == "__main__":

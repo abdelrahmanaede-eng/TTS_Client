@@ -169,6 +169,7 @@ class TrayApp:
         self._attendance_state: TrackerAttendanceState | None = None
         self._attendance_state_status = "loading" if api_client else "not_connected"
         self._attendance_state_received_monotonic: float | None = None
+        self._clockout_notifications_seen: set[str] = set()
         self._official_day_timelines: dict[str, TrackerDayTimeline] = {}
         self._server_request_in_progress = False
         self._signalr_status = "disconnected"
@@ -457,13 +458,85 @@ class TrayApp:
 
     def _on_signalr_session_changed(self, session: TrackerWorkSession | None) -> None:
         with self._server_state_lock:
+            previous_session = self._server_snapshot.session if self._server_snapshot else None
+            previous_attendance = self._attendance_state
+            attendance_received = self._attendance_state_received_monotonic
+            attendance_is_fresh = (
+                previous_attendance is not None
+                and self._attendance_state_status == "ready"
+                and attendance_received is not None
+                and time.monotonic() - attendance_received <= SERVER_AUTHORITY_MAX_AGE_SECONDS
+            )
             if self._server_snapshot is None:
                 self._server_snapshot = TrackerHelloData(session, None, None, (), None)
             else:
                 self._server_snapshot = replace(self._server_snapshot, session=session)
+        was_capturing = bool(self.tracker.capture_allowed)
+        closed_session = (
+            previous_session
+            if previous_session is not None
+            and (
+                session is None
+                or not session.is_open
+                or session.attendance_id != previous_session.attendance_id
+            )
+            else None
+        )
+        clockout_attendance_id = (
+            str(closed_session.attendance_id)
+            if closed_session is not None
+            else (
+                str(previous_attendance.attendance_id)
+                if attendance_is_fresh
+                and previous_attendance is not None
+                and previous_attendance.attendance_active
+                and previous_attendance.attendance_id
+                else None
+            )
+        )
         self._sync_remote_work_snapshot(session, "signalr")
         self._on_server_state_change()
         self._evaluate_capture_eligibility()
+        if clockout_attendance_id is not None and was_capturing:
+            threading.Thread(
+                target=self._confirm_remote_clockout,
+                args=(clockout_attendance_id, was_capturing),
+                name="TrackerClockoutConfirmation",
+                daemon=True,
+            ).start()
+
+    def _confirm_remote_clockout(
+        self,
+        attendance_id: str,
+        was_capturing: bool,
+    ) -> None:
+        """Notify only after Server attendance confirms clock-out and capture stops."""
+        capture_allowed = self._refresh_capture_authority()
+        with self._server_state_lock:
+            state = self._attendance_state
+            state_is_fresh = (
+                self._attendance_state_status == "ready"
+                and self._attendance_state_received_monotonic is not None
+                and time.monotonic() - self._attendance_state_received_monotonic
+                <= SERVER_AUTHORITY_MAX_AGE_SECONDS
+            )
+            if attendance_id in self._clockout_notifications_seen:
+                return
+            if (
+                not was_capturing
+                or capture_allowed
+                or not state_is_fresh
+                or state is None
+                or state.attendance_id != attendance_id
+                or state.clock_out_at_utc is None
+            ):
+                return
+            self._clockout_notifications_seen.add(attendance_id)
+
+        self._on_notification(
+            t("notif_remote_clockout", self.config.language),
+            t("notif_remote_clockout_title", self.config.language),
+        )
 
     def _sync_remote_work_snapshot(
         self,
@@ -591,15 +664,14 @@ class TrayApp:
     # ------------------------------------------------------------------
     # Server capture eligibility (contract 3.2)
     # ------------------------------------------------------------------
-    def _refresh_capture_authority(self) -> None:
+    def _refresh_capture_authority(self) -> bool:
         api_client = self.api_client
         if api_client is None:
             with self._server_state_lock:
                 self._attendance_state = None
                 self._attendance_state_status = "not_connected"
                 self._attendance_state_received_monotonic = None
-            self._evaluate_capture_eligibility()
-            return
+            return self._evaluate_capture_eligibility()
         try:
             state = api_client.get_attendance_state()
         except TrackerReauthenticationRequired as exc:
@@ -625,9 +697,9 @@ class TrayApp:
                 self._attendance_state = state
                 self._attendance_state_status = "ready"
                 self._attendance_state_received_monotonic = time.monotonic()
-        self._evaluate_capture_eligibility()
+        return self._evaluate_capture_eligibility()
 
-    def _evaluate_capture_eligibility(self) -> None:
+    def _evaluate_capture_eligibility(self) -> bool:
         """Recompute Server authorization for either launch mode."""
         with self._server_state_lock:
             snapshot = self._server_snapshot
@@ -701,6 +773,7 @@ class TrayApp:
         self.tracker.set_server_eligible(policy.capture_allowed)
         self.tracker.set_server_tracking_enabled(policy.tracking_enabled)
         self.tracker.set_server_app_tracking_enabled(policy.app_tracking_enabled)
+        return policy.capture_allowed
 
     def _start_eligibility_watch(self) -> None:
         with self._server_state_lock:

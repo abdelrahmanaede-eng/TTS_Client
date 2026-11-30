@@ -37,11 +37,14 @@ class TestI18n(unittest.TestCase):
         ar_res = t("menu_today_worked", "ar", worked="5h 20m", target=8)
         self.assertEqual(ar_res, "اليوم: 5h 20m / 8 س عمل")
 
-        en_eod = t("notif_eod_summary", "en", worked="7h 30m", target=8)
-        self.assertEqual(en_eod, "Worked 7h 30m of 8h today")
-
-        ar_eod = t("notif_eod_summary", "ar", worked="7h 30m", target=8)
-        self.assertEqual(ar_eod, "عملت اليوم 7h 30m من أصل 8 س")
+        self.assertEqual(
+            t("notif_remote_clockout", "en"),
+            "The TTS Server confirmed your mobile clock-out. Activity recording has stopped.",
+        )
+        self.assertEqual(
+            t("notif_remote_clockout", "ar"),
+            "أكد خادم TTS تسجيل خروجك من الهاتف. تم إيقاف تسجيل النشاط.",
+        )
 
     def test_fallback_behavior(self):
         """Fallback to English if key missing or language unrecognized."""

@@ -25,7 +25,6 @@ from time_tracker.core.calculator import (
     calculate_project_usage,
     format_duration_hm,
     get_day_boundaries,
-    get_work_window_for_day,
     half_day_target_hours,
     presence_credit_intervals,
 )
@@ -106,27 +105,25 @@ def day_has_raw_data(db: Database, d: date) -> bool:
 
 def metrics_from_summary(config: Config, d: date, summary: dict[str, Any]) -> DayMetrics:
     """Rebuild a :class:`DayMetrics` object from an aggregated summary row."""
-    is_holiday = bool(config.holidays) and d.isoformat() in config.holidays
-    is_work_day = (
-        get_work_window_for_day(d, config.work_start_time, config.work_end_time, config.work_days, config.holidays)
-        is not None
-    )
     worked = int(summary.get("worked_sec") or 0)
-    target = int(summary.get("target_sec") or 0)
+    overtime = int(summary.get("overtime_sec") or 0)
+    meeting = int(summary.get("meeting_sec") or 0)
+    break_seconds = int(summary.get("break_sec") or 0)
+    has_activity = bool(worked or overtime or meeting or break_seconds)
+    target = int(summary.get("target_sec") or 0) if has_activity else 0
     return DayMetrics(
         target_date=d,
         day_name=d.strftime("%a"),
-        is_work_day=is_work_day,
+        has_activity=has_activity,
         first_activity_ts=None,
         last_activity_ts=None,
         worked_seconds=worked,
-        overtime_seconds=int(summary.get("overtime_sec") or 0),
+        overtime_seconds=overtime,
         target_seconds=target,
         remaining_seconds=max(0, target - worked),
-        meeting_seconds=int(summary.get("meeting_sec") or 0),
-        break_seconds=int(summary.get("break_sec") or 0),
+        meeting_seconds=meeting,
+        break_seconds=break_seconds,
         unclassified_meeting_seconds=int(summary.get("unclassified_meeting_sec") or 0),
-        is_holiday=is_holiday,
     )
 
 
@@ -162,10 +159,6 @@ def get_day_metrics(
         target_date=d,
         events=events,
         sessions=sessions,
-        work_start=config.work_start_time,
-        work_end=config.work_end_time,
-        work_days=config.work_days,
-        holidays=config.holidays,
         daily_target_hours=target_h,
         grace_seconds=config.grace_period_seconds,
         is_live=is_live,
@@ -537,10 +530,6 @@ def period_totals(
                 target_date=d,
                 events=[rec[0] for rec in day_records],
                 sessions=day_sessions,
-                work_start=config.work_start_time,
-                work_end=config.work_end_time,
-                work_days=config.work_days,
-                holidays=config.holidays,
                 daily_target_hours=target_h,
                 grace_seconds=config.grace_period_seconds,
                 is_live=day_is_live,
@@ -688,10 +677,6 @@ def project_breakdown(
                 target_date=d,
                 events=[r[0] for r in day_records],
                 sessions=day_sessions,
-                work_start=config.work_start_time,
-                work_end=config.work_end_time,
-                work_days=config.work_days,
-                holidays=config.holidays,
                 daily_target_hours=config.daily_target_hours,
                 grace_seconds=config.grace_period_seconds,
                 is_live=False,

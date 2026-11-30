@@ -35,11 +35,11 @@ This checklist verifies all functional requirements and acceptance criteria spec
 5. Click tray icon -> `End Meeting`.
 6. Notification appears: "Meeting ended — 5 min". Time is counted as Worked.
 
-### Scenario C: Evening / Non-Work Day Overtime Prompt
-1. Change config `work_end` to an earlier time (or simulate activity outside work hours).
-2. Move mouse: Dialog appears: *"You're outside working hours. Record this as Overtime? [Yes] [No]"*.
-3. Click `Yes`: Icon turns 🔵 Blue (Overtime). Tooltip shows Overtime incrementing.
-4. If `No` is clicked: Dialog closes, activity is not recorded as Overtime, and no re-prompts occur until user is idle for 30+ minutes.
+### Scenario C: Server-Owned Schedule and Overtime
+1. Confirm Settings has no local work start/end, work days, holiday, or overtime-request controls.
+2. Load an older `config.json` containing `work_start`, `work_end`, `work_days`, or `holidays`.
+3. Start the application and confirm it removes those obsolete keys without resetting unrelated settings.
+4. Confirm Desktop does not prompt to create an overtime session or infer overtime from local time. Official attendance and overtime decisions remain Server/Mobile-owned.
 
 ### Scenario D: Report Export
 1. Click tray icon -> `Export Report` -> `Today`.
