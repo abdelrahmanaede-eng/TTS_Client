@@ -12,6 +12,7 @@ from time_tracker.core.database import Database
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.system import tts_signalr
 from time_tracker.system.tts_api import (
+    TrackerApiError,
     TrackerAttendanceState,
     TrackerHelloData,
     TrackerReauthenticationRequired,
@@ -314,6 +315,57 @@ def test_reconnect_refreshes_token_and_runs_hello_again(
     assert len(hello_snapshots) == 2
     assert api_client.refresh_calls == [(True, "access-token")]
     assert all(hub.invocations[0][0] == "Hello" for hub in made_hubs)
+
+
+def test_temporary_refresh_failure_still_reconnects_with_current_token(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    api_client = _ApiClient()
+    made_hubs: list[_FakeHub] = []
+    used_tokens: list[str] = []
+    second_hello = threading.Event()
+
+    def factory(_url: str, token: str) -> _FakeHub:
+        used_tokens.append(token)
+        hub = _FakeHub()
+        made_hubs.append(hub)
+        if len(made_hubs) == 1:
+            original_invoke = hub.invoke
+
+            def invoke_then_close(method: str, arguments: list[object], on_invocation=None):
+                original_invoke(method, arguments, on_invocation)
+                threading.Timer(0.02, hub.close).start()
+
+            hub.invoke = invoke_then_close
+        else:
+            original_invoke = hub.invoke
+
+            def invoke_and_mark(method: str, arguments: list[object], on_invocation=None):
+                original_invoke(method, arguments, on_invocation)
+                second_hello.set()
+
+            hub.invoke = invoke_and_mark
+        return hub
+
+    real_refresh = api_client.refresh_access_token
+
+    def refresh_then_fail(**kwargs):
+        if made_hubs:
+            raise TrackerApiError(503, "http_error", "Service Unavailable")
+        return real_refresh(**kwargs)
+
+    api_client.refresh_access_token = refresh_then_fail
+    monkeypatch.setattr(tts_signalr, "local_time_zone_id", lambda: "Africa/Cairo")
+    client = _client(api_client, factory)
+
+    client.start()
+    assert second_hello.wait(3)
+    client.stop()
+
+    assert len(made_hubs) == 2
+    assert used_tokens == ["access-token", "access-token"]
+    assert "status=503" in caplog.text
 
 
 def test_expired_hub_token_and_failed_refresh_require_sign_in() -> None:

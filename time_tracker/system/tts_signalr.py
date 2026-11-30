@@ -246,11 +246,21 @@ class TrackerSignalRClient:
                     self._set_status("reauth_required")
                     return
                 except TrackerApiError as exc:
-                    logger.warning("Could not refresh the TTS token before reconnecting: %s", exc.code)
-                    failures += 1
-                    self._set_status("disconnected")
-                    first_connection = False
-                    continue
+                    logger.warning(
+                        "Could not refresh the TTS token before reconnecting "
+                        "(status=%s, code=%s): %s",
+                        exc.status_code,
+                        exc.code,
+                        exc.message,
+                    )
+                    if not exc.is_temporary:
+                        failures += 1
+                        self._set_status("disconnected")
+                        first_connection = False
+                        continue
+                    # A transient outage must not cancel the reconnect. Try the
+                    # current token and let _connect_with_auth_recovery() refresh
+                    # it only if the hub actually rejects it.
 
             connected_at = time.monotonic()
             try:
@@ -259,7 +269,12 @@ class TrackerSignalRClient:
                 self._set_status("reauth_required")
                 return
             except TrackerApiError as exc:
-                logger.warning("Could not connect to the TTS hub: %s", exc.code)
+                logger.warning(
+                    "Could not connect to the TTS hub (status=%s, code=%s): %s",
+                    exc.status_code,
+                    exc.code,
+                    exc.message,
+                )
                 failures += 1
                 first_connection = False
                 self._set_status("disconnected")

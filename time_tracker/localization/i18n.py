@@ -87,6 +87,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_stretch": "You have been active for 2 hours straight! Take a 2-minute stretch.",
         "notif_remote_clockout": "The TTS Server confirmed your mobile clock-out. Activity recording has stopped.",
         "notif_remote_clockout_title": "TTS Server",
+        "notif_missing_clockin": "You opened TTS during your shift without clocking in. Please clock in on the mobile app.",
+        "notif_missing_clockin_title": "Missing Clock-in",
+        "notif_remote_active": "You are now working Remote on project: {project}.",
+        "notif_remote_active_title": "Remote Work Active",
+        "notif_connection_lost": "Connection to TTS Server lost. Activity is saved locally and will sync when reconnected.",
+        "notif_connection_lost_title": "TTS Connection Lost",
+        "notif_outside_shift": "You are currently outside your scheduled shift. Activity is not counted automatically.",
+        "notif_outside_shift_title": "Outside Shift",
+        "notif_overtime_active": "Overtime request ({request_id}) is active for clock-in.",
+        "notif_overtime_active_title": "Overtime Status",
+        "notif_sync_failed": "Activity data could not be uploaded to the server. Data is saved locally and will retry automatically.",
+        "notif_sync_failed_title": "TTS Sync Failed",
+        "erp_retry_sync": "Retry Sync Now",
         "notif_export_success": "Report exported: {filename}",
         "notif_pdf_export_success": "Official PDF Timesheet exported: {filename}",
         "smart_meeting_title": "Smart Meeting Detection",
@@ -363,6 +376,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_stretch": "لقد عملت لمدة ساعتين متواصلتين! خذ دقيقتين راحة وتمدد.",
         "notif_remote_clockout": "أكد خادم TTS تسجيل خروجك من الهاتف. تم إيقاف تسجيل النشاط.",
         "notif_remote_clockout_title": "خادم TTS",
+        "notif_missing_clockin": "لقد فتحت برنامج TTS أثناء الشيفت بدون تسجيل حضور. يُرجى عمل Clock-in من تطبيق الهاتف.",
+        "notif_missing_clockin_title": "تنبيه عدم تسجيل الحضور",
+        "notif_remote_active": "أنت الآن تعمل Remote على مشروع: {project}.",
+        "notif_remote_active_title": "العمل عن بُعد نشط",
+        "notif_connection_lost": "انقطع الاتصال بخادم TTS. يتم حفظ النشاط محلياً وسيتم مزامنته عند عودة الاتصال.",
+        "notif_connection_lost_title": "انقطاع الاتصال بالخادم",
+        "notif_outside_shift": "أنت حالياً خارج ساعات الشيفت المحددة. لا يتم احتساب الوقت تلقائياً.",
+        "notif_outside_shift_title": "خارج ساعات الشيفت",
+        "notif_overtime_active": "طلب الوقت الإضافي ({request_id}) متاح/معتمد لتسجيل الحضور.",
+        "notif_overtime_active_title": "حالة الوقت الإضافي",
+        "notif_sync_failed": "تعذّر رفع بيانات النشاط إلى الخادم. البيانات محفوظة محلياً وسيُعاد المحاولة تلقائياً.",
+        "notif_sync_failed_title": "فشل مزامنة TTS",
+        "erp_retry_sync": "إعادة المزامنة الآن",
         "notif_export_success": "تم تصدير التقرير: {filename}",
         "notif_pdf_export_success": "تم تصدير كشف PDF الرسمي بنجاح: {filename}",
         "smart_meeting_title": "رصد اجتماع ذكي",
@@ -598,6 +624,148 @@ TRANSLATIONS["ar"].update({
     "sec_language": "اللغة",
     "sec_update": "التحديث",
     "settings_lang_label": "لغة الواجهة:",
+})
+
+
+# FR-01.3 / Desktop Remote Overtime flow (Start / Stop / Auto clock-out).
+TRANSLATIONS["en"].update({
+    "action_stop_overtime": "Stop Overtime ({project})",
+    "remote_ot_dialog_title": "Start Remote Overtime",
+    "remote_ot_project_label": "Allowed project:",
+    "remote_ot_reason_label": "Reason (required):",
+    "remote_ot_no_projects": "No projects are available for remote work.",
+    "remote_ot_resume": "Continue the existing overtime request #{id} (do not create a new one)",
+    "remote_ot_start": "Start Overtime",
+    "remote_ot_cancel": "Cancel",
+    "remote_ot_loading": "Loading allowed projects...",
+    "remote_ot_submitting": "Creating the overtime request and clocking in...",
+    "remote_ot_reason_required": "Enter a reason before starting overtime.",
+    "remote_ot_project_required": "Select a project before starting overtime.",
+    "remote_ot_project_change_blocked": (
+        "You cannot change the project while an overtime session is active; stop overtime first."
+    ),
+    "remote_ot_started": "Remote overtime started on {project}. Activity tracking is active.",
+    "remote_ot_stopped": "Overtime stopped and clocked out. Your activity was uploaded.",
+    "remote_ot_not_signed_in": "Sign in to the ERP server before starting overtime.",
+    "remote_ot_error_title": "Overtime Error",
+    "remote_ot_success_title": "Remote Overtime",
+    "remote_ot_quit_title": "Active Overtime Session",
+    "remote_ot_quit_message": (
+        "An overtime session is still active. Stop it and clock out before quitting?"
+    ),
+    "overtime.outside_window": (
+        "The overtime request is outside the allowed before/after shift window."
+    ),
+    "overtime.no_shift": "There is no scheduled shift for today, so overtime cannot be started.",
+    "overtime.conflicting_attendance": (
+        "Another attendance session is already open. Close it before starting overtime."
+    ),
+    "overtime.work_type_mismatch": (
+        "This project is on-site only and does not support remote overtime from the desktop."
+    ),
+    "overtime.reason_required": "A reason is required to start overtime.",
+    "overtime.clock_in_blocked": "The server blocked clock-in on this overtime request.",
+    "overtime.generic": "The server rejected the overtime request ({code}): {message}",
+    "overtime.network_error": "The ERP server is unavailable. Your local data is safe; please try again.",
+})
+TRANSLATIONS["ar"].update({
+    "action_stop_overtime": "إيقاف الوقت الإضافي ({project})",
+    "remote_ot_dialog_title": "بدء وقت إضافي عن بُعد",
+    "remote_ot_project_label": "المشروع المسموح:",
+    "remote_ot_reason_label": "السبب (إجباري):",
+    "remote_ot_no_projects": "لا توجد مشاريع متاحة للعمل عن بُعد.",
+    "remote_ot_resume": "استكمال طلب الوقت الإضافي الحالي #{id} (بدون إنشاء طلب جديد)",
+    "remote_ot_start": "بدء الوقت الإضافي",
+    "remote_ot_cancel": "إلغاء",
+    "remote_ot_loading": "جارٍ تحميل المشاريع المسموحة...",
+    "remote_ot_submitting": "جارٍ إنشاء طلب الوقت الإضافي وتسجيل الحضور...",
+    "remote_ot_reason_required": "أدخل سببًا قبل بدء الوقت الإضافي.",
+    "remote_ot_project_required": "اختر مشروعًا قبل بدء الوقت الإضافي.",
+    "remote_ot_project_change_blocked": (
+        "لا يمكن تغيير المشروع أثناء جلسة وقت إضافي نشطة؛ أوقف الوقت الإضافي أولًا."
+    ),
+    "remote_ot_started": "تم بدء الوقت الإضافي عن بُعد على مشروع {project}. التتبع نشط الآن.",
+    "remote_ot_stopped": "تم إيقاف الوقت الإضافي وتسجيل الخروج. تم رفع نشاطك.",
+    "remote_ot_not_signed_in": "سجّل الدخول إلى سيرفر ERP قبل بدء الوقت الإضافي.",
+    "remote_ot_error_title": "خطأ في الوقت الإضافي",
+    "remote_ot_success_title": "الوقت الإضافي عن بُعد",
+    "remote_ot_quit_title": "جلسة وقت إضافي نشطة",
+    "remote_ot_quit_message": "توجد جلسة وقت إضافي نشطة. هل تريد إيقافها وتسجيل الخروج قبل الإغلاق؟",
+    "overtime.outside_window": "طلب الوقت الإضافي خارج النافذة المسموحة قبل/بعد الشيفت.",
+    "overtime.no_shift": "لا يوجد شيفت مجدول اليوم، لذا لا يمكن بدء وقت إضافي.",
+    "overtime.conflicting_attendance": "توجد جلسة حضور مفتوحة بالفعل. أغلقها قبل بدء الوقت الإضافي.",
+    "overtime.work_type_mismatch": (
+        "هذا المشروع داخل المقر فقط ولا يدعم العمل الإضافي عن بُعد من التطبيق."
+    ),
+    "overtime.reason_required": "يلزم إدخال سبب لبدء الوقت الإضافي.",
+    "overtime.clock_in_blocked": "منع السيرفر تسجيل الحضور على طلب الوقت الإضافي هذا.",
+    "overtime.generic": "رفض السيرفر طلب الوقت الإضافي ({code}): {message}",
+    "overtime.network_error": "سيرفر ERP غير متاح. بياناتك المحلية آمنة؛ يُرجى المحاولة مرة أخرى.",
+})
+
+
+# Missing Clock-in banner + Remote Active banner (FR-04.3 & FR-05.1).
+TRANSLATIONS["en"].update({
+    "banner_missing_clockin_title": "You opened TTS without clocking in",
+    "banner_missing_clockin_message": (
+        "You are inside your shift hours, but there is no active Clock-in. "
+        "Please clock in on the mobile app first so your hours are counted."
+    ),
+    "banner_expected_project": "Expected project: {project}",
+    "banner_btn_retry": "I clocked in — Retry",
+    "banner_btn_optout": "I don't want to record work",
+    "banner_help_link": "Why do I need to Clock-in?",
+    "banner_help_title": "Clock-in Required",
+    "banner_help_body": (
+        "TTS Desktop only records your activity when you have an active Clock-in "
+        "on the mobile app. Without a Clock-in, your hours are not counted."
+    ),
+    "banner_retry_checking": "Checking...",
+    "banner_retry_no_clockin": "Clock-in not found yet. Make sure you clocked in on the mobile app.",
+    "banner_retry_network_error": "Could not reach the server. Please try again.",
+    "banner_remote_active_title": "You are now working Remote",
+    "banner_remote_active_project": "Project: {project}",
+    "banner_remote_started_at": "Started at: {time}",
+    "banner_duration": "Duration: {duration}",
+    "banner_btn_hide": "Hide",
+    "optout_confirm_title": "Are you sure?",
+    "optout_confirm_message": (
+        "If you don't record work, the hours you work now won't be counted. "
+        "You can still clock in later from the mobile app."
+    ),
+    "optout_confirm_yes": "Yes, I'm sure",
+    "optout_confirm_back": "Go back",
+})
+TRANSLATIONS["ar"].update({
+    "banner_missing_clockin_title": "أنت فتحت TTS بدون Clock-in",
+    "banner_missing_clockin_message": (
+        "أنت داخل ساعات العمل، لكن مفيش Clock-in نشط. "
+        "لازم تعمل Clock-in من الموبايل الأول علشان يتم احتساب الساعات."
+    ),
+    "banner_expected_project": "المشروع المتوقع: {project}",
+    "banner_btn_retry": "عملت Clock-in — إعادة المحاولة",
+    "banner_btn_optout": "مش عايز أسجل الشغل",
+    "banner_help_link": "ليه محتاج Clock-in؟",
+    "banner_help_title": "Clock-in مطلوب",
+    "banner_help_body": (
+        "TTS Desktop بيسجل نشاطك بس لما يكون فيه Clock-in نشط على الموبايل. "
+        "بدون Clock-in، الساعات مش بتتحسب."
+    ),
+    "banner_retry_checking": "جاري التحقق...",
+    "banner_retry_no_clockin": "لسه مفيش Clock-in. اتأكد إنك عملته على الموبايل.",
+    "banner_retry_network_error": "تعذر الاتصال بالسيرفر. حاول تاني.",
+    "banner_remote_active_title": "أنت الآن تعمل Remote",
+    "banner_remote_active_project": "المشروع: {project}",
+    "banner_remote_started_at": "بدأت من: {time}",
+    "banner_duration": "المدة: {duration}",
+    "banner_btn_hide": "إخفاء",
+    "optout_confirm_title": "متأكد؟",
+    "optout_confirm_message": (
+        "لو مش عايز تسجل الشغل، الساعات اللي هتشتغلها دلوقتي مش هتتحسب. "
+        "هتقدر تعمل Clock-in بعدين لو غيرت رأيك."
+    ),
+    "optout_confirm_yes": "أيوه، متأكد",
+    "optout_confirm_back": "رجوع",
 })
 
 

@@ -1,0 +1,221 @@
+"""Tests for Server idleThresholdSeconds wiring and FR-17 Tray notifications."""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from unittest.mock import MagicMock
+
+from time_tracker.core.config import Config
+from time_tracker.core.database import Database
+from time_tracker.core.tracker import ActivityTracker
+from time_tracker.localization.i18n import t
+from time_tracker.system.tts_api import (
+    TrackerAttendanceState,
+    TrackerHelloData,
+    TrackerServerSettings,
+    TrackerShift,
+    TrackerWorkSession,
+)
+from time_tracker.ui.tray import TrayApp
+
+
+def _iso_offset(seconds: int) -> str:
+    return (
+        (datetime.now(timezone.utc) + timedelta(seconds=seconds))
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _make_tray(tmp_path: Path, lang: str = "en") -> tuple[TrayApp, ActivityTracker, list[tuple[str, str]]]:
+    db = Database(tmp_path / "data.db")
+    config = Config(language=lang, grace_period_seconds=180)
+    tracker = ActivityTracker(db, config)
+    notifications: list[tuple[str, str]] = []
+    tray = TrayApp(db, config, tracker, api_client=MagicMock())
+    tray._on_notification = lambda msg, title="": notifications.append((msg, title))
+    return tray, tracker, notifications
+
+
+def test_server_idle_threshold_wired_to_tracker_and_collector(tmp_path: Path) -> None:
+    tray, tracker, _ = _make_tray(tmp_path)
+    assert tracker.idle_threshold_seconds == 180
+
+    settings = TrackerServerSettings(
+        tracking_enabled=True,
+        app_tracking=True,
+        idle_threshold_seconds=300,
+        presence_check_minutes=15,
+    )
+    tray._on_signalr_hello(
+        TrackerHelloData(
+            session=None,
+            settings=settings,
+            shift=None,
+            holidays=(),
+            server_time_utc=None,
+        )
+    )
+    assert tracker.idle_threshold_seconds == 300
+    assert tray._remote_collector.grace_seconds == 300
+
+    # SettingsChanged updates the threshold dynamically.
+    tray._on_signalr_settings_changed(
+        TrackerServerSettings(
+            tracking_enabled=True,
+            app_tracking=True,
+            idle_threshold_seconds=420,
+            presence_check_minutes=15,
+        )
+    )
+    assert tracker.idle_threshold_seconds == 420
+    assert tray._remote_collector.grace_seconds == 420
+
+
+def test_tray_emits_remote_active_and_clockout_fallback_notifications(tmp_path: Path) -> None:
+    tray, tracker, notifications = _make_tray(tmp_path)
+    session = TrackerWorkSession(
+        attendance_id="att-42",
+        project_id="7",
+        project_name="Bussma Mobile",
+        check_in_utc=_iso_offset(-60),
+        is_open=True,
+        tracker_allowed=True,
+    )
+    tray._sync_remote_work_snapshot(session, "hello")
+    # Second call with same attendance_id must not duplicate.
+    tray._sync_remote_work_snapshot(session, "poll")
+    assert notifications == [
+        (
+            t("notif_remote_active", "en", project="Bussma Mobile"),
+            t("notif_remote_active_title", "en"),
+        )
+    ]
+
+    # Simulate poll-detected clock-out when tracker was clocked in.
+    tracker.set_clocked_in(True)
+    notifications.clear()
+    state = TrackerAttendanceState(
+        state="clocked_out",
+        attendance_id="att-42",
+        clock_out_at_utc=_iso_offset(-5),
+        can_clock_in_with_overtime=False,
+        overtime_request_id=None,
+        evaluated_at_utc=_iso_offset(0),
+    )
+    tray._apply_attendance_clock(state, authoritative=True)
+    assert notifications == [
+        (
+            t("notif_remote_clockout", "en"),
+            t("notif_remote_clockout_title", "en"),
+        )
+    ]
+
+
+def test_tray_emits_missing_clockin_outside_shift_and_overtime_notifications(tmp_path: Path) -> None:
+    tray, _, notifications = _make_tray(tmp_path)
+    now_mono = time.monotonic()
+    settings = TrackerServerSettings(
+        tracking_enabled=True,
+        app_tracking=True,
+        idle_threshold_seconds=300,
+        presence_check_minutes=15,
+    )
+
+    # 1) Inside shift without clock-in -> Missing Clock-in notification (once).
+    tray._server_load_state = "ready"
+    tray._hello_received_monotonic = now_mono
+    tray._settings_received_monotonic = now_mono
+    tray._attendance_state_status = "ready"
+    tray._attendance_state_received_monotonic = now_mono
+    tray._server_snapshot = TrackerHelloData(
+        session=None,
+        settings=settings,
+        shift=TrackerShift(
+            date="2026-11-30",
+            start="09:00",
+            end="17:00",
+            start_utc=_iso_offset(-1800),
+            end_utc=_iso_offset(1800),
+            is_day_off=False,
+            time_zone_id="UTC",
+        ),
+        holidays=(),
+        server_time_utc=None,
+    )
+    tray._attendance_state = TrackerAttendanceState(
+        state="none",
+        attendance_id=None,
+        clock_out_at_utc=None,
+        can_clock_in_with_overtime=False,
+        overtime_request_id=None,
+        evaluated_at_utc=_iso_offset(0),
+    )
+    tray._evaluate_capture_eligibility()
+    tray._evaluate_capture_eligibility()
+    assert notifications == [
+        (t("notif_missing_clockin", "en"), t("notif_missing_clockin_title", "en"))
+    ]
+
+    # 2) Outside shift without clock-in + active overtime request -> Outside Shift + Overtime.
+    notifications.clear()
+    tray._server_snapshot = TrackerHelloData(
+        session=None,
+        settings=settings,
+        shift=TrackerShift(
+            date="2026-11-30",
+            start="09:00",
+            end="17:00",
+            start_utc=_iso_offset(-7200),
+            end_utc=_iso_offset(-3600),
+            is_day_off=False,
+            time_zone_id="UTC",
+        ),
+        holidays=(),
+        server_time_utc=None,
+    )
+    tray._attendance_state = TrackerAttendanceState(
+        state="none",
+        attendance_id=None,
+        clock_out_at_utc=None,
+        can_clock_in_with_overtime=True,
+        overtime_request_id="ot-99",
+        evaluated_at_utc=_iso_offset(0),
+    )
+    tray._evaluate_capture_eligibility()
+    assert (t("notif_overtime_active", "en", request_id="ot-99"), t("notif_overtime_active_title", "en")) in notifications
+
+    # 3) Outside shift without overtime -> Outside Shift notification.
+    notifications.clear()
+    tray._attendance_state = TrackerAttendanceState(
+        state="none",
+        attendance_id=None,
+        clock_out_at_utc=None,
+        can_clock_in_with_overtime=False,
+        overtime_request_id=None,
+        evaluated_at_utc=_iso_offset(0),
+    )
+    tray._evaluate_capture_eligibility()
+    assert notifications == [
+        (t("notif_outside_shift", "en"), t("notif_outside_shift_title", "en"))
+    ]
+
+
+def test_tray_emits_connection_lost_notification_once_on_disconnect(tmp_path: Path) -> None:
+    tray, _, notifications = _make_tray(tmp_path)
+    tray._on_signalr_status_changed("connected")
+    tray._on_signalr_status_changed("disconnected")
+    tray._on_signalr_status_changed("disconnected")
+    assert notifications == [
+        (t("notif_connection_lost", "en"), t("notif_connection_lost_title", "en"))
+    ]
+
+    # Reconnecting and disconnecting again fires the notification again.
+    notifications.clear()
+    tray._on_signalr_status_changed("connected")
+    tray._on_signalr_status_changed("disconnected")
+    assert notifications == [
+        (t("notif_connection_lost", "en"), t("notif_connection_lost_title", "en"))
+    ]

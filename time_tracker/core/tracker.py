@@ -341,6 +341,7 @@ class ActivityTracker:
         self._remote_session_collection_allowed: bool = True
         self._server_tracking_enabled: bool = True
         self._server_app_tracking_allowed: bool = True
+        self._server_idle_threshold_seconds: int | None = None
 
         # Metrics cache (P1-3): the captured day is recomputed at most every
         # 30 s, unless a mutation (clock-in/out, confirmation) forces it.
@@ -585,6 +586,21 @@ class ActivityTracker:
     def set_server_app_tracking_enabled(self, enabled: bool) -> None:
         """Gate Server-requested foreground application-name tracking separately."""
         self._server_app_tracking_allowed = bool(enabled)
+
+    @_command
+    def set_server_idle_threshold_seconds(self, seconds: int | None) -> None:
+        """Apply the Server-configured idle threshold when positive; None falls back to local config."""
+        if seconds is not None and int(seconds) > 0:
+            self._server_idle_threshold_seconds = int(seconds)
+        else:
+            self._server_idle_threshold_seconds = None
+
+    @property
+    def idle_threshold_seconds(self) -> int:
+        """Effective idle threshold in seconds (Server setting takes precedence over local config)."""
+        if self._server_idle_threshold_seconds is not None and self._server_idle_threshold_seconds > 0:
+            return self._server_idle_threshold_seconds
+        return int(self.config.grace_period_seconds)
 
     def _effective_app_name(self) -> str:
         if (
@@ -916,7 +932,7 @@ class ActivityTracker:
 
 
             # Continuous activity accumulation for health reminder
-            if self._idle_seconds < self.config.grace_period_seconds:
+            if self._idle_seconds < self.idle_threshold_seconds:
                 self._continuous_active_seconds += self.config.tick_interval_seconds
             else:
                 self._continuous_active_seconds = 0.0
@@ -1245,7 +1261,7 @@ class ActivityTracker:
             status = "Overtime"
         elif self._active_check_idle_mode:
             status = "Idle"
-        elif self._idle_seconds < self.config.grace_period_seconds:
+        elif self._idle_seconds < self.idle_threshold_seconds:
             status = "Active"
         else:
             status = "Idle"

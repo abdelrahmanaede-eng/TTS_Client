@@ -25,7 +25,7 @@ LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_LOG_LEVEL = "INFO"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "grace_period_seconds": 180,
+    "grace_period_seconds": 300,  # BRD FR-06.2: default 5 minutes; overridden at runtime by idleThresholdSeconds from server
     "tick_interval_seconds": 5,
     "autostart_enabled": True,
     "language": "en",
@@ -85,6 +85,16 @@ def get_config_path() -> Path:
     return get_app_dir() / "config.json"
 
 
+def get_opt_out_state_path() -> Path:
+    """Path to opt_out_state.json — Missing Clock-in FR-04.3."""
+    return get_app_dir() / "opt_out_state.json"
+
+
+def get_missing_clockin_signal_path() -> Path:
+    """Path to last_missing_clockin_signal.json — FR-05.1."""
+    return get_app_dir() / "last_missing_clockin_signal.json"
+
+
 def resolve_writable_dir(candidates: list[Path], fallback: Path) -> Path:
     """Return the first writable directory among ``candidates``.
 
@@ -106,7 +116,7 @@ def resolve_writable_dir(candidates: list[Path], fallback: Path) -> Path:
 
 @dataclass
 class Config:
-    grace_period_seconds: int = 180
+    grace_period_seconds: int = 300  # BRD FR-06.2: default 5 minutes; overridden at runtime by idleThresholdSeconds from server
     tick_interval_seconds: int = 5
     autostart_enabled: bool = True
     language: str = "en"
@@ -166,7 +176,7 @@ def load_config(path: Path | None = None) -> Config:
         merged.update(data)
 
         cfg = Config(
-            grace_period_seconds=int(merged.get("grace_period_seconds", 180)),
+            grace_period_seconds=int(merged.get("grace_period_seconds", 300)),
             tick_interval_seconds=int(merged.get("tick_interval_seconds", 5)),
             autostart_enabled=bool(merged.get("autostart_enabled", True)),
             language=str(merged.get("language", "en")).lower() if str(merged.get("language", "en")).lower() in ("en", "ar") else "en",

@@ -42,6 +42,7 @@ if TYPE_CHECKING:
 from time_tracker.core.config import Config, get_app_dir, resolve_writable_dir
 from time_tracker.core.database import Database
 from time_tracker.system.tts_api import (
+    TimelineSegment,
     TrackerApiError,
     TrackerClientDashboard,
     TrackerReauthenticationRequired,
@@ -71,6 +72,135 @@ def get_dashboard_html_path() -> Path:
 # ---------------------------------------------------------------------------
 # Server-Driven Dashboard Data Layer
 # ---------------------------------------------------------------------------
+
+# Colours for the app-track blocks (cycle through for distinct applications).
+_APP_COLOURS = [
+    "#6366f1", "#ec4899", "#14b8a6", "#f97316", "#8b5cf6",
+    "#06b6d4", "#84cc16", "#f59e0b", "#ef4444", "#10b981",
+]
+
+
+def _timeline_window_from_segments(
+    segments: tuple[TimelineSegment, ...],
+    target_date: date,
+) -> dict[str, Any] | None:
+    """Derive a timeline_window dict from the segment bounds.
+
+    Pads 30 minutes before the first and after the last segment so the ruler
+    has breathing room. Falls back to None when there are no segments.
+    """
+    if not segments:
+        return None
+
+    all_starts = [s.started_ts for s in segments if s.started_ts > 0]
+    all_ends = [s.ended_ts for s in segments if s.ended_ts > 0]
+    if not all_starts or not all_ends:
+        return None
+
+    PAD = 1800  # 30 minutes padding
+    win_start = min(all_starts) - PAD
+    win_end = max(all_ends) + PAD
+
+    def _fmt_hm(ts: int) -> str:
+        try:
+            return datetime.fromtimestamp(ts).strftime("%H:%M")
+        except (OSError, OverflowError, ValueError):
+            return ""
+
+    return {
+        "start_ts": win_start,
+        "end_ts": win_end,
+        "start_label": _fmt_hm(win_start),
+        "end_label": _fmt_hm(win_end),
+        "date": target_date.isoformat(),
+    }
+
+
+def _build_blocks_from_timeline(
+    segments: tuple[TimelineSegment, ...],
+    timeline_window: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Convert server TimelineSegments into ``status_blocks`` and ``app_blocks``.
+
+    Returns ``(status_blocks, app_blocks)``.  Both lists contain dicts that
+    the JS ``renderTimeline()`` function already knows how to render:
+
+    ``status_blocks``  — one entry per segment, type drives CSS class
+        ``block-worked | block-idle | block-meeting | block-overtime | block-break | block-unknown``
+
+    ``app_blocks``     — one entry per segment that carries an application
+        name, coloured by application so the same app always gets the same
+        colour within a day.
+
+    ``timeline_window`` is used to compute ``start_pct`` / ``width_pct``
+    (percentages across the ruler).  When it is absent every segment is still
+    included but positioned at 0 % with a placeholder width so they are not
+    silently lost.
+    """
+    if not segments:
+        return [], []
+
+    win_start: int = int((timeline_window or {}).get("start_ts") or 0)
+    win_end: int = int((timeline_window or {}).get("end_ts") or 0)
+    win_span: int = max(1, win_end - win_start)
+
+    def _pct(ts: int) -> float:
+        if win_start == 0:
+            return 0.0
+        return max(0.0, min(100.0, (ts - win_start) / win_span * 100.0))
+
+    def _fmt(ts: int) -> str:
+        try:
+            return datetime.fromtimestamp(ts).strftime("%H:%M")
+        except (OSError, OverflowError, ValueError):
+            return "--:--"
+
+    status_blocks: list[dict[str, Any]] = []
+    app_blocks: list[dict[str, Any]] = []
+    app_colour_index: dict[str, str] = {}
+
+    for seg in sorted(segments, key=lambda s: s.started_ts):
+        start_pct = _pct(seg.started_ts)
+        end_pct = _pct(seg.ended_ts)
+        width_pct = max(0.2, end_pct - start_pct)   # min 0.2 % so the block is visible
+        duration_sec = max(0, seg.ended_ts - seg.started_ts)
+
+        # Human label for the tooltip (type + optional app name)
+        type_label = seg.segment_type.capitalize()
+        if seg.application:
+            label = f"{type_label} — {seg.application}"
+        else:
+            label = type_label
+
+        status_blocks.append({
+            "type": seg.segment_type,          # drives CSS class block-{type}
+            "start_pct": round(start_pct, 3),
+            "width_pct": round(width_pct, 3),
+            "start_time": _fmt(seg.started_ts),
+            "end_time": _fmt(seg.ended_ts),
+            "duration_sec": duration_sec,
+            "label": label,
+            "note": seg.note or "",
+            "app": seg.application or "",
+        })
+
+        if seg.application and seg.segment_type not in ("idle",):
+            app_name = seg.application
+            if app_name not in app_colour_index:
+                idx = len(app_colour_index) % len(_APP_COLOURS)
+                app_colour_index[app_name] = _APP_COLOURS[idx]
+            app_blocks.append({
+                "app": app_name,
+                "color": app_colour_index[app_name],
+                "start_pct": round(start_pct, 3),
+                "width_pct": round(width_pct, 3),
+                "start_time": _fmt(seg.started_ts),
+                "end_time": _fmt(seg.ended_ts),
+                "duration_sec": duration_sec,
+            })
+
+    return status_blocks, app_blocks
+
 
 def _empty_day_payload(target_date: date) -> dict[str, Any]:
     """Return an empty, non-authoritative placeholder day structure."""
@@ -1129,7 +1259,11 @@ def generate_dashboard_html(
       <div class="timeline-track-title">Activity Status (Worked / Meeting / Overtime / Break)</div>
       <div class="timeline-track" id="track-status"></div>
 
-      <!-- Track 2: Applications -->
+      <!-- Track 2: Meetings only (from Server) -->
+      <div class="timeline-track-title" id="track-meetings-title" style="display:none;">Meetings (from TTS Server)</div>
+      <div class="timeline-track" id="track-meetings" style="display:none;"></div>
+
+      <!-- Track 3: Applications -->
       <div class="timeline-track-title">Active Applications Stream</div>
       <div class="timeline-track" id="track-apps"></div>
     </div>
@@ -1929,6 +2063,50 @@ async function fetchOfficialDashboardData(showLoading = false) {{
       `<div>${{finalText}}</div><div style="margin-top:6px;">${{versionText}}</div>`;
     sourceLabel.textContent = `Server-authoritative data | Last refresh: ${{new Date(json.refreshedAtUtc).toLocaleString()}}`;
     OFFICIAL_RESULT_VERSION = json.resultVersion;
+
+    // Inject server timeline blocks into the Work-Window Timeline view.
+    if (Array.isArray(json.status_blocks) && json.status_blocks.length > 0) {{
+      // Update CURRENT_DATA so renderTimeline() picks up the server blocks.
+      CURRENT_DATA.status_blocks = json.status_blocks;
+      CURRENT_DATA.app_blocks = json.app_blocks || [];
+      if (json.timeline_window) CURRENT_DATA.timeline_window = json.timeline_window;
+      renderTimeline();
+
+      // Render dedicated Meeting track.
+      const meetingBlocks = json.status_blocks.filter(b => b.type === "meeting");
+      const meetTrack = document.getElementById("track-meetings");
+      const meetTitle = document.getElementById("track-meetings-title");
+      if (meetTrack && meetTitle) {{
+        if (meetingBlocks.length > 0) {{
+          meetTitle.style.display = "";
+          meetTrack.style.display = "";
+          meetTrack.innerHTML = "";
+          const win = json.timeline_window || {{}};
+          const winStart = Number(win.start_ts || 0);
+          const winEnd = Number(win.end_ts || 0);
+          const winSpan = Math.max(1, winEnd - winStart);
+          meetingBlocks.forEach(b => {{
+            const el = document.createElement("div");
+            el.className = "timeline-block block-meeting";
+            el.style.left = b.start_pct + "%";
+            el.style.width = b.width_pct + "%";
+            el.innerText = b.width_pct > 3 ? (b.app || "Meeting") : "";
+            el.onmouseenter = (e) => showTooltip(e, `
+              <strong>🤝 Meeting${{b.app ? " — " + esc(b.app) : ""}}</strong><br>
+              ${{b.start_time}} → ${{b.end_time}}<br>
+              Duration: ${{Math.round(b.duration_sec / 60)}} min
+              ${{b.note ? "<br>Note: " + esc(b.note) : ""}}
+            `);
+            el.onmouseleave = hideTooltip;
+            meetTrack.appendChild(el);
+          }});
+        }} else {{
+          meetTitle.style.display = "none";
+          meetTrack.style.display = "none";
+        }}
+      }}
+    }}
+
     if (state) state.style.display = "none";
     if (content) content.style.display = "block";
   }} catch (err) {{
@@ -2136,6 +2314,11 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
 
                 dashboard = api_client.get_tracker_employee_dashboard(target_d, target_d)
                 timeline = api_client.get_tracker_timeline(target_d)
+                # Build timeline_window from the day's shift data when available.
+                _win = _timeline_window_from_segments(timeline.segments, target_d)
+                _status_blocks, _app_blocks = _build_blocks_from_timeline(
+                    timeline.segments, _win
+                )
                 official = {
                     "success": True,
                     "source": "tts-server",
@@ -2146,6 +2329,9 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     "finalAtUtc": timeline.final_at_utc,
                     "resultVersion": timeline.result_version,
                     "refreshedAtUtc": datetime.now().astimezone().isoformat(),
+                    "status_blocks": _status_blocks,
+                    "app_blocks": _app_blocks,
+                    "timeline_window": _win,
                 }
                 body = json.dumps(official, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
@@ -2290,6 +2476,18 @@ def get_or_start_dashboard_server(
             _running_dashboard_server.config = config
             _running_dashboard_server.api_client = api_client
         return _running_dashboard_server
+
+
+def clear_dashboard_cache() -> None:
+    """Invalidate the live dashboard cache after an attendance change.
+
+    ``open_dashboard`` already fetches with ``force_refresh=True``; this clears
+    any cache held by an already-running dashboard server as well.
+    """
+    with _dashboard_server_lock:
+        server = _running_dashboard_server
+    if server is not None:
+        server.dashboard_service.clear_cache()
 
 
 def stop_dashboard_server() -> None:

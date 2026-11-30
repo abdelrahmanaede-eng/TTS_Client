@@ -18,8 +18,17 @@ import pystray
 from pystray import Menu, MenuItem
 
 from time_tracker.system.autostart import is_autostart_enabled, set_autostart
-from time_tracker.core.config import APP_VERSION, Config
+from time_tracker.core.config import (
+    APP_VERSION,
+    Config,
+    get_missing_clockin_signal_path,
+    get_opt_out_state_path,
+)
 from time_tracker.core.database import Database
+from time_tracker.core.missing_clockin_state import (
+    MCState,
+    MissingClockinStateMachine,
+)
 from time_tracker.core.remote_capture import RemoteSegmentCollector
 from time_tracker.core.remote_eligibility import (
     evaluate_capture_policy,
@@ -29,10 +38,13 @@ from time_tracker.core.remote_upload import RemoteUploader
 from time_tracker.ui.dialogs import (
     bidi_text,
     dispatch_to_ui,
+    get_ui_root,
     show_about_dialog_async,
     show_download_progress_dialog,
     show_info_dialog_async,
+    show_opt_out_confirm_dialog_async,
     show_pause_dialog_async,
+    show_remote_overtime_dialog_async,
     show_settings_dialog_async,
     show_tracker_login_dialog_async,
     show_update_dialog_async,
@@ -41,8 +53,9 @@ from time_tracker.ui.dialogs import (
 from time_tracker.localization.i18n import t
 from time_tracker.system.logging_setup import describe_exception, get_log_dir, open_log_folder, set_level
 from time_tracker.core.tracker import ActivityTracker
+from time_tracker.ui.banner import MissingClockinBanner
 from time_tracker.system.updater import UpdateInfo, check_for_update, launch_installer
-from time_tracker.reporting.visualizer import open_dashboard
+from time_tracker.reporting.visualizer import clear_dashboard_cache, open_dashboard
 from time_tracker.paths import get_app_root
 from time_tracker.system.tts_auth import (
     TrackerAuthError,
@@ -59,6 +72,8 @@ from time_tracker.system.tts_api import (
     TrackerAttendanceState,
     TrackerDayTimeline,
     TrackerHelloData,
+    TrackerOvertimeRequest,
+    TrackerProjectOption,
     TrackerReauthenticationRequired,
     TrackerServerSettings,
     TrackerWorkSession,
@@ -90,6 +105,12 @@ def create_fallback_icon(hex_color: str) -> Image.Image:
     draw = ImageDraw.Draw(img)
     draw.ellipse([4, 4, 60, 60], fill=hex_color)
     return img
+
+
+def _is_on_site_work_type(value: str | None) -> bool:
+    """Normalize Server spellings (on_site / onSite) of an on-site work type."""
+    normalized = str(value or "").replace("_", "").replace("-", "").strip().lower()
+    return normalized == "onsite"
 
 
 def is_popup_menu_open() -> bool:
@@ -169,6 +190,22 @@ class TrayApp:
         self._attendance_state_status = "loading" if api_client else "not_connected"
         self._attendance_state_received_monotonic: float | None = None
         self._clockout_notifications_seen: set[str] = set()
+        self._notified_remote_active_ids: set[str] = set()
+        self._missing_clockin_notified: bool = False  # kept for compatibility
+        # FR-04.3 & FR-05.1 — Missing Clock-in state machine and banner
+        self._mc_state_machine = MissingClockinStateMachine(
+            opt_out_path=get_opt_out_state_path(),
+            signal_path=get_missing_clockin_signal_path(),
+            on_state_changed=self._on_mc_state_changed,
+        )
+        self._mc_banner: MissingClockinBanner | None = None
+        self._mc_banner_lock = threading.Lock()
+        self._mc_toast_shown_for_shift: str | None = None
+        self._outside_shift_notified: bool = False
+        self._was_connected_to_server: bool = False
+        self._connection_lost_notified: bool = False
+        self._notified_overtime_ids: set[str] = set()
+        self._remote_sync_failed: bool = False
         self._official_day_timelines: dict[str, TrackerDayTimeline] = {}
         self._server_request_in_progress = False
         self._signalr_status = "disconnected"
@@ -177,6 +214,7 @@ class TrayApp:
         self._server_poll_thread: threading.Thread | None = None
         self._reauth_lock = threading.Lock()
         self._reauth_in_progress = False
+        self._quit_in_progress = False
         self.signalr_client = (
             TrackerSignalRClient(
                 api_client,
@@ -309,7 +347,10 @@ class TrayApp:
             project = mt("erp_value_unavailable")
             allowed = mt("erp_value_unavailable")
 
-        return Menu(
+        with self._server_state_lock:
+            sync_failed = self._remote_sync_failed
+
+        items: list[MenuItem] = [
             MenuItem(mt("erp_employee", employee=employee), None, enabled=False),
             MenuItem(mt("erp_connection_status", status=status_text), None, enabled=False),
             MenuItem(mt("erp_session", session=session_text), None, enabled=False),
@@ -321,7 +362,16 @@ class TrayApp:
                 lambda icon, item: self._retry_server_session(),
                 enabled=lambda item: self._server_retry_enabled(),
             ),
-        )
+        ]
+        if sync_failed:
+            items.append(
+                MenuItem(
+                    mt("erp_retry_sync"),
+                    lambda icon, item: self._retry_remote_sync(),
+                    enabled=lambda item: self._remote_uploader is not None,
+                )
+            )
+        return Menu(*items)
 
     def _build_menu(self) -> Menu:
         worked_text = self.tracker.today_worked_formatted
@@ -353,6 +403,20 @@ class TrayApp:
             MenuItem(label_top_app, None, enabled=False),
         )
 
+        # Overtime is controlled exclusively by the Server: an active
+        # overtime_request_id replaces Start with Stop and blocks project changes.
+        if self._active_overtime() is not None:
+            overtime_item = MenuItem(
+                mt("action_stop_overtime", lang, project=self._overtime_project_name()),
+                lambda icon, item: self._stop_remote_overtime(),
+            )
+        else:
+            overtime_item = MenuItem(
+                mt("action_start_overtime", lang),
+                lambda icon, item: self._start_remote_overtime(),
+                enabled=lambda item: self.api_client is not None and self.auth_session is not None,
+            )
+
         menu_items = [
             MenuItem(mt("erp_status_menu", lang), self._build_server_submenu(mt)),
             Menu.SEPARATOR,
@@ -366,6 +430,7 @@ class TrayApp:
                 lambda icon, item: self._toggle_pause(),
                 enabled=lambda item: pause_enabled,
             ),
+            overtime_item,
             # 3. Reports & Utilities
             MenuItem(mt("action_dashboard", lang), lambda icon, item: self._open_dashboard()),
             MenuItem(mt("action_open_logs", lang), lambda icon, item: self._open_log_folder()),
@@ -438,18 +503,26 @@ class TrayApp:
         with self._server_state_lock:
             self._menu_refresh_pending = True
 
+    def _apply_server_settings(self, settings: TrackerServerSettings | None) -> None:
+        """Apply server-owned tracking, app-tracking, and idle threshold policies."""
+        self.tracker.set_server_tracking_enabled(bool(settings and settings.tracking_enabled))
+        self.tracker.set_server_app_tracking_enabled(bool(settings and settings.app_tracking))
+        idle_seconds = getattr(settings, "idle_threshold_seconds", None) if settings is not None else None
+        if idle_seconds is not None and int(idle_seconds) > 0:
+            self.tracker.set_server_idle_threshold_seconds(int(idle_seconds))
+            self._remote_collector.grace_seconds = max(1, int(idle_seconds))
+        else:
+            self.tracker.set_server_idle_threshold_seconds(None)
+
     def _on_signalr_hello(self, snapshot: TrackerHelloData) -> None:
         with self._server_state_lock:
             self._server_snapshot = snapshot
             self._server_load_state = "ready"
             self._hello_received_monotonic = time.monotonic()
             self._settings_received_monotonic = time.monotonic()
-        self.tracker.set_server_tracking_enabled(
-            bool(snapshot.settings and snapshot.settings.tracking_enabled)
-        )
-        self.tracker.set_server_app_tracking_enabled(
-            bool(snapshot.settings and snapshot.settings.app_tracking)
-        )
+            self._was_connected_to_server = True
+            self._connection_lost_notified = False
+        self._apply_server_settings(snapshot.settings)
         self._sync_remote_work_snapshot(snapshot.session, "hello")
         self._on_server_state_change()
 
@@ -567,6 +640,18 @@ class TrayApp:
                     self._remote_collector.discard(str(session.attendance_id))
                 except Exception as exc:
                     logger.warning("Could not discard prohibited Remote Work evidence: %s", exc)
+            else:
+                att_id = str(session.attendance_id)
+                with self._server_state_lock:
+                    already_notified = att_id in self._notified_remote_active_ids
+                    if not already_notified:
+                        self._notified_remote_active_ids.add(att_id)
+                if not already_notified:
+                    project_label = session.project_name or t("menu_project_none", self.config.language)
+                    self._on_notification(
+                        t("notif_remote_active", self.config.language, project=project_label),
+                        t("notif_remote_active_title", self.config.language),
+                    )
             self._evaluate_capture_eligibility()
             return
 
@@ -659,8 +744,259 @@ class TrayApp:
             return self._official_day_timelines.get(work_date.isoformat())
 
     # ------------------------------------------------------------------
+    # Missing Clock-in banner / Remote Active banner (FR-04.3 & FR-05.1)
+    # ------------------------------------------------------------------
+    def _get_current_shift_id(self, snapshot: TrackerHelloData | None) -> str | None:
+        """Derive a stable per-shift key from the authoritative Hello snapshot."""
+        if snapshot is None or snapshot.shift is None:
+            return None
+        shift = snapshot.shift
+        shift_id = getattr(shift, "shift_id", None)
+        if shift_id:
+            return str(shift_id)
+        if shift.start_utc:
+            try:
+                parsed = datetime.fromisoformat(shift.start_utc.replace("Z", "+00:00"))
+                return parsed.date().isoformat()
+            except (TypeError, ValueError):
+                pass
+        return date.today().isoformat()
+
+    def _on_mc_state_changed(
+        self,
+        old_state: MCState,
+        new_state: MCState,
+        context: dict,
+    ) -> None:
+        """React to a state transition; all UI work goes through dispatch_to_ui."""
+        lang = self.config.language
+        shift_id = context.get("shift_id") or ""
+        project_name = context.get("project_name")
+        attendance_id = context.get("attendance_id")
+        logger.info(
+            "MC State: %s -> %s (shift=%s, project=%s)",
+            old_state.value,
+            new_state.value,
+            shift_id,
+            project_name,
+        )
+
+        if new_state == MCState.MISSING_CLOCKIN_PROMPTED:
+            if self._mc_toast_shown_for_shift != shift_id:
+                self._mc_toast_shown_for_shift = shift_id
+                self._on_notification(
+                    t("notif_missing_clockin", lang),
+                    t("notif_missing_clockin_title", lang),
+                )
+            dispatch_to_ui(
+                lambda: self._show_missing_clockin_banner(lang, project_name)
+            )
+            if shift_id and not self._mc_state_machine.signal_already_sent(shift_id):
+                threading.Thread(
+                    target=self._send_missing_clockin_signal,
+                    args=(shift_id, context.get("project_id")),
+                    name="MissingClockinSignal",
+                    daemon=True,
+                ).start()
+        elif new_state == MCState.MISSING_CLOCKIN_OPTED_OUT:
+            dispatch_to_ui(self._close_mc_banner)
+        elif new_state == MCState.REMOTE_ACTIVE:
+            project_label = project_name or t("menu_project_none", lang)
+            logger.info(
+                "MC: REMOTE_ACTIVE started. Project=%s, AttendanceId=%s",
+                project_label,
+                attendance_id,
+            )
+            dispatch_to_ui(
+                lambda: self._show_remote_active_banner(lang, project_label, attendance_id)
+            )
+            # The Remote Active toast is already owned by
+            # _sync_remote_work_snapshot(); emitting it here too would fire on
+            # unrelated session-change events and duplicate the notification.
+        elif new_state in (MCState.SHIFT_ENDED, MCState.IDLE):
+            dispatch_to_ui(self._close_mc_banner)
+            self._mc_toast_shown_for_shift = None
+
+    def _show_missing_clockin_banner(
+        self, lang: str, project_name: str | None
+    ) -> None:
+        """Create (or keep) the warning banner. Runs on the UI thread."""
+        with self._mc_banner_lock:
+            if self._mc_banner is not None:
+                return
+            try:
+                root = get_ui_root()
+                if root is None:
+                    return
+                self._mc_banner = MissingClockinBanner(
+                    root,
+                    lang=lang,
+                    project_name=project_name,
+                    on_retry=self._handle_mc_retry,
+                    on_opt_out=self._handle_mc_opt_out,
+                )
+            except Exception as exc:
+                logger.exception("Could not show Missing Clock-in Banner: %s", exc)
+
+    def _show_remote_active_banner(
+        self, lang: str, project_name: str, attendance_id: str | None
+    ) -> None:
+        """Switch the banner to success mode (or create it). UI thread only."""
+        with self._mc_banner_lock:
+            info = self._mc_state_machine.remote_active_info
+            started_at = info.started_at_utc if info else None
+            try:
+                if self._mc_banner is not None:
+                    self._mc_banner.switch_to_remote_active(project_name, started_at, lang)
+                    return
+                root = get_ui_root()
+                if root is None:
+                    return
+                banner = MissingClockinBanner(
+                    root,
+                    lang=lang,
+                    project_name=project_name,
+                    on_hide=self._handle_mc_hide,
+                )
+                banner.switch_to_remote_active(project_name, started_at, lang)
+                self._mc_banner = banner
+            except Exception as exc:
+                logger.exception("Could not show Remote Active Banner: %s", exc)
+
+    def _close_mc_banner(self) -> None:
+        """Close the banner. Runs on the UI thread."""
+        with self._mc_banner_lock:
+            if self._mc_banner is not None:
+                try:
+                    self._mc_banner.close()
+                except Exception:
+                    pass
+                self._mc_banner = None
+
+    def _handle_mc_retry(self) -> None:
+        """Verify the Server attendance state after the employee clocks in."""
+        api_client = self.api_client
+        if api_client is None:
+            return
+        self._mc_state_machine.set_retry_pending()
+        logger.info("MC: User clicked Retry. Fetching attendance state...")
+        try:
+            state = api_client.get_attendance_state()
+        except TrackerReauthenticationRequired:
+            logger.warning("MC: Retry requires re-authentication.")
+            dispatch_to_ui(self._close_mc_banner)
+            self._handle_relogin_required()
+            return
+        except TrackerApiError as exc:
+            logger.warning("MC: Retry failed with a server/transport error: %s", exc.message)
+            with self._server_state_lock:
+                snapshot = self._server_snapshot
+            self._mc_state_machine.mark_retry_failed()
+            self._mc_state_machine.evaluate(
+                shift_active=True,
+                attendance_active=False,
+                tracker_allowed=True,
+                shift_id=self._get_current_shift_id(snapshot),
+            )
+            dispatch_to_ui(
+                lambda: self._mc_banner.show_retry_failed("network")
+                if self._mc_banner is not None
+                else None
+            )
+            return
+
+        if not state.attendance_active:
+            logger.info("MC: Retry failed — still no active attendance.")
+            with self._server_state_lock:
+                snapshot = self._server_snapshot
+            self._mc_state_machine.mark_retry_failed()
+            self._mc_state_machine.evaluate(
+                shift_active=True,
+                attendance_active=False,
+                tracker_allowed=True,
+                shift_id=self._get_current_shift_id(snapshot),
+            )
+            dispatch_to_ui(
+                lambda: self._mc_banner.show_retry_failed("no_clockin")
+                if self._mc_banner is not None
+                else None
+            )
+            return
+
+        logger.info("MC: Retry succeeded. attendance_id=%s", state.attendance_id)
+        self._refresh_capture_authority()
+
+    def _handle_mc_opt_out(self) -> None:
+        """Ask for confirmation before hiding the banner for this shift."""
+        lang = self.config.language
+
+        def on_confirmed() -> None:
+            with self._server_state_lock:
+                snapshot = self._server_snapshot
+            shift_id = self._get_current_shift_id(snapshot) or "unknown"
+            self._mc_state_machine.set_opted_out(shift_id)
+            logger.info("MC: Opt-out confirmed for shift_id=%s", shift_id)
+
+        def on_cancelled() -> None:
+            logger.info("MC: Opt-out cancelled.")
+
+        show_opt_out_confirm_dialog_async(
+            lang, on_confirmed=on_confirmed, on_cancelled=on_cancelled
+        )
+
+    def _handle_mc_hide(self) -> None:
+        with self._mc_banner_lock:
+            self._mc_banner = None
+        logger.info("MC: Remote Active Banner hidden by user.")
+
+    def _send_missing_clockin_signal(
+        self, shift_id: str, project_id: str | None
+    ) -> None:
+        """POST the one-shot signal. A 404 (endpoint not deployed) is non-fatal."""
+        api_client = self.api_client
+        if api_client is None:
+            return
+        session = self.api_client.session if api_client is not None else self.auth_session
+        device_id = str(session.profile.device_id) if session is not None else None
+        success = api_client.send_missing_clockin_signal(
+            shift_id=shift_id,
+            project_id=project_id,
+            device_id=device_id,
+            client_version=APP_VERSION,
+        )
+        if success:
+            self._mc_state_machine.mark_signal_sent(shift_id)
+            logger.info("MC: Mobile signal marked as sent for shift_id=%s", shift_id)
+
+    # ------------------------------------------------------------------
     # Server capture eligibility (contract 3.2)
     # ------------------------------------------------------------------
+    def _sync_missing_clockin_state(
+        self,
+        *,
+        result: Any,
+        hello_is_authoritative: bool,
+        attendance_is_authoritative: bool,
+        snapshot: TrackerHelloData | None,
+        attendance_state: Any,
+    ) -> None:
+        """Feed fresh Server values into the missing clock-in state machine."""
+        if not hello_is_authoritative or not attendance_is_authoritative:
+            return
+        session = snapshot.session if snapshot is not None else None
+        self._mc_state_machine.evaluate(
+            shift_active=bool(result.shift_active),
+            attendance_active=bool(result.attendance_active),
+            tracker_allowed=bool(session.tracker_allowed) if session is not None else True,
+            shift_id=self._get_current_shift_id(snapshot),
+            attendance_id=(
+                str(getattr(attendance_state, "attendance_id", None) or "")
+                or None
+            ),
+            project_name=str(session.project_name) if session and session.project_name else None,
+            project_id=str(session.project_id) if session and session.project_id else None,
+        )
+
     def _refresh_capture_authority(self) -> bool:
         api_client = self.api_client
         if api_client is None:
@@ -678,11 +1014,21 @@ class TrayApp:
                 self._attendance_state_status = "reauth_required"
                 self._attendance_state_received_monotonic = None
         except TrackerApiError as exc:
-            logger.warning("Could not refresh attendance/overtime eligibility (%s): %s", exc.code, exc.message)
+            logger.warning(
+                "Could not refresh attendance/overtime eligibility "
+                "(status=%s, code=%s): %s",
+                exc.status_code,
+                exc.code,
+                exc.message,
+            )
+            # A transient outage (network error / 429 / 5xx) must not revoke
+            # capture authority instantly: keep the last authoritative state
+            # until it ages out or a definitive error arrives.
             with self._server_state_lock:
-                self._attendance_state = None
-                self._attendance_state_status = "error"
-                self._attendance_state_received_monotonic = None
+                if not exc.is_temporary or self._attendance_state is None:
+                    self._attendance_state = None
+                    self._attendance_state_status = "error"
+                    self._attendance_state_received_monotonic = None
         except Exception:
             logger.exception("Unexpected failure refreshing attendance/overtime eligibility.")
             with self._server_state_lock:
@@ -771,7 +1117,61 @@ class TrayApp:
         self.tracker.set_server_tracking_enabled(policy.tracking_enabled)
         self.tracker.set_server_app_tracking_enabled(policy.app_tracking_enabled)
         self._apply_attendance_clock(attendance_state, attendance_is_authoritative)
+        self._notify_eligibility_transitions(
+            hello_is_authoritative=hello_is_authoritative,
+            attendance_is_authoritative=attendance_is_authoritative,
+            result=result,
+            attendance_state=attendance_state,
+        )
+        self._sync_missing_clockin_state(
+            result=result,
+            hello_is_authoritative=hello_is_authoritative,
+            attendance_is_authoritative=attendance_is_authoritative,
+            snapshot=snapshot,
+            attendance_state=attendance_state,
+        )
         return policy.capture_allowed
+
+    def _notify_eligibility_transitions(
+        self,
+        *,
+        hello_is_authoritative: bool,
+        attendance_is_authoritative: bool,
+        result: Any,
+        attendance_state: Any,
+    ) -> None:
+        """Emit one-shot notifications for Outside Shift and Overtime status.
+
+        The Missing Clock-in toast is owned by MissingClockinStateMachine so it
+        is emitted exactly once per shift alongside the banner.
+        """
+        if hello_is_authoritative and attendance_is_authoritative:
+            missing_clockin = bool(result.shift_active and not result.attendance_active)
+            outside_shift = bool(
+                not result.shift_active and not result.attendance_active and not result.overtime_active
+            )
+            with self._server_state_lock:
+                self._missing_clockin_notified = missing_clockin
+                should_notify_outside = outside_shift and not self._outside_shift_notified
+                self._outside_shift_notified = outside_shift
+            if should_notify_outside:
+                self._on_notification(
+                    t("notif_outside_shift", self.config.language),
+                    t("notif_outside_shift_title", self.config.language),
+                )
+
+        if attendance_is_authoritative and attendance_state is not None:
+            if getattr(attendance_state, "can_clock_in_with_overtime", False):
+                ot_id = str(getattr(attendance_state, "overtime_request_id", None) or "active")
+                with self._server_state_lock:
+                    should_notify_ot = ot_id not in self._notified_overtime_ids
+                    if should_notify_ot:
+                        self._notified_overtime_ids.add(ot_id)
+                if should_notify_ot:
+                    self._on_notification(
+                        t("notif_overtime_active", self.config.language, request_id=ot_id),
+                        t("notif_overtime_active_title", self.config.language),
+                    )
 
     @staticmethod
     def _local_date_of_utc(value: str) -> date | None:
@@ -797,12 +1197,25 @@ class TrayApp:
             self.tracker.set_clocked_in(False)
             return
 
+        was_clocked_in = self.tracker.clocked_in
         clocked_in = bool(getattr(attendance_state, "attendance_active", False))
         session_today = clocked_in
         if not clocked_in:
             clock_out_at = getattr(attendance_state, "clock_out_at_utc", None)
-            if getattr(attendance_state, "attendance_id", None) and clock_out_at:
+            att_id = getattr(attendance_state, "attendance_id", None)
+            if att_id and clock_out_at:
                 session_today = self._local_date_of_utc(clock_out_at) == datetime.now().date()
+                if was_clocked_in:
+                    att_key = str(att_id)
+                    with self._server_state_lock:
+                        already_seen = att_key in self._clockout_notifications_seen
+                        if not already_seen:
+                            self._clockout_notifications_seen.add(att_key)
+                    if not already_seen:
+                        self._on_notification(
+                            t("notif_remote_clockout", self.config.language),
+                            t("notif_remote_clockout_title", self.config.language),
+                        )
         self.tracker.set_clocked_in(clocked_in)
         self.tracker.set_session_today(session_today)
 
@@ -856,16 +1269,29 @@ class TrayApp:
         while not self._remote_sync_stop_event.wait(REMOTE_SYNC_INTERVAL_SECONDS):
             self._remote_sync_once()
 
-    def _remote_sync_once(self) -> None:
+    def _update_remote_sync_status(self, failed: bool) -> None:
+        """Update sync failure state, notify once on failure, and refresh the tray menu on change."""
+        with self._server_state_lock:
+            previous = self._remote_sync_failed
+            self._remote_sync_failed = failed
+        if failed and not previous:
+            self._on_notification(
+                t("notif_sync_failed", self.config.language),
+                t("notif_sync_failed_title", self.config.language),
+            )
+        if failed != previous:
+            self._refresh_server_menu()
+
+    def _remote_sync_once(self, *, force: bool = False) -> None:
         assert self._remote_uploader is not None
         try:
             with self._server_state_lock:
                 snapshot = self._server_snapshot
                 load_state = self._server_load_state
             settings = snapshot.settings if snapshot else None
-            if load_state != "ready" or settings is None:
+            if not force and (load_state != "ready" or settings is None):
                 return
-            if settings.tracking_enabled:
+            if load_state == "ready" and settings is not None and settings.tracking_enabled:
                 session = self.db.get_active_remote_work_session()
                 now_epoch = int(time.time())
                 if session is not None:
@@ -875,9 +1301,12 @@ class TrayApp:
                     self._remote_collector.flush(now_epoch)
             # Even with tracking disabled, drain already-held items so the
             # Server can return its final tracking_disabled disposition.
-            self._remote_uploader.upload_pending()
+            self._remote_uploader.upload_pending(force=force)
+            failed = self._remote_uploader.last_upload_failed or self.db.has_failed_remote_outbox()
+            self._update_remote_sync_status(failed)
         except Exception as exc:
             logger.warning("Remote Work synchronization cycle failed: %s", exc)
+            self._update_remote_sync_status(True)
 
     def _request_remote_flush(self, attendance_id: str | None = None) -> None:
         if self._remote_uploader is None:
@@ -898,8 +1327,11 @@ class TrayApp:
                 if snapshot.settings.tracking_enabled:
                     self._remote_collector.flush(int(time.time()), attendance_id)
                 self._remote_uploader.upload_pending()
+                failed = self._remote_uploader.last_upload_failed or self.db.has_failed_remote_outbox()
+                self._update_remote_sync_status(failed)
         except Exception as exc:
             logger.warning("Could not flush Remote Work Segments: %s", exc)
+            self._update_remote_sync_status(True)
 
     def _on_signalr_settings_changed(self, settings: TrackerServerSettings) -> None:
         with self._server_state_lock:
@@ -908,8 +1340,7 @@ class TrayApp:
             else:
                 self._server_snapshot = replace(self._server_snapshot, settings=settings)
             self._settings_received_monotonic = time.monotonic()
-        self.tracker.set_server_tracking_enabled(settings.tracking_enabled)
-        self.tracker.set_server_app_tracking_enabled(settings.app_tracking)
+        self._apply_server_settings(settings)
         self._evaluate_capture_eligibility()
 
     def _on_signalr_relogin_required(self, reason: str | None) -> None:
@@ -917,10 +1348,23 @@ class TrayApp:
         self._handle_relogin_required(reason)
 
     def _on_signalr_status_changed(self, status: str) -> None:
+        should_notify_lost = False
         with self._server_state_lock:
+            previous_status = self._signalr_status
             self._signalr_status = status
             if status == "reauth_required":
                 self._server_load_state = "reauth_required"
+            elif status == "connected":
+                self._was_connected_to_server = True
+                self._connection_lost_notified = False
+            elif status == "disconnected" and previous_status == "connected" and not self._connection_lost_notified:
+                self._connection_lost_notified = True
+                should_notify_lost = True
+        if should_notify_lost:
+            self._on_notification(
+                t("notif_connection_lost", self.config.language),
+                t("notif_connection_lost_title", self.config.language),
+            )
         self._on_server_state_change()
 
     def _start_server_fallback_polling(self) -> None:
@@ -989,15 +1433,12 @@ class TrayApp:
                 if load_hello or self._signalr_status != "connected":
                     self._server_snapshot = snapshot
                 self._server_load_state = "ready"
+                self._was_connected_to_server = True
+                self._connection_lost_notified = False
                 if loaded_hello:
                     self._hello_received_monotonic = time.monotonic()
                     self._settings_received_monotonic = time.monotonic()
-            self.tracker.set_server_tracking_enabled(
-                bool(snapshot.settings and snapshot.settings.tracking_enabled)
-            )
-            self.tracker.set_server_app_tracking_enabled(
-                bool(snapshot.settings and snapshot.settings.app_tracking)
-            )
+            self._apply_server_settings(snapshot.settings)
             self._sync_remote_work_snapshot(snapshot.session, "hello" if load_hello else "poll")
             if load_hello and self.signalr_client is not None:
                 self.signalr_client.start()
@@ -1007,9 +1448,23 @@ class TrayApp:
             with self._server_state_lock:
                 self._server_load_state = "reauth_required"
         except TrackerApiError as exc:
-            logger.warning("Could not load TTS server state (%s): %s", exc.code, exc.message)
+            logger.warning(
+                "Could not load TTS server state (status=%s, code=%s): %s",
+                exc.status_code,
+                exc.code,
+                exc.message,
+            )
+            should_notify_lost = False
             with self._server_state_lock:
                 self._server_load_state = "offline" if exc.is_temporary else "error"
+                if exc.is_temporary and self._was_connected_to_server and not self._connection_lost_notified:
+                    self._connection_lost_notified = True
+                    should_notify_lost = True
+            if should_notify_lost:
+                self._on_notification(
+                    t("notif_connection_lost", self.config.language),
+                    t("notif_connection_lost_title", self.config.language),
+                )
         except Exception:
             logger.exception("Unexpected failure while loading TTS server state.")
             with self._server_state_lock:
@@ -1019,6 +1474,16 @@ class TrayApp:
                 self._server_request_in_progress = False
             self._on_server_state_change()
             self._evaluate_capture_eligibility()
+
+    def _retry_remote_sync(self) -> None:
+        """Manual sync retry triggered from the tray menu."""
+        if self._remote_uploader is None:
+            return
+        threading.Thread(
+            target=lambda: self._remote_sync_once(force=True),
+            name="RemoteWorkSyncRetry",
+            daemon=True,
+        ).start()
 
     def _retry_server_session(self) -> None:
         with self._server_state_lock:
@@ -1143,6 +1608,305 @@ class TrayApp:
                 self._icon.notify(message, title)
             except Exception as exc:
                 logger.warning("Notification error: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Desktop Remote Overtime (FR-01.3 + automatic clock-out)
+    # ------------------------------------------------------------------
+    def _active_overtime(self) -> tuple[str, str] | None:
+        """Return ``(attendance_id, overtime_request_id)`` from fresh Server state.
+
+        Overtime is never inferred from local data: both an active attendance
+        and a Server-owned overtime request id are required.
+        """
+        with self._server_state_lock:
+            state = self._attendance_state
+            status = self._attendance_state_status
+            received = self._attendance_state_received_monotonic
+            snapshot = self._server_snapshot
+        is_fresh = (
+            state is not None
+            and status == "ready"
+            and received is not None
+            and time.monotonic() - received <= SERVER_AUTHORITY_MAX_AGE_SECONDS
+        )
+        if not is_fresh or state is None:
+            return None
+        if not state.attendance_active or not state.overtime_request_id:
+            return None
+        session = snapshot.session if snapshot is not None else None
+        attendance_id = state.attendance_id or (
+            str(session.attendance_id) if session is not None and session.is_open else None
+        )
+        if not attendance_id:
+            return None
+        return str(attendance_id), str(state.overtime_request_id)
+
+    def _overtime_project_name(self) -> str:
+        with self._server_state_lock:
+            snapshot = self._server_snapshot
+        session = snapshot.session if snapshot is not None else None
+        if session is not None and session.project_name:
+            return str(session.project_name)
+        try:
+            active_remote = self.db.get_active_remote_work_session()
+            if active_remote and active_remote.get("project_name"):
+                return str(active_remote["project_name"])
+        except Exception:
+            logger.debug("Could not read the active remote project label", exc_info=True)
+        return t("menu_project_none", self.config.language)
+
+    def _overtime_error_message(self, exc: TrackerApiError) -> str:
+        lang = self.config.language
+        code = str(exc.code or "")
+        translated = t(code, lang)
+        if translated != code:
+            return translated
+        if code == "network_error" or exc.status_code is None:
+            return t("overtime.network_error", lang)
+        return t("overtime.generic", lang, code=code or "http_error", message=exc.message)
+
+    def _start_remote_overtime(self) -> None:
+        """Fetch allowed projects off the UI thread, then open the dialog."""
+        lang = self.config.language
+        if self.api_client is None or self.auth_session is None:
+            show_info_dialog_async(
+                t("remote_ot_error_title", lang),
+                t("remote_ot_not_signed_in", lang),
+                lang=lang,
+                is_success=False,
+            )
+            return
+        if self._active_overtime() is not None:
+            show_info_dialog_async(
+                t("remote_ot_error_title", lang),
+                t("remote_ot_project_change_blocked", lang),
+                lang=lang,
+                is_success=False,
+            )
+            return
+        threading.Thread(
+            target=self._prepare_remote_overtime_dialog,
+            name="RemoteOvertimeOptions",
+            daemon=True,
+        ).start()
+
+    def _prepare_remote_overtime_dialog(self) -> None:
+        api_client = self.api_client
+        lang = self.config.language
+        if api_client is None:
+            return
+        self._refresh_capture_authority()
+        if self._active_overtime() is not None:
+            show_info_dialog_async(
+                t("remote_ot_error_title", lang),
+                t("remote_ot_project_change_blocked", lang),
+                lang=lang,
+                is_success=False,
+            )
+            return
+        try:
+            options = api_client.get_clock_in_options()
+        except TrackerApiError as exc:
+            logger.warning("Could not load remote clock-in options (%s): %s", exc.code, exc.message)
+            show_info_dialog_async(
+                t("remote_ot_error_title", lang),
+                self._overtime_error_message(exc),
+                lang=lang,
+                is_success=False,
+            )
+            return
+        except Exception as exc:
+            logger.exception("Unexpected failure loading remote clock-in options.")
+            show_info_dialog_async(
+                t("remote_ot_error_title", lang),
+                t("overtime.generic", lang, code="unexpected", message=str(exc)),
+                lang=lang,
+                is_success=False,
+            )
+            return
+
+        pending_request_id: str | None = None
+        with self._server_state_lock:
+            state = self._attendance_state
+        if state is not None and state.can_clock_in_with_overtime and state.overtime_request_id:
+            pending_request_id = str(state.overtime_request_id)
+
+        show_remote_overtime_dialog_async(
+            options,
+            self._handle_remote_overtime_start,
+            pending_overtime_request_id=pending_request_id,
+            lang=lang,
+        )
+
+    def _handle_remote_overtime_start(
+        self,
+        option: TrackerProjectOption,
+        reason: str,
+        pending_request_id: str | None,
+        report_error: Callable[[str], None],
+        close_dialog: Callable[[], None],
+    ) -> None:
+        """The dialog callback runs on the UI thread; do the work in a worker."""
+        threading.Thread(
+            target=self._remote_overtime_worker,
+            args=(option, reason, pending_request_id, report_error, close_dialog),
+            name="RemoteOvertimeStart",
+            daemon=True,
+        ).start()
+
+    def _remote_overtime_worker(
+        self,
+        option: TrackerProjectOption,
+        reason: str,
+        pending_request_id: str | None,
+        report_error: Callable[[str], None],
+        close_dialog: Callable[[], None],
+    ) -> None:
+        api_client = self.api_client
+        lang = self.config.language
+        if api_client is None:
+            report_error(t("remote_ot_not_signed_in", lang))
+            return
+        try:
+            if pending_request_id:
+                # Recover from a network failure after the request was created:
+                # reuse the existing request instead of creating a duplicate.
+                overtime_request = TrackerOvertimeRequest(
+                    request_id=int(pending_request_id),
+                    category="",
+                    status="",
+                    reason=reason,
+                    can_clock_in=True,
+                    project_id=option.project_id,
+                    work_type=option.work_type,
+                )
+            else:
+                overtime_request = api_client.create_overtime_request(option.project_id, reason)
+                if not overtime_request.can_clock_in:
+                    raise TrackerApiError(
+                        200,
+                        "overtime.clock_in_blocked",
+                        t("overtime.clock_in_blocked", lang),
+                    )
+            if _is_on_site_work_type(overtime_request.work_type or option.work_type):
+                raise TrackerApiError(
+                    200,
+                    "overtime.work_type_mismatch",
+                    t("overtime.work_type_mismatch", lang),
+                )
+            clock_in = api_client.clock_in_remote_overtime(
+                option.project_id,
+                overtime_request.request_id,
+            )
+            if not clock_in.success or not clock_in.attendance_id:
+                raise TrackerApiError(
+                    200,
+                    "overtime.clock_in_blocked",
+                    clock_in.message or t("overtime.clock_in_blocked", lang),
+                )
+        except TrackerApiError as exc:
+            logger.warning("Remote overtime start failed (%s): %s", exc.code, exc.message)
+            report_error(self._overtime_error_message(exc))
+            return
+        except (TypeError, ValueError) as exc:
+            logger.warning("Invalid overtime request identifier: %s", exc)
+            report_error(t("overtime.generic", lang, code="invalid_response", message=str(exc)))
+            return
+        except Exception as exc:
+            logger.exception("Unexpected failure starting remote overtime.")
+            report_error(t("overtime.generic", lang, code="unexpected", message=str(exc)))
+            return
+
+        # Act immediately: do not wait for SignalR or fallback polling.
+        self._refresh_capture_authority()
+        self._start_server_request(load_hello=False)
+        self._on_notification(
+            t("remote_ot_started", lang, project=option.name),
+            t("remote_ot_success_title", lang),
+        )
+        self._on_server_state_change()
+        close_dialog()
+
+    def _stop_remote_overtime(self) -> None:
+        active = self._active_overtime()
+        if active is None:
+            # No Server-side session: still drain any locally held segments.
+            self._request_remote_flush()
+            return
+        threading.Thread(
+            target=self._stop_overtime_worker,
+            args=active,
+            name="RemoteOvertimeStop",
+            daemon=True,
+        ).start()
+
+    def _stop_overtime_worker(self, attendance_id: str, overtime_request_id: str) -> None:
+        """Flush -> clock out -> force upload -> refresh Server state."""
+        lang = self.config.language
+        api_client = self.api_client
+        if api_client is None:
+            self._on_notification(t("remote_ot_not_signed_in", lang), t("remote_ot_error_title", lang))
+            return
+
+        try:
+            self._remote_collector.flush(int(time.time()), str(attendance_id))
+        except Exception as exc:
+            # Local segments remain in the SQLite outbox; never discard them.
+            logger.warning("Could not flush overtime segments before clock-out: %s", exc)
+
+        try:
+            try:
+                numeric_attendance_id = int(attendance_id)
+            except (TypeError, ValueError) as exc:
+                raise TrackerApiError(
+                    200,
+                    "invalid_response",
+                    f"Attendance id {attendance_id!r} is not numeric.",
+                ) from exc
+            result = api_client.clock_out_remote(numeric_attendance_id)
+            if not result.success:
+                raise TrackerApiError(
+                    200,
+                    "clock_out_failed",
+                    result.message or "The server did not confirm the clock-out.",
+                )
+        except TrackerApiError as exc:
+            logger.warning("Remote overtime clock-out failed (%s): %s", exc.code, exc.message)
+            self._on_notification(self._overtime_error_message(exc), t("remote_ot_error_title", lang))
+            self._refresh_capture_authority()
+            self._on_server_state_change()
+            return
+        except Exception as exc:
+            logger.exception("Unexpected failure during remote overtime clock-out.")
+            self._on_notification(
+                t("overtime.network_error", lang), t("remote_ot_error_title", lang)
+            )
+            self._refresh_capture_authority()
+            self._on_server_state_change()
+            return
+
+        # The clock-out is confirmed: drain every pending segment immediately so
+        # the Employee Dashboard shows the overtime hours on its next refresh.
+        try:
+            if self._remote_uploader is not None:
+                self._remote_uploader.upload_pending(force=True)
+                failed = (
+                    self._remote_uploader.last_upload_failed
+                    or self.db.has_failed_remote_outbox()
+                )
+                self._update_remote_sync_status(failed)
+        except Exception as exc:
+            logger.warning("Could not upload overtime segments after clock-out: %s", exc)
+            self._update_remote_sync_status(True)
+
+        self._refresh_capture_authority()
+        self._sync_remote_work_snapshot(None, "clock_out")
+        clear_dashboard_cache()
+        self._on_notification(
+            t("remote_ot_stopped", lang),
+            t("remote_ot_success_title", lang),
+        )
+        self._on_server_state_change()
 
     def _toggle_pause(self) -> None:
         if self.tracker.is_paused():
@@ -1387,6 +2151,39 @@ class TrayApp:
 
     def _quit(self) -> None:
         logger.info("Quit requested via tray menu.")
+        with self._server_state_lock:
+            if self._quit_in_progress:
+                return
+            self._quit_in_progress = True
+        if self._active_overtime() is not None and self.api_client is not None:
+            lang = self.config.language
+            answer = win32_message_box(
+                t("remote_ot_quit_title", lang),
+                t("remote_ot_quit_message", lang),
+                0x04 | 0x20,
+            )
+            if answer != 6:  # IDNO: keep the application running.
+                with self._server_state_lock:
+                    self._quit_in_progress = False
+                return
+            threading.Thread(
+                target=self._quit_after_overtime_stop,
+                name="RemoteOvertimeQuit",
+                daemon=True,
+            ).start()
+            return
+        self._finish_quit()
+
+    def _quit_after_overtime_stop(self) -> None:
+        """Auto clock-out (with flush/upload) before closing the tray icon."""
+        try:
+            active = self._active_overtime()
+            if active is not None:
+                self._stop_overtime_worker(active[0], active[1])
+        finally:
+            self._finish_quit()
+
+    def _finish_quit(self) -> None:
         self._server_poll_stop_event.set()
         self.tracker.stop()
         if self._icon:

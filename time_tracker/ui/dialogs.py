@@ -33,6 +33,7 @@ from typing import Any, Callable
 
 from time_tracker.core.config import Config
 from time_tracker.localization.i18n import t
+from time_tracker.system.tts_api import TrackerProjectOption
 from time_tracker.system.updater import safe_version_slug
 
 logger = logging.getLogger(__name__)
@@ -199,6 +200,11 @@ def _ui_worker() -> None:
         )
     finally:
         _ui_root = None
+
+
+def get_ui_root() -> tk.Tk | None:
+    """Return the hidden Tk root on which Toplevel windows are created."""
+    return ensure_ui_thread()
 
 
 def ensure_ui_thread() -> tk.Tk | None:
@@ -1784,7 +1790,8 @@ def show_settings_dialog_async(
 ) -> None:
     """Full visual settings window for local preferences and maintenance.
 
-    ``db`` is optional and only used by the Projects tab and the CSV export button.
+    ``db`` is optional and only used by the Projects section and the CSV export button.
+    All settings are presented in a single scrollable tab for easy access.
     """
     def _show() -> None:
         try:
@@ -1794,43 +1801,43 @@ def show_settings_dialog_async(
             root = tk.Toplevel(master)
             lang = config.language
             root.title(t("settings_title", lang))
-            root.resizable(False, False)
+            root.resizable(True, True)
             root.attributes("-topmost", True)
+            root.minsize(560, 500)
 
-            fit_dialog(root, 600, 720)
-            root.configure(bg="#f8f9fa")
+            fit_dialog(root, 620, 760)
+            root.configure(bg="#f0f2f5")
 
-            # Header Frame
-            header_frame = tk.Frame(root, bg="#0f2b48", padx=20, pady=16)
+            # ── Header ────────────────────────────────────────────────
+            header_frame = tk.Frame(root, bg="#0f2b48", padx=20, pady=14)
             header_frame.pack(fill="x")
 
-            title_label = tk.Label(
+            tk.Label(
                 header_frame,
-                text="⚙ " + t("settings_title", lang),
+                text="⚙  " + t("settings_title", lang),
                 font=("Segoe UI", 13, "bold"),
                 bg="#0f2b48",
                 fg="#ffffff",
-            )
-            title_label.pack(anchor="w")
+            ).pack(anchor="w")
 
-            style = ttk.Style()
-            style.theme_use("clam")
+            tk.Label(
+                header_frame,
+                text=t("server_schedule_note", lang),
+                font=("Segoe UI", 8),
+                bg="#0f2b48",
+                fg="#94a3b8",
+                wraplength=560,
+                justify="left",
+            ).pack(anchor="w", pady=(4, 0))
 
-            notebook = ttk.Notebook(root)
-            notebook.pack(fill="both", expand=True, padx=15, pady=10)
-
-            # Tab 1: General settings (targets are Server-owned)
-            tab_general, tab_general_outer = make_scrollable(notebook)
-            notebook.add(tab_general_outer, text=t("tab_general", lang))
-
-            lang_frame = tk.LabelFrame(tab_general, text=f" {t('sec_language', lang)} ", bg="#f8f9fa", font=("Segoe UI", 9, "bold"), padx=10, pady=5)
-            lang_frame.pack(fill="x", padx=15, pady=10)
+            # ── Single scrollable content area ────────────────────────
+            tab_inner, tab_outer = make_scrollable(root, bg="#f0f2f5")
+            tab_outer.pack(fill="both", expand=True, padx=12, pady=(10, 4))
 
             lang_var = tk.StringVar(value=config.language)
             lang_change_hooks: list[Callable[[], None]] = []
 
             def _switch_language(value: str) -> None:
-                """Mirror the window live when the language radio changes (item 1)."""
                 nonlocal lang
                 lang = value
                 apply_rtl(root, lang)
@@ -1844,28 +1851,36 @@ def show_settings_dialog_async(
                     except Exception as exc:
                         logger.error("Language refresh hook failed: %s", exc)
 
+            # ── Section helper ────────────────────────────────────────
+            def _section(parent: tk.Misc, title: str, icon: str = "") -> tk.Frame:
+                """Return a card-style LabelFrame for a settings section."""
+                lf = tk.LabelFrame(
+                    parent,
+                    text=f"  {icon}  {title}  " if icon else f"  {title}  ",
+                    font=("Segoe UI", 9, "bold"),
+                    bg="#ffffff",
+                    fg="#0f2b48",
+                    padx=12,
+                    pady=8,
+                    relief="groove",
+                    bd=1,
+                )
+                lf.pack(fill="x", padx=10, pady=(0, 10))
+                return lf
+
+            # ── SECTION 1: Language ───────────────────────────────────
+            lang_sec = _section(tab_inner, t("sec_language", lang), "🌐")
             make_selection_widget(
-                lang_frame, "Radiobutton", text="English", variable=lang_var, value="en",
+                lang_sec, "Radiobutton", text="English", variable=lang_var, value="en",
                 lang=lang, font=("Segoe UI", 9), command=lambda: _switch_language("en"),
-            ).pack(side="left", padx=15)
+            ).pack(side="left", padx=(0, 20))
             make_selection_widget(
-                lang_frame, "Radiobutton", text="العربية (Arabic)", variable=lang_var, value="ar",
+                lang_sec, "Radiobutton", text="العربية (Arabic)", variable=lang_var, value="ar",
                 lang=lang, font=("Segoe UI", 9), command=lambda: _switch_language("ar"),
-            ).pack(side="left", padx=15)
+            ).pack(side="left")
 
-            tk.Label(
-                tab_general,
-                text=t("server_schedule_note", lang),
-                font=("Segoe UI", 8),
-                bg="#f8f9fa",
-                fg="#4b5563",
-                wraplength=520,
-                justify="left",
-            ).pack(anchor="w", padx=18, pady=(12, 4))
-
-            # Tab 3: Reminders & Features
-            tab_features, tab_features_outer = make_scrollable(notebook)
-            notebook.add(tab_features_outer, text=t("tab_features", lang))
+            # ── SECTION 2: Features & Reminders ──────────────────────
+            feats_sec = _section(tab_inner, t("tab_features", lang), "🔧")
 
             autostart_var = tk.BooleanVar(value=config.autostart_enabled)
             app_tracking_var = tk.BooleanVar(value=getattr(config, "enable_app_tracking", True))
@@ -1880,149 +1895,129 @@ def show_settings_dialog_async(
                 (t("feat_stretch", lang), stretch_remind_var),
                 (t("feat_auto_backup", lang), auto_backup_var),
             ]
-
             for label_text, v in feats:
                 make_selection_widget(
-                    tab_features, "Checkbutton",
+                    feats_sec, "Checkbutton",
                     text=label_text,
                     variable=v,
                     lang=lang,
                     font=("Segoe UI", 9),
-                ).pack(fill="x", padx=15, pady=4)
+                ).pack(anchor="w", pady=2)
 
-            interval_frame = tk.Frame(tab_features, bg="#f8f9fa")
-            interval_frame.pack(fill="x", padx=35, pady=(2, 6))
-
+            # Active check interval
+            interval_row = tk.Frame(feats_sec, bg="#ffffff")
+            interval_row.pack(fill="x", pady=(6, 0))
             tk.Label(
-                interval_frame,
+                interval_row,
                 text=t("lbl_active_check_interval", lang),
                 font=("Segoe UI", 8),
-                bg="#f8f9fa",
+                bg="#ffffff",
                 fg="#4b5563",
-            ).pack(side="left", padx=(0, 6))
-
+            ).pack(side="left")
             interval_spin = tk.Spinbox(
-                interval_frame,
-                from_=1,
-                to=60,
-                width=4,
-                font=("Segoe UI", 9),
+                interval_row, from_=1, to=60, width=4, font=("Segoe UI", 9),
+                relief="solid", bd=1,
             )
             interval_spin.delete(0, tk.END)
             interval_spin.insert(0, str(getattr(config, "active_check_interval_min", 3)))
-            interval_spin.pack(side="left")
-
+            interval_spin.pack(side="left", padx=6)
             tk.Label(
-                interval_frame,
+                interval_row,
                 text=t("unit_minutes", lang),
                 font=("Segoe UI", 8),
-                bg="#f8f9fa",
+                bg="#ffffff",
                 fg="#4b5563",
-            ).pack(side="left", padx=(4, 0))
-
-            # Retention policy: aggregate into daily_summary before purging.
-            retention_frame = tk.Frame(tab_features, bg="#f8f9fa")
-            retention_frame.pack(fill="x", padx=15, pady=(10, 2))
-
-            tk.Label(
-                retention_frame,
-                text=t("lbl_retention_days", lang),
-                font=("Segoe UI", 9),
-                bg="#f8f9fa",
-                anchor="w",
             ).pack(side="left")
 
-            retention_spin = tk.Spinbox(
-                retention_frame,
-                from_=0,
-                to=3650,
-                width=6,
+            # ── SECTION 3: Data & Retention ───────────────────────────
+            data_sec = _section(tab_inner, t("lbl_retention_days", lang), "🗄")
+
+            retention_row = tk.Frame(data_sec, bg="#ffffff")
+            retention_row.pack(fill="x", pady=2)
+            tk.Label(
+                retention_row,
+                text=t("lbl_retention_days", lang),
                 font=("Segoe UI", 9),
+                bg="#ffffff",
+                anchor="w",
+            ).pack(side="left")
+            retention_spin = tk.Spinbox(
+                retention_row, from_=0, to=3650, width=6, font=("Segoe UI", 9),
+                relief="solid", bd=1,
             )
             retention_spin.delete(0, tk.END)
             retention_spin.insert(0, str(getattr(config, "retention_days", 90)))
             retention_spin.pack(side="left", padx=6)
 
-            backup_keep_frame = tk.Frame(tab_features, bg="#f8f9fa")
-            backup_keep_frame.pack(fill="x", padx=15, pady=(4, 2))
+            backup_row = tk.Frame(data_sec, bg="#ffffff")
+            backup_row.pack(fill="x", pady=(4, 2))
             tk.Label(
-                backup_keep_frame,
+                backup_row,
                 text=t("lbl_backup_keep", lang),
                 font=("Segoe UI", 9),
-                bg="#f8f9fa",
+                bg="#ffffff",
                 anchor="w",
             ).pack(side="left")
             backup_keep_spin = tk.Spinbox(
-                backup_keep_frame,
-                from_=1,
-                to=52,
-                width=6,
-                font=("Segoe UI", 9),
+                backup_row, from_=1, to=52, width=6, font=("Segoe UI", 9),
+                relief="solid", bd=1,
             )
             backup_keep_spin.delete(0, tk.END)
             backup_keep_spin.insert(0, str(getattr(config, "backup_keep_count", 8)))
             backup_keep_spin.pack(side="left", padx=6)
 
             tk.Label(
-                tab_features,
+                data_sec,
                 text=t("retention_hint", lang),
                 font=("Segoe UI", 7),
-                bg="#f8f9fa",
+                bg="#ffffff",
                 fg="#6b7280",
                 wraplength=540,
                 justify="left",
-            ).pack(fill="x", padx=35, pady=(0, 6))
+            ).pack(anchor="w", pady=(4, 0))
 
-            # Local (offline) update source
-            update_frame = tk.LabelFrame(
-                tab_features,
-                text=f" {t('sec_update', lang)} ",
-                bg="#f8f9fa",
-                font=("Segoe UI", 9, "bold"),
-                padx=10,
-                pady=6,
-            )
-            update_frame.pack(fill="x", padx=15, pady=6)
-
+            # ── SECTION 4: Update Source ───────────────────────────────
+            update_sec = _section(tab_inner, t("sec_update", lang), "⬆")
             tk.Label(
-                update_frame,
+                update_sec,
                 text=t("lbl_update_source", lang),
                 font=("Segoe UI", 8),
-                bg="#f8f9fa",
+                bg="#ffffff",
                 anchor="w",
-            ).grid(row=0, column=0, sticky="w")
-
-            update_entry = tk.Entry(update_frame, font=("Segoe UI", 9), width=48)
+            ).pack(anchor="w")
+            update_entry = tk.Entry(update_sec, font=("Segoe UI", 9), relief="solid", bd=1)
             update_entry.insert(0, getattr(config, "update_source_path", ""))
-            update_entry.grid(row=1, column=0, sticky="we", pady=(2, 4))
-
+            update_entry.pack(fill="x", pady=(2, 4))
             tk.Label(
-                update_frame,
+                update_sec,
                 text=t("update_source_hint", lang),
                 font=("Segoe UI", 7),
-                bg="#f8f9fa",
+                bg="#ffffff",
                 fg="#6b7280",
-                wraplength=520,
+                wraplength=540,
                 justify="left",
-            ).grid(row=2, column=0, sticky="w")
+            ).pack(anchor="w")
 
-            # Tab 4: Projects (optional tags on tracked time)
-            tab_projects, tab_projects_outer = make_scrollable(notebook)
+            # ── SECTION 5: Projects ────────────────────────────────────
+            proj_sec = _section(tab_inner, t("tab_projects", lang), "📁")
 
             tk.Label(
-                tab_projects,
+                proj_sec,
                 text=t("projects_desc", lang),
                 font=("Segoe UI", 8),
-                bg="#f8f9fa",
+                bg="#ffffff",
                 fg="#6c757d",
                 wraplength=540,
                 justify="left",
-            ).pack(anchor="w", padx=15, pady=(10, 6))
+            ).pack(anchor="w", pady=(0, 6))
 
             projects_state: list[dict[str, Any]] = []
             show_archived_var = tk.BooleanVar(value=True)
-            project_listbox = tk.Listbox(tab_projects, font=("Segoe UI", 9), selectmode="single", height=10)
-            project_listbox.pack(fill="both", expand=True, padx=15, pady=4)
+            project_listbox = tk.Listbox(
+                proj_sec, font=("Segoe UI", 9), selectmode="single", height=7,
+                relief="solid", bd=1, bg="#f8fafc",
+            )
+            project_listbox.pack(fill="x", pady=(0, 4))
 
             def selected_project() -> dict[str, Any] | None:
                 selection = project_listbox.curselection()
@@ -2083,18 +2078,16 @@ def show_settings_dialog_async(
 
             project_listbox.bind("<<ListboxSelect>>", on_project_selected)
 
-            proj_form = tk.Frame(tab_projects, bg="#f8f9fa")
-            proj_form.pack(fill="x", padx=15, pady=6)
-
+            proj_input_row = tk.Frame(proj_sec, bg="#ffffff")
+            proj_input_row.pack(fill="x", pady=(0, 4))
             tk.Label(
-                proj_form,
+                proj_input_row,
                 text=t("project_new_label", lang),
                 font=("Segoe UI", 8),
-                bg="#f8f9fa",
+                bg="#ffffff",
             ).pack(side="left")
-
-            project_entry = tk.Entry(proj_form, font=("Segoe UI", 9), width=28)
-            project_entry.pack(side="left", padx=6)
+            project_entry = tk.Entry(proj_input_row, font=("Segoe UI", 9), relief="solid", bd=1)
+            project_entry.pack(side="left", padx=6, fill="x", expand=True)
 
             def add_project() -> None:
                 if db is None:
@@ -2168,15 +2161,26 @@ def show_settings_dialog_async(
 
             project_entry.bind("<Return>", on_entry_return)
 
-            tk.Button(proj_form, text=t("btn_add_project", lang), command=add_project, font=("Segoe UI", 8), bg="#d1fae5").pack(side="left", padx=3)
-            rename_btn = tk.Button(proj_form, text=t("btn_rename_project", lang), command=rename_project, font=("Segoe UI", 8), bg="#e9ecef")
-            rename_btn.pack(side="left", padx=3)
+            proj_btn_row = tk.Frame(proj_sec, bg="#ffffff")
+            proj_btn_row.pack(fill="x", pady=(0, 4))
 
-            proj_actions = tk.Frame(tab_projects, bg="#f8f9fa")
-            proj_actions.pack(fill="x", padx=15, pady=(0, 6))
+            tk.Button(
+                proj_btn_row, text=t("btn_add_project", lang),
+                command=add_project, font=("Segoe UI", 8),
+                bg="#d1fae5", fg="#065f46", relief="flat", padx=8, pady=3,
+            ).pack(side="left", padx=(0, 4))
+            rename_btn = tk.Button(
+                proj_btn_row, text=t("btn_rename_project", lang),
+                command=rename_project, font=("Segoe UI", 8),
+                bg="#e9ecef", fg="#212529", relief="flat", padx=8, pady=3,
+            )
+            rename_btn.pack(side="left", padx=4)
+
+            proj_archive_row = tk.Frame(proj_sec, bg="#ffffff")
+            proj_archive_row.pack(fill="x", pady=(0, 4))
 
             make_selection_widget(
-                proj_actions, "Checkbutton",
+                proj_archive_row, "Checkbutton",
                 text=t("chk_show_archived", lang),
                 variable=show_archived_var,
                 lang=lang,
@@ -2184,35 +2188,43 @@ def show_settings_dialog_async(
                 command=lambda: refresh_projects_list(),
             ).pack(side="left")
 
-            archive_btn = tk.Button(proj_actions, text=t("btn_archive_selected", lang), command=archive_project, font=("Segoe UI", 8), bg="#fde68a")
-            archive_btn.pack(side="left", padx=3)
-            restore_btn = tk.Button(proj_actions, text=t("btn_restore_selected", lang), command=restore_project, font=("Segoe UI", 8), bg="#bfdbfe")
-            restore_btn.pack(side="left", padx=3)
+            archive_btn = tk.Button(
+                proj_archive_row, text=t("btn_archive_selected", lang),
+                command=archive_project, font=("Segoe UI", 8),
+                bg="#fde68a", fg="#78350f", relief="flat", padx=8, pady=3,
+            )
+            archive_btn.pack(side="left", padx=4)
+            restore_btn = tk.Button(
+                proj_archive_row, text=t("btn_restore_selected", lang),
+                command=restore_project, font=("Segoe UI", 8),
+                bg="#bfdbfe", fg="#1e3a8a", relief="flat", padx=8, pady=3,
+            )
+            restore_btn.pack(side="left", padx=4)
 
             tk.Label(
-                tab_projects,
+                proj_sec,
                 text=t("project_select_hint", lang),
                 font=("Segoe UI", 7),
-                bg="#f8f9fa",
+                bg="#ffffff",
                 fg="#6b7280",
-            ).pack(anchor="w", padx=15, pady=(0, 8))
+            ).pack(anchor="w", pady=(2, 0))
 
+            # Populate projects now that all widgets exist
+            refresh_projects_list()
 
-            # Save & Cancel Buttons
-            bottom_frame = tk.Frame(root, bg="#f8f9fa")
-            bottom_frame.pack(fill="x", pady=15, padx=20)
+            # ── Save & Cancel ──────────────────────────────────────────
+            bottom_frame = tk.Frame(root, bg="#e8eaed", padx=20, pady=12)
+            bottom_frame.pack(fill="x", side="bottom")
 
             def save_all() -> None:
                 try:
                     act_int = max(1, min(60, int(interval_spin.get().strip())))
                 except ValueError:
                     act_int = 3
-
                 try:
                     retention_val = max(0, int(retention_spin.get().strip()))
                 except ValueError:
                     retention_val = max(0, int(getattr(config, "retention_days", 90)))
-
                 try:
                     backup_keep_val = max(1, min(52, int(backup_keep_spin.get().strip())))
                 except ValueError:
@@ -2236,29 +2248,40 @@ def show_settings_dialog_async(
                     enable_dashboard_server=getattr(config, "enable_dashboard_server", True),
                     log_level=getattr(config, "log_level", "INFO"),
                 )
-
                 updated_cfg.save()
                 root.destroy()
                 on_save(updated_cfg)
 
             tk.Button(
                 bottom_frame,
-                text=t("btn_save_settings", lang),
+                text="✓  " + t("btn_save_settings", lang),
                 font=("Segoe UI", 10, "bold"),
-                bg="#28a745",
+                bg="#16a34a",
                 fg="#ffffff",
+                activebackground="#15803d",
+                activeforeground="#ffffff",
                 relief="flat",
+                padx=18,
+                pady=6,
+                cursor="hand2",
                 command=save_all,
-            ).pack(side="right", padx=5)
+            ).pack(side="right", padx=4)
 
             tk.Button(
                 bottom_frame,
                 text=t("btn_cancel", lang),
                 font=("Segoe UI", 10),
-                bg="#e9ecef",
+                bg="#e2e8f0",
+                fg="#334155",
+                activebackground="#cbd5e1",
                 relief="flat",
+                padx=14,
+                pady=6,
+                cursor="hand2",
                 command=root.destroy,
-            ).pack(side="right", padx=5)
+            ).pack(side="right", padx=4)
+
+            root.bind("<Escape>", lambda _e: root.destroy())
 
             apply_rtl(root, lang)
             root.lift()
@@ -3240,3 +3263,256 @@ def show_tracker_login_dialog_async(
                 on_cancel()
 
     dispatch_to_ui(_show, fallback=on_cancel)
+
+
+def show_remote_overtime_dialog_async(
+    options: list[TrackerProjectOption],
+    on_start: Callable[
+        [
+            TrackerProjectOption,
+            str,
+            str | None,
+            Callable[[str], None],
+            Callable[[], None],
+        ],
+        None,
+    ],
+    *,
+    pending_overtime_request_id: str | None = None,
+    on_cancel: Callable[[], None] | None = None,
+    lang: str = "en",
+) -> None:
+    """Ask for an allowed remote project and a mandatory reason.
+
+    ``on_start`` receives ``(project, reason, request_id_to_reuse, report_error,
+    close_dialog)``. The dialog stays open while the request is in flight and
+    calls ``report_error`` (never closes itself) when the Server rejects it, so
+    the employee can correct the input and retry. ``close_dialog`` is called by
+    the caller only after a successful clock-in.
+    """
+    def _show() -> None:
+        answered = False
+        try:
+            master = ensure_ui_thread()
+            if not _tk_available or master is None:
+                raise RuntimeError("Tkinter unavailable")
+
+            win = tk.Toplevel(master)
+            win.title(t("remote_ot_dialog_title", lang))
+            win.resizable(False, False)
+            win.attributes("-topmost", True)
+            fit_dialog(win, 500, 470)
+            win.configure(bg="#f8f9fa")
+
+            header = tk.Frame(win, bg="#0f2b48", padx=22, pady=11)
+            header.pack(fill="x")
+            tk.Label(
+                header,
+                text=t("remote_ot_dialog_title", lang),
+                font=("Segoe UI", 11, "bold"),
+                bg="#0f2b48",
+                fg="#ffffff",
+            ).pack(anchor="w" if lang == "en" else "e")
+
+            body = tk.Frame(win, bg="#f8f9fa", padx=24, pady=12)
+            body.pack(fill="both", expand=True)
+            align = "left" if lang == "en" else "right"
+            anchor = "w" if lang == "en" else "e"
+
+            status = tk.Label(
+                body,
+                text="",
+                font=("Segoe UI", 9),
+                bg="#f8f9fa",
+                fg="#b91c1c",
+                justify=align,
+                anchor=anchor,
+                wraplength=440,
+            )
+
+            def set_status(message: str) -> None:
+                status.configure(text=message or "")
+                if message:
+                    if not status.winfo_manager():
+                        status.pack(fill="x", pady=(0, 6), before=project_label)
+                elif status.winfo_manager():
+                    status.pack_forget()
+
+            project_label = tk.Label(
+                body,
+                text=t("remote_ot_project_label", lang),
+                font=("Segoe UI", 9, "bold"),
+                bg="#f8f9fa",
+                fg="#1f2937",
+                anchor=anchor,
+            )
+            project_label.pack(fill="x", pady=(6, 2))
+
+            labels = [
+                f"{option.name} (#{option.project_id})" for option in options
+            ]
+            selected = tk.StringVar()
+            combo = ttk.Combobox(
+                body,
+                textvariable=selected,
+                values=labels,
+                state="readonly" if labels else "disabled",
+            )
+            if labels:
+                combo.current(0)
+            combo.pack(fill="x")
+
+            reason_label = tk.Label(
+                body,
+                text=t("remote_ot_reason_label", lang),
+                font=("Segoe UI", 9, "bold"),
+                bg="#f8f9fa",
+                fg="#1f2937",
+                anchor=anchor,
+            )
+            reason_label.pack(fill="x", pady=(12, 2))
+            reason_text = tk.Text(body, height=4, wrap="word")
+            reason_text.pack(fill="x")
+
+            resume_var = tk.BooleanVar(value=bool(pending_overtime_request_id))
+            if pending_overtime_request_id:
+                make_selection_widget(
+                    body,
+                    "Checkbutton",
+                    text=t("remote_ot_resume", lang, id=pending_overtime_request_id),
+                    variable=resume_var,
+                    lang=lang,
+                    options={"anchor": anchor, "justify": align},
+                ).pack(fill="x", pady=(10, 0))
+
+            buttons = tk.Frame(win, bg="#f8f9fa", padx=20, pady=10)
+            buttons.pack(fill="x")
+
+            def set_busy(busy: bool, message: str = "") -> None:
+                set_status(message)
+                start_button.configure(state=tk.DISABLED if busy else tk.NORMAL)
+                cancel_button.configure(state=tk.DISABLED if busy else tk.NORMAL)
+                combo.configure(state="disabled" if busy else ("readonly" if labels else "disabled"))
+                reason_text.configure(state="disabled" if busy else "normal")
+                win.update_idletasks()
+
+            if not options:
+                set_busy(True, t("remote_ot_no_projects", lang))
+
+            def cancel() -> None:
+                nonlocal answered
+                if answered:
+                    return
+                answered = True
+                win.destroy()
+                if on_cancel is not None:
+                    on_cancel()
+
+            def submit() -> None:
+                nonlocal answered
+                if answered or not options:
+                    return
+                reason = reason_text.get("1.0", "end").strip()
+                if not reason:
+                    set_status(t("remote_ot_reason_required", lang))
+                    return
+                index = combo.current()
+                if index < 0 or index >= len(options):
+                    set_status(t("remote_ot_project_required", lang))
+                    return
+                option = options[index]
+                reuse = (
+                    str(pending_overtime_request_id)
+                    if pending_overtime_request_id and resume_var.get()
+                    else None
+                )
+                answered = True
+                set_busy(True, t("remote_ot_submitting", lang))
+
+                def report_error(message: str) -> None:
+                    # A server rejection keeps the dialog open and re-enables input.
+                    def _apply() -> None:
+                        nonlocal answered
+                        answered = False
+                        set_busy(False, message)
+
+                    dispatch_to_ui(_apply)
+
+                def close_dialog() -> None:
+                    dispatch_to_ui(win.destroy)
+
+                try:
+                    on_start(option, reason, reuse, report_error, close_dialog)
+                except Exception as exc:
+                    logger.error("Remote overtime dialog callback failed: %s", exc, exc_info=True)
+                    report_error(str(exc))
+
+            start_button = tk.Button(
+                buttons,
+                text=t("remote_ot_start", lang),
+                command=submit,
+                font=("Segoe UI", 9, "bold"),
+                bg="#0f2b48",
+                fg="#ffffff",
+                activebackground="#17456f",
+                activeforeground="#ffffff",
+                relief="flat",
+                padx=16,
+                pady=6,
+                cursor="hand2",
+            )
+            start_button.pack(side="right" if lang == "en" else "left", padx=5)
+            cancel_button = tk.Button(
+                buttons,
+                text=t("remote_ot_cancel", lang),
+                command=cancel,
+                font=("Segoe UI", 9),
+                bg="#e2e8f0",
+                fg="#334155",
+                activebackground="#cbd5e1",
+                relief="flat",
+                padx=12,
+                pady=6,
+                cursor="hand2",
+            )
+            cancel_button.pack(side="right" if lang == "en" else "left", padx=5)
+
+            win.protocol("WM_DELETE_WINDOW", cancel)
+            win.bind("<Escape>", lambda _event: cancel())
+            apply_rtl(win, lang)
+            win.lift()
+            win.focus_force()
+            if options:
+                reason_text.focus_set()
+        except Exception as exc:
+            logger.error("Error showing remote overtime dialog: %s", exc, exc_info=True)
+            if not answered and on_cancel is not None:
+                on_cancel()
+
+    def _cancel_fallback() -> None:
+        if on_cancel is not None:
+            on_cancel()
+
+    dispatch_to_ui(_show, fallback=_cancel_fallback)
+
+
+def show_opt_out_confirm_dialog_async(
+    lang: str,
+    on_confirmed: Callable[[], None],
+    on_cancelled: Callable[[], None],
+) -> None:
+    """Native Yes/No confirmation before opting out of activity recording."""
+    def _show() -> None:
+        answer = win32_message_box(
+            t("optout_confirm_title", lang),
+            t("optout_confirm_message", lang),
+            MB_YESNO | MB_ICONWARNING,
+        )
+        if answer == IDYES:
+            on_confirmed()
+        else:
+            on_cancelled()
+
+    # When Tk is unavailable dispatch_to_ui runs _show on a worker thread,
+    # so both callbacks still fire exactly once.
+    dispatch_to_ui(_show)

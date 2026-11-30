@@ -169,6 +169,72 @@ def test_get_tracker_timeline_fetches_the_requested_day_and_parses_finality(
     assert timeline.work_date == "2026-11-28"
     assert timeline.is_final is True
     assert timeline.result_version == 7
+    assert timeline.segments == (), "empty segments list should produce empty tuple"
+
+
+def test_timeline_parses_meeting_and_worked_segments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    response = {
+        "employeeId": "employee-1",
+        "date": "2026-11-28",
+        "segments": [
+            {
+                "type": "worked",
+                "startedAtUtc": "2026-11-28T07:00:00Z",
+                "endedAtUtc": "2026-11-28T09:00:00Z",
+                "application": "VS Code",
+            },
+            {
+                "type": "meeting",
+                "startedAtUtc": "2026-11-28T09:00:00Z",
+                "endedAtUtc": "2026-11-28T10:00:00Z",
+                "application": "Microsoft Teams",
+                "note": "Sprint planning",
+            },
+            {
+                "type": "idle",
+                "startedAtUtc": "2026-11-28T10:00:00Z",
+                "endedAtUtc": "2026-11-28T10:15:00Z",
+            },
+            # Segment with alternate key names and capitalised type
+            {
+                "segmentType": "Meeting",
+                "startUtc": "2026-11-28T14:00:00Z",
+                "endUtc": "2026-11-28T14:30:00Z",
+                "application": "Zoom",
+            },
+            # Bad segment (no timestamps) — must be skipped silently
+            {"type": "worked"},
+        ],
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        return _Response(response)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    timeline = tts_api.TrackerApiClient(_session()).get_tracker_timeline(date(2026, 11, 28))
+
+    assert len(timeline.segments) == 4, f"Expected 4 parseable segments, got {len(timeline.segments)}"
+
+    worked = timeline.segments[0]
+    assert worked.segment_type == "worked"
+    assert worked.application == "VS Code"
+    assert worked.started_ts > 0
+    assert worked.ended_ts > worked.started_ts
+
+    meeting = timeline.segments[1]
+    assert meeting.segment_type == "meeting"
+    assert meeting.application == "Microsoft Teams"
+    assert meeting.note == "Sprint planning"
+
+    idle = timeline.segments[2]
+    assert idle.segment_type == "idle"
+    assert idle.application is None
+
+    zoom = timeline.segments[3]
+    assert zoom.segment_type == "meeting"
+    assert zoom.application == "Zoom"
 
 
 def test_day_final_parser_requires_all_authoritative_fields() -> None:
@@ -400,3 +466,180 @@ def test_client_dashboard_parser_rejects_invalid_payload() -> None:
     with pytest.raises(tts_api.TrackerApiError) as raised:
         tts_api.parse_tracker_client_dashboard({"selected_date": "2026-11-28", "days": "bad"})
     assert raised.value.code == "invalid_response"
+
+
+# =====================================================================
+# FR-01.3: allowed projects + Desktop Remote Overtime endpoints
+# =====================================================================
+
+_OVERTIME_OPTIONS = [
+    {
+        "projectId": 123,
+        "name": "Remote Project",
+        "workType": "remote",
+        "isFlexible": True,
+        "workFromHomeAllowed": True,
+        "flexibleOnSite": False,
+        "wfhRequestId": 9,
+        "pendingWfhRequestId": None,
+        "wfhRequestAllowedNow": True,
+    },
+    {
+        "projectId": 456,
+        "name": "Office Project",
+        "workType": "on_site",
+        "isFlexible": False,
+        "workFromHomeAllowed": False,
+        "flexibleOnSite": True,
+        "wfhRequestId": None,
+        "pendingWfhRequestId": None,
+        "wfhRequestAllowedNow": False,
+    },
+]
+
+
+def _capture(monkeypatch: pytest.MonkeyPatch, response: object) -> dict[str, object]:
+    captured: dict[str, object] = {}
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["request"] = request
+        return _Response(response)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    return captured
+
+
+def test_get_clock_in_options_parses_dto_and_filters_remote_by_default(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture(monkeypatch, _OVERTIME_OPTIONS)
+
+    options = tts_api.TrackerApiClient(_session()).get_clock_in_options()
+
+    request = captured["request"]
+    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/clock-in/options"
+    assert request.get_method() == "GET"
+    assert request.get_header("Authorization") == "Bearer access-token"
+    assert request.get_header("X-tenant") == "tenant"
+    assert len(options) == 1
+    assert options[0] == tts_api.TrackerProjectOption(
+        project_id=123,
+        name="Remote Project",
+        work_type="remote",
+        is_flexible=True,
+        work_from_home_allowed=True,
+        flexible_on_site=False,
+        wfh_request_id=9,
+        pending_wfh_request_id=None,
+        wfh_request_allowed_now=True,
+    )
+
+
+def test_get_clock_in_options_can_return_every_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _capture(monkeypatch, _OVERTIME_OPTIONS)
+    options = tts_api.TrackerApiClient(_session()).get_clock_in_options(remote_only=False)
+    assert [option.project_id for option in options] == [123, 456]
+
+
+def test_create_overtime_request_sends_documented_payload(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture(monkeypatch, {
+        "id": 456,
+        "category": "afterShift",
+        "status": "pending",
+        "reason": "Deploy hotfix",
+        "createdAtUtc": "2026-11-30T14:00:00Z",
+        "canClockIn": True,
+        "attendanceId": None,
+        "projectId": 123,
+        "workDate": "2026-11-30",
+        "workType": "remote",
+    })
+
+    result = tts_api.TrackerApiClient(_session()).create_overtime_request(123, "  Deploy hotfix  ")
+
+    request = captured["request"]
+    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/overtime-requests"
+    assert request.get_method() == "POST"
+    assert json.loads(request.data) == {"reason": "Deploy hotfix", "projectId": 123}
+    assert result.request_id == 456
+    assert result.can_clock_in is True
+    assert result.work_type == "remote"
+
+
+def test_create_overtime_request_rejects_empty_reason_without_network() -> None:
+    with pytest.raises(tts_api.TrackerApiError) as raised:
+        tts_api.TrackerApiClient(_session()).create_overtime_request(123, "   ")
+    assert raised.value.code == "overtime.reason_required"
+
+
+@pytest.mark.parametrize("code", [
+    "overtime.outside_window",
+    "overtime.work_type_mismatch",
+    "overtime.conflicting_attendance",
+])
+def test_overtime_server_error_codes_are_propagated(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    def fake_urlopen(request: object, timeout: int) -> None:
+        raise HTTPError(
+            request.full_url,
+            400,
+            "Bad Request",
+            None,
+            io.BytesIO(json.dumps({"code": code, "detail": "Rejected"}).encode("utf-8")),
+        )
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    with pytest.raises(tts_api.TrackerApiError) as raised:
+        tts_api.TrackerApiClient(_session()).create_overtime_request(123, "reason")
+    assert raised.value.code == code
+    assert raised.value.message == "Rejected"
+
+
+def test_clock_in_remote_overtime_sends_payload_and_parses_attendance_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture(monkeypatch, {
+        "success": True,
+        "attendanceId": 900,
+        "projectId": 123,
+        "message": None,
+    })
+
+    result = tts_api.TrackerApiClient(_session()).clock_in_remote_overtime(123, 456)
+
+    request = captured["request"]
+    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/WorkFromHome"
+    assert request.get_method() == "POST"
+    assert json.loads(request.data) == {"projectId": 123, "overtimeRequestId": 456}
+    assert result.success is True
+    assert result.attendance_id == "900"
+
+
+def test_clock_out_remote_sends_full_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _capture(monkeypatch, {
+        "success": True,
+        "attendanceId": 900,
+        "clockOutAtUtc": "2026-11-30T15:00:00Z",
+    })
+
+    result = tts_api.TrackerApiClient(_session()).clock_out_remote(900)
+
+    request = captured["request"]
+    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/clock-out"
+    assert request.get_method() == "POST"
+    assert json.loads(request.data) == {
+        "attendanceId": 900,
+        "isWorkFromHome": True,
+        "latitude": 0,
+        "longitude": 0,
+        "departure": "leavingEarly",
+        "reason": "Stopped overtime from TTS Desktop",
+    }
+    assert result.success is True
+    assert result.attendance_id == "900"
+    assert result.clock_out_at_utc == "2026-11-30T15:00:00.000Z"

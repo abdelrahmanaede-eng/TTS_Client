@@ -104,12 +104,78 @@ class TrackerAttendanceState:
 
 
 @dataclass(frozen=True)
+class TrackerProjectOption:
+    """One remote-eligible clock-in option returned by the TTS Server."""
+    project_id: int
+    name: str
+    work_type: str
+    is_flexible: bool
+    work_from_home_allowed: bool
+    flexible_on_site: bool
+    wfh_request_id: int | None
+    pending_wfh_request_id: int | None
+    wfh_request_allowed_now: bool = False
+
+
+@dataclass(frozen=True)
+class TrackerOvertimeRequest:
+    """An OvertimeRequestDto created by the Desktop on behalf of the employee."""
+    request_id: int
+    category: str
+    status: str
+    reason: str
+    can_clock_in: bool
+    project_id: int | None
+    work_type: str | None
+
+
+@dataclass(frozen=True)
+class TrackerClockInResult:
+    """Result of an automatic Remote Work clock-in on an overtime request."""
+    success: bool
+    attendance_id: str | None
+    project_id: str | None
+    message: str | None
+
+
+@dataclass(frozen=True)
+class TrackerClockOutResult:
+    """Result of the automatic clock-out that closes an overtime session."""
+    success: bool
+    attendance_id: str | None
+    clock_out_at_utc: str | None
+    message: str | None
+
+
+@dataclass(frozen=True)
+class TimelineSegment:
+    """One activity block returned inside a TrackerDayTimeline.
+
+    ``segment_type`` is normalised to one of: ``worked``, ``idle``,
+    ``meeting``, ``overtime``, ``break``, or ``unknown``.
+    ``started_at_utc`` and ``ended_at_utc`` are ISO-8601 UTC strings ending
+    in ``Z``; ``started_ts`` / ``ended_ts`` are the corresponding Unix-second
+    integers (0 when the string cannot be parsed).
+    ``application`` and ``note`` are optional strings from the server.
+    """
+    segment_type: str           # worked | idle | meeting | overtime | break | unknown
+    started_at_utc: str
+    ended_at_utc: str
+    started_ts: int
+    ended_ts: int
+    application: str | None
+    note: str | None
+    raw: dict[str, Any]         # original server object for forward-compat
+
+
+@dataclass(frozen=True)
 class TrackerDayTimeline:
     employee_id: str
     work_date: str
     is_final: bool | None
     final_at_utc: str | None
     result_version: int | str | None
+    segments: tuple[TimelineSegment, ...]
     payload: dict[str, Any]
 
 
@@ -262,6 +328,102 @@ class TrackerApiClient:
     def get_attendance_state(self) -> TrackerAttendanceState:
         payload = self._authorized_request("GET", "/api/Attendance/state")
         return parse_attendance_state(payload)
+
+    def send_missing_clockin_signal(
+        self,
+        *,
+        shift_id: str | None,
+        project_id: str | None,
+        device_id: str | None,
+        client_version: str,
+    ) -> bool:
+        """POST /api/Attendance/tracker/signal — FR-05.1.
+
+        Returns True on success (or 409 "already sent"), False on any other
+        rejection. The Server endpoint is not deployed yet, so a 404 is a
+        normal, non-fatal outcome during rollout.
+        """
+        body: dict[str, Any] = {
+            "signalType": "MISSING_CLOCKIN",
+            "attendanceStateId": None,
+            "shiftId": shift_id,
+            "projectId": project_id,
+            "deviceId": device_id,
+            "capturedAtUtc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "clientVersion": client_version,
+        }
+        try:
+            self._authorized_request("POST", "/api/Attendance/tracker/signal", body)
+            logger.info("Missing Clock-in signal sent (shiftId=%s)", shift_id)
+            return True
+        except TrackerApiError as exc:
+            if exc.status_code == 409:
+                logger.info("Missing Clock-in signal already sent (409); ignoring.")
+                return True
+            logger.warning(
+                "Could not send Missing Clock-in signal: %s %s",
+                exc.status_code,
+                exc.message,
+            )
+            return False
+        except Exception as exc:
+            logger.warning("send_missing_clockin_signal unexpected error: %s", exc)
+            return False
+
+    def get_clock_in_options(
+        self, *, remote_only: bool = True
+    ) -> list[TrackerProjectOption]:
+        """Fetch the projects the employee is allowed to clock in to (FR-01.3)."""
+        payload = self._authorized_request("GET", "/api/Attendance/clock-in/options")
+        options = parse_clock_in_options(payload)
+        if remote_only:
+            options = [option for option in options if option.work_from_home_allowed]
+        return options
+
+    def create_overtime_request(
+        self, project_id: int, reason: str
+    ) -> TrackerOvertimeRequest:
+        """Create the Server-side overtime request before clocking in."""
+        clean_reason = str(reason or "").strip()
+        if not clean_reason:
+            raise TrackerApiError(None, "overtime.reason_required", "A reason is required.")
+        payload = self._authorized_request(
+            "POST",
+            "/api/Attendance/overtime-requests",
+            {"reason": clean_reason, "projectId": int(project_id)},
+        )
+        return parse_overtime_request(payload)
+
+    def clock_in_remote_overtime(
+        self, project_id: int, overtime_request_id: int
+    ) -> TrackerClockInResult:
+        """Clock in remotely on an existing overtime request."""
+        payload = self._authorized_request(
+            "POST",
+            "/api/Attendance/WorkFromHome",
+            {"projectId": int(project_id), "overtimeRequestId": int(overtime_request_id)},
+        )
+        return parse_clock_in_result(payload)
+
+    def clock_out_remote(
+        self,
+        attendance_id: int,
+        reason: str = "Stopped overtime from TTS Desktop",
+    ) -> TrackerClockOutResult:
+        """Close a Remote Work session; a reason prevents EarlyReasonRequired."""
+        payload = self._authorized_request(
+            "POST",
+            "/api/Attendance/clock-out",
+            {
+                "attendanceId": int(attendance_id),
+                "isWorkFromHome": True,
+                "latitude": 0,
+                "longitude": 0,
+                "departure": "leavingEarly",
+                "reason": str(reason or "").strip() or "Stopped overtime from TTS Desktop",
+            },
+        )
+        return parse_clock_out_result(payload)
 
     def get_tracker_timeline(self, work_date: date) -> TrackerDayTimeline:
         if not isinstance(work_date, date) or isinstance(work_date, datetime):
@@ -538,6 +700,155 @@ def parse_attendance_state(payload: Any) -> TrackerAttendanceState:
     )
 
 
+def parse_clock_in_options(payload: Any) -> list[TrackerProjectOption]:
+    """Parse the documented ``ClockInProjectOptionDto[]`` response."""
+    if isinstance(payload, list):
+        raw_options: Any = payload
+    elif isinstance(payload, dict):
+        # Some Server versions wrap a collection response in an envelope.
+        raw_options = next(
+            (payload[key] for key in ("items", "options", "data", "result") if isinstance(payload.get(key), list)),
+            None,
+        )
+    else:
+        raw_options = None
+    if not isinstance(raw_options, list):
+        raise _invalid_response("Clock-in options response must be a list.")
+
+    options: list[TrackerProjectOption] = []
+    for value in raw_options:
+        data = _require_object(value, "Clock-in option")
+        project_id = _optional_int(data.get("projectId"))
+        if project_id is None:
+            raise _invalid_response("Clock-in option projectId must be an integer.")
+        options.append(
+            TrackerProjectOption(
+                project_id=project_id,
+                name=_required_string(data, "name"),
+                work_type=_optional_string(data.get("workType")) or "",
+                is_flexible=_required_bool(data, "isFlexible"),
+                work_from_home_allowed=_required_bool(data, "workFromHomeAllowed"),
+                flexible_on_site=_required_bool(data, "flexibleOnSite"),
+                wfh_request_id=_optional_int(data.get("wfhRequestId")),
+                pending_wfh_request_id=_optional_int(data.get("pendingWfhRequestId")),
+                wfh_request_allowed_now=_optional_bool(data.get("wfhRequestAllowedNow")) or False,
+            )
+        )
+    return options
+
+
+def parse_overtime_request(payload: Any) -> TrackerOvertimeRequest:
+    data = _require_object(payload, "Overtime request response")
+    request_id = _optional_int(data.get("id"))
+    if request_id is None:
+        raise _invalid_response("Overtime request id must be an integer.")
+    return TrackerOvertimeRequest(
+        request_id=request_id,
+        category=_optional_string(data.get("category")) or "",
+        status=_optional_string(data.get("status")) or "",
+        reason=_optional_string(data.get("reason")) or "",
+        can_clock_in=_required_bool(data, "canClockIn"),
+        project_id=_optional_int(data.get("projectId")),
+        work_type=_optional_string(data.get("workType")),
+    )
+
+
+def parse_clock_in_result(payload: Any) -> TrackerClockInResult:
+    data = _require_object(payload, "Remote clock-in response")
+    attendance_id = _optional_id(data.get("attendanceId", data.get("id")))
+    explicit_success = _optional_bool(data.get("success"))
+    success = bool(explicit_success) if explicit_success is not None else attendance_id is not None
+    return TrackerClockInResult(
+        success=success,
+        attendance_id=attendance_id,
+        project_id=_optional_id(data.get("projectId")),
+        message=_optional_string(data.get("message") or data.get("detail")),
+    )
+
+
+def parse_clock_out_result(payload: Any) -> TrackerClockOutResult:
+    data = _require_object(payload, "Remote clock-out response")
+    explicit_success = _optional_bool(data.get("success"))
+    return TrackerClockOutResult(
+        success=True if explicit_success is None else explicit_success,
+        attendance_id=_optional_id(data.get("attendanceId", data.get("id"))),
+        clock_out_at_utc=_optional_utc(data.get("clockOutAtUtc"), "clockOutAtUtc"),
+        message=_optional_string(data.get("message") or data.get("detail")),
+    )
+
+
+_SEGMENT_TYPE_MAP: dict[str, str] = {
+    "worked": "worked",
+    "active": "worked",
+    "work": "worked",
+    "idle": "idle",
+    "inactive": "idle",
+    "meeting": "meeting",
+    "overtime": "overtime",
+    "break": "break",
+    "pause": "break",
+}
+
+
+def _parse_timeline_segment(raw: Any) -> TimelineSegment | None:
+    """Parse one server segment object into a TimelineSegment.
+
+    Returns None when the object is missing required timestamps so callers can
+    skip unparseable entries without failing the entire timeline response.
+    """
+    if not isinstance(raw, dict):
+        return None
+
+    # Timestamps: accept startedAtUtc / startUtc / start_at_utc and the same
+    # pattern for end, tolerating whatever casing the Server uses.
+    def _pick(obj: dict[str, Any], *keys: str) -> str | None:
+        for k in keys:
+            v = obj.get(k)
+            if isinstance(v, str) and v.strip():
+                return v.strip()
+        return None
+
+    started_raw = _pick(raw, "startedAtUtc", "startUtc", "start_at_utc", "startAt", "StartedAtUtc", "StartUtc")
+    ended_raw = _pick(raw, "endedAtUtc", "endUtc", "end_at_utc", "endAt", "EndedAtUtc", "EndUtc")
+    if not started_raw or not ended_raw:
+        return None
+
+    def _to_ts(iso: str) -> int:
+        try:
+            text = iso
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            parsed = datetime.fromisoformat(text)
+            if parsed.tzinfo is None:
+                return 0
+            return int(parsed.astimezone(timezone.utc).timestamp())
+        except (ValueError, OSError):
+            return 0
+
+    started_ts = _to_ts(started_raw)
+    ended_ts = _to_ts(ended_raw)
+    if started_ts == 0 or ended_ts == 0 or ended_ts <= started_ts:
+        return None
+
+    # Segment type: accept "type", "segmentType", "status", "kind", etc.
+    raw_type = _pick(raw, "type", "segmentType", "segment_type", "status", "kind", "Type", "SegmentType")
+    normalised_type = _SEGMENT_TYPE_MAP.get((raw_type or "").strip().lower(), "unknown")
+
+    application = _pick(raw, "application", "app", "appName", "Application")
+    note = _pick(raw, "note", "Note", "description")
+
+    return TimelineSegment(
+        segment_type=normalised_type,
+        started_at_utc=started_raw,
+        ended_at_utc=ended_raw,
+        started_ts=started_ts,
+        ended_ts=ended_ts,
+        application=application,
+        note=note,
+        raw=dict(raw),
+    )
+
+
 def parse_tracker_timeline(payload: Any) -> TrackerDayTimeline:
     data = _require_object(payload, "Tracker timeline response")
     employee_id = _required_string(data, "employeeId")
@@ -548,12 +859,22 @@ def parse_tracker_timeline(payload: Any) -> TrackerDayTimeline:
         raise _invalid_response("Tracker timeline date must be YYYY-MM-DD.") from exc
     if parsed_date.isoformat() != work_date:
         raise _invalid_response("Tracker timeline date must be YYYY-MM-DD.")
+
+    raw_segments = data.get("segments")
+    segments: list[TimelineSegment] = []
+    if isinstance(raw_segments, list):
+        for item in raw_segments:
+            seg = _parse_timeline_segment(item)
+            if seg is not None:
+                segments.append(seg)
+
     return TrackerDayTimeline(
         employee_id=employee_id,
         work_date=work_date,
         is_final=_optional_bool(data.get("isFinal")),
         final_at_utc=_optional_utc(data.get("finalAtUtc"), "Tracker timeline finalAtUtc"),
         result_version=_optional_scalar(data.get("resultVersion")),
+        segments=tuple(segments),
         payload=data,
     )
 
@@ -735,6 +1056,31 @@ def parse_event_batch_result(payload: Any) -> TrackerEventBatchResult:
 
 def _optional_bool(value: Any) -> bool | None:
     return value if isinstance(value, bool) else None
+
+
+def _optional_string(value: Any) -> str | None:
+    return value if isinstance(value, str) and value.strip() else None
+
+
+def _optional_int(value: Any) -> int | None:
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and value.strip().isdigit():
+        return int(value.strip())
+    return None
+
+
+def _optional_id(value: Any) -> str | None:
+    """Normalize an optional string/integer identifier without rejecting null."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, (str, int)) and str(value).strip():
+        return str(value).strip()
+    return None
 
 
 def _optional_scalar(value: Any) -> int | str | None:

@@ -1028,26 +1028,41 @@ class Database:
         self._execute_with_retry(op)
 
     def get_due_remote_segment_outbox(
-        self, limit: int = 200, now_utc: str | None = None
+        self, limit: int = 200, now_utc: str | None = None, *, ignore_backoff: bool = False
     ) -> list[dict[str, Any]]:
         """Return pending/failed Segments whose retry time has arrived."""
         due_at = now_utc or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                """
-                SELECT o.*, s.attendance_id, s.project_id, s.project_name,
-                       s.application, s.start_utc, s.end_utc,
-                       s.original_start_epoch, s.original_end_epoch
-                FROM remote_segment_outbox o
-                JOIN remote_activity_segments s ON s.segment_id = o.segment_id
-                WHERE o.state IN ('pending', 'failed')
-                  AND (o.next_attempt_at_utc IS NULL OR o.next_attempt_at_utc <= ?)
-                ORDER BY o.created_at_utc ASC
-                LIMIT ?
-                """,
-                (due_at, int(limit)),
-            ).fetchall()
+            if ignore_backoff:
+                rows = conn.execute(
+                    """
+                    SELECT o.*, s.attendance_id, s.project_id, s.project_name,
+                           s.application, s.start_utc, s.end_utc,
+                           s.original_start_epoch, s.original_end_epoch
+                    FROM remote_segment_outbox o
+                    JOIN remote_activity_segments s ON s.segment_id = o.segment_id
+                    WHERE o.state IN ('pending', 'failed')
+                    ORDER BY o.created_at_utc ASC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT o.*, s.attendance_id, s.project_id, s.project_name,
+                           s.application, s.start_utc, s.end_utc,
+                           s.original_start_epoch, s.original_end_epoch
+                    FROM remote_segment_outbox o
+                    JOIN remote_activity_segments s ON s.segment_id = o.segment_id
+                    WHERE o.state IN ('pending', 'failed')
+                      AND (o.next_attempt_at_utc IS NULL OR o.next_attempt_at_utc <= ?)
+                    ORDER BY o.created_at_utc ASC
+                    LIMIT ?
+                    """,
+                    (due_at, int(limit)),
+                ).fetchall()
             return [dict(row) for row in rows]
 
         return self._execute_with_retry(op)
@@ -1075,23 +1090,50 @@ class Database:
         self._execute_with_retry(op)
 
     def get_due_remote_event_outbox(
-        self, limit: int = 2000, now_utc: str | None = None
+        self, limit: int = 2000, now_utc: str | None = None, *, ignore_backoff: bool = False
     ) -> list[dict[str, Any]]:
         due_at = now_utc or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
-            rows = conn.execute(
-                """
-                SELECT event_ts, attendance_id, batch_id, payload_json, state, attempt_count
-                FROM remote_event_outbox
-                WHERE state IN ('pending', 'failed')
-                  AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?)
-                ORDER BY event_ts ASC
-                LIMIT ?
-                """,
-                (due_at, int(limit)),
-            ).fetchall()
+            if ignore_backoff:
+                rows = conn.execute(
+                    """
+                    SELECT event_ts, attendance_id, batch_id, payload_json, state, attempt_count
+                    FROM remote_event_outbox
+                    WHERE state IN ('pending', 'failed')
+                    ORDER BY event_ts ASC
+                    LIMIT ?
+                    """,
+                    (int(limit),),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT event_ts, attendance_id, batch_id, payload_json, state, attempt_count
+                    FROM remote_event_outbox
+                    WHERE state IN ('pending', 'failed')
+                      AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?)
+                    ORDER BY event_ts ASC
+                    LIMIT ?
+                    """,
+                    (due_at, int(limit)),
+                ).fetchall()
             return [dict(row) for row in rows]
+
+        return self._execute_with_retry(op)
+
+    def has_failed_remote_outbox(self) -> bool:
+        """Return True if any Segment or Event outbox item is currently in failed state."""
+        def op(conn: sqlite3.Connection) -> bool:
+            seg = conn.execute(
+                "SELECT 1 FROM remote_segment_outbox WHERE state = 'failed' LIMIT 1"
+            ).fetchone()
+            if seg is not None:
+                return True
+            evt = conn.execute(
+                "SELECT 1 FROM remote_event_outbox WHERE state = 'failed' LIMIT 1"
+            ).fetchone()
+            return evt is not None
 
         return self._execute_with_retry(op)
 

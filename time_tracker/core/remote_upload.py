@@ -93,6 +93,13 @@ class RemoteUploader:
         self.segment_batch_size = max(1, min(int(segment_batch_size), SEGMENT_BATCH_LIMIT))
         self.event_batch_size = max(1, min(int(event_batch_size), EVENT_BATCH_LIMIT))
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
+        self._last_segments_failed = False
+        self._last_events_failed = False
+
+    @property
+    def last_upload_failed(self) -> bool:
+        """Return True if the most recent Segment or Event batch encountered a failure."""
+        return self._last_segments_failed or self._last_events_failed
 
     # ------------------------------------------------------------------
     # Recovery and the per-cycle entry point
@@ -105,18 +112,23 @@ class RemoteUploader:
             logger.warning("Could not reset interrupted Remote Work uploads: %s", exc)
             return 0
 
-    def upload_pending(self) -> dict[str, int]:
+    def upload_pending(self, *, force: bool = False) -> dict[str, int]:
         """Send at most one Segment batch and one event batch."""
         counts = {"segments": 0, "events": 0}
-        counts["segments"] = self.send_segments()
-        counts["events"] = self.send_events()
+        counts["segments"] = self.send_segments(force=force)
+        counts["events"] = self.send_events(force=force)
         return counts
 
     # ------------------------------------------------------------------
     # Segments
     # ------------------------------------------------------------------
-    def send_segments(self) -> int:
-        rows = self.db.get_due_remote_segment_outbox(limit=self.segment_batch_size, now_utc=self._now_iso())
+    def send_segments(self, *, force: bool = False) -> int:
+        self._last_segments_failed = False
+        rows = self.db.get_due_remote_segment_outbox(
+            limit=self.segment_batch_size,
+            now_utc=self._now_iso(),
+            ignore_backoff=force,
+        )
         if not rows:
             return 0
 
@@ -305,6 +317,7 @@ class RemoteUploader:
         )
 
     def _fail_segment(self, row: dict[str, Any], code: str | None, temporary: bool) -> None:
+        self._last_segments_failed = True
         segment_id = str(row.get("segment_id") or "")
         if not segment_id:
             return
@@ -323,8 +336,13 @@ class RemoteUploader:
     # ------------------------------------------------------------------
     # Raw events
     # ------------------------------------------------------------------
-    def send_events(self) -> int:
-        rows = self.db.get_due_remote_event_outbox(limit=self.event_batch_size, now_utc=self._now_iso())
+    def send_events(self, *, force: bool = False) -> int:
+        self._last_events_failed = False
+        rows = self.db.get_due_remote_event_outbox(
+            limit=self.event_batch_size,
+            now_utc=self._now_iso(),
+            ignore_backoff=force,
+        )
         if not rows:
             return 0
 
@@ -387,6 +405,7 @@ class RemoteUploader:
         return handled
 
     def _fail_event(self, row: dict[str, Any], code: str | None, temporary: bool) -> None:
+        self._last_events_failed = True
         try:
             ts = int(row["event_ts"])
         except (KeyError, TypeError, ValueError):

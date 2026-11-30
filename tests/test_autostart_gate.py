@@ -146,8 +146,10 @@ def test_tray_menu_hides_retired_local_workflows(tmp_path) -> None:
     assert not any(
         word in label
         for label in labels
-        for word in ("overtime", "meeting", "break", "project", "export", "half-day")
+        for word in ("meeting", "break", "project", "export", "half-day")
     )
+    # The Server-driven overtime actions are the only overtime entry points.
+    assert any("overtime" in label for label in labels)
 
 
 def test_prohibited_remote_session_records_no_local_or_server_activity(tmp_path) -> None:

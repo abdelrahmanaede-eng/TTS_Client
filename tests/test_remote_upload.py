@@ -293,3 +293,94 @@ def test_outside_closed_session_resplits_using_item_window(tmp_path: Path) -> No
     assert due[0]["segment_id"] != segment_id
     assert due[0]["original_start_epoch"] == BASE
     assert due[0]["original_end_epoch"] == BASE + 90
+
+
+def test_force_retry_bypasses_backoff_and_tracks_last_upload_failed(tmp_path) -> None:
+    from unittest.mock import MagicMock
+
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    api = MagicMock()
+    api.upload_activity_segments.side_effect = TrackerApiError(503, "unavailable", "Offline")
+
+    uploader = _uploader(db, api)
+    assert uploader.upload_pending() == {"segments": 0, "events": 0}
+    assert uploader.last_upload_failed is True
+    assert db.has_failed_remote_outbox() is True
+
+    # Normal cycle immediately after failure skips the backed-off item.
+    assert uploader.upload_pending() == {"segments": 0, "events": 0}
+    assert api.upload_activity_segments.call_count == 1
+
+    # Forced manual retry bypasses backoff and clears failure state on success.
+    api.upload_activity_segments.side_effect = None
+    api.upload_activity_segments.return_value = TrackerSegmentBatchResult(
+        batch_id="batch-1",
+        server_time_utc=_iso(BASE + 100),
+        results=[TrackerSegmentResult(segment_id=segment_id, status="saved", attendance_id="900", project_id="25", code=None)],
+        session=None,
+    )
+    assert uploader.upload_pending(force=True) == {"segments": 1, "events": 0}
+    assert uploader.last_upload_failed is False
+    assert db.has_failed_remote_outbox() is False
+
+
+def test_tray_sync_failure_notifies_once_exposes_retry_and_recovers(tmp_path) -> None:
+    from unittest.mock import MagicMock
+
+    from time_tracker.core.config import Config
+    from time_tracker.core.tracker import ActivityTracker
+    from time_tracker.localization.i18n import t
+    from time_tracker.system.tts_api import TrackerHelloData, TrackerServerSettings
+    from time_tracker.ui.tray import TrayApp
+
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    api = MagicMock()
+    api.upload_activity_segments.side_effect = TrackerApiError(503, "unavailable", "Offline")
+
+    config = Config(language="en")
+    tracker = ActivityTracker(db, config)
+    notifications: list[tuple[str, str]] = []
+    tray = TrayApp(db, config, tracker, api_client=api)
+    tray._on_notification = lambda msg, title="": notifications.append((msg, title))
+    tray._server_load_state = "ready"
+    tray._server_snapshot = TrackerHelloData(
+        session=None,
+        settings=TrackerServerSettings(
+            tracking_enabled=False,
+            app_tracking=True,
+            idle_threshold_seconds=300,
+            presence_check_minutes=15,
+        ),
+        shift=None,
+        holidays=(),
+        server_time_utc=None,
+    )
+
+    # First failed sync notifies once and exposes Retry Sync Now in the menu.
+    tray._remote_sync_once()
+    tray._remote_sync_once()
+    assert tray._remote_sync_failed is True
+    assert len(notifications) == 1
+    assert notifications[0][0] == t("notif_sync_failed", "en")
+
+    submenu = tray._build_server_submenu(lambda key, **kw: t(key, "en", **kw))
+    labels = [item.text for item in submenu.items]
+    assert t("erp_retry_sync", "en") in labels
+
+    # Manual forced retry succeeds, clears failure flag, and removes Retry Sync Now.
+    api.upload_activity_segments.side_effect = None
+    api.upload_activity_segments.return_value = TrackerSegmentBatchResult(
+        batch_id="batch-1",
+        server_time_utc=_iso(BASE + 100),
+        results=[TrackerSegmentResult(segment_id=segment_id, status="saved", attendance_id="900", project_id="25", code=None)],
+        session=None,
+    )
+    tray._remote_sync_once(force=True)
+    assert tray._remote_sync_failed is False
+    assert db.has_failed_remote_outbox() is False
+
+    submenu_after = tray._build_server_submenu(lambda key, **kw: t(key, "en", **kw))
+    labels_after = [item.text for item in submenu_after.items]
+    assert t("erp_retry_sync", "en") not in labels_after
