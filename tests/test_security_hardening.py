@@ -11,7 +11,6 @@ from unittest import mock
 import time_tracker.system.updater as updater
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
-from time_tracker.reporting.reporter import _build_official_pdf_html
 from time_tracker.reporting.visualizer import build_dashboard_data, generate_dashboard_html
 
 WORK_DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri"]
@@ -98,17 +97,6 @@ class TestOutputEscaping(unittest.TestCase):
             # for the </script> breakout case).
             self.assertNotIn(self.PAYLOAD, html)
             self.assertIn("Content-Security-Policy", html)
-
-    def test_official_pdf_html_escapes_project_and_employee(self) -> None:
-        html = _build_official_pdf_html(
-            "", date(2026, 11, 1), date(2026, 11, 30), "uid", "now",
-            self.PAYLOAD,
-            {"worked": 8.0, "overtime": 0.0, "meeting": 0.0, "break": 0.0},
-            [], [{"name": self.PAYLOAD, "worked_hours": 8.0, "sessions": 1, "percentage": 100.0}],
-        )
-        self.assertNotIn(self.PAYLOAD, html)
-        self.assertIn("&lt;img", html)
-        self.assertIn("Content-Security-Policy", html)
 
 
 class TestDashboardServerHeaders(unittest.TestCase):

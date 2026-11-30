@@ -28,12 +28,6 @@
 - **المكان:** `timetracker/dialogs.py` — ~31 `except Exception: pass`.
 - **المطلوب:** تضييق نوع الاستثناء وتسجيل WARNING بسياق، مع helper مركزي للأخطاء.
 
-### 4. QUAL-03 (باقي) — تكرار تجميع صفوف التقارير — 🟡 متوسط
-- **المكان:** `timetracker/reporter.py` — تجميع صفوف الـ Daily Summary متكرر بين
-  مسار Excel ومسار CSV/PDF.
-- **المطلوب:** مصدر بيانات واحد للصفوف يستخدمه كل المُصدِرين.
-  (جزء الـ bucket-by-day اتعمل بالفعل في `retention.bucket_records_by_day()`.)
-
 ---
 
 ## اتقفل في آخر جولة (للعلم فقط)

@@ -11,7 +11,6 @@ import openpyxl
 
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
-from time_tracker.reporting.reporter import export_report
 from time_tracker.core.retention import (
     get_day_app_usage,
     get_day_metrics,
@@ -116,29 +115,6 @@ class TestRetentionAggregation(unittest.TestCase):
         self.assertEqual(before.overtime_sec, after.overtime_sec)
         self.assertEqual(before.meeting_sec, after.meeting_sec)
         self.assertEqual(before.app_secs, after.app_secs)
-
-    def test_excel_export_reads_purged_days_from_summary(self) -> None:
-        before_metrics = get_day_metrics(self.db, self.config, self.old_day)
-        purge_old_data(self.db, self.config, today=self.today)
-
-        out_file = export_report(
-            self.db,
-            self.config,
-            start_date=self.old_day,
-            end_date=self.old_day,
-            open_folder=False,
-            output_dir=self.tmp_path,
-        )
-        wb = openpyxl.load_workbook(out_file)
-        ws = wb["Daily Summary"]
-        row = [cell.value for cell in ws[2]]
-        self.assertEqual(row[0], self.old_day.isoformat())
-        self.assertAlmostEqual(float(row[4]), before_metrics.worked_hours, places=2)
-        self.assertAlmostEqual(float(row[5]), before_metrics.meeting_hours, places=2)
-        # App usage still available from the aggregated summary.
-        ws_app = wb["App Usage"]
-        apps = [ws_app.cell(row=r, column=2).value for r in range(2, ws_app.max_row + 1)]
-        self.assertIn("chrome.exe", apps)
 
     def test_recorded_dates_include_summaries(self) -> None:
         purge_old_data(self.db, self.config, today=self.today)

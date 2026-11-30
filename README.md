@@ -85,7 +85,7 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 - **Remote Work permission:** `trackerAllowed == false` prohibits collection for that Server session; the client discards activity attributed to that attendance and does not upload it. The Server supplies session and project identity; Desktop does not select or submit a local project.
 - **No local attendance workflow:** Local overtime prompts/actions, meeting and ordinary break controls, past-meeting entry, smart meeting detection/reminders, half-day mode, and client-side daily/weekly/monthly targets have been retired. Work targets are calculated only by the TTS Server. Pause remains as a local privacy control, available only while clocked in and actively recording; Resume requires the same attendance to still be active, and clock-out clears any pause.
 - **No report exports:** PDF, CSV, and Excel export actions and automatic weekly exports are removed from the Desktop UI. Existing historical data is preserved. The tray also has no "Open Data Folder" entry; only the log folder and diagnostics bundle are exposed for support, and the local database/directory remains on disk.
-- **Local Dashboard retained:** It is a local view of captured activity and explicitly recorded local sessions, not official attendance, shift, holiday, lateness, overtime, or target figures. Empty days are not inferred from a local calendar. Archived summaries created by older versions are preserved as historical local data, and legacy `target_sec` columns stay at 0.
+- **Server-driven Visual Dashboard:** All official dashboard metrics, 14-day history, period comparisons (week/month/year), project breakdowns, targets/progress/remaining time, hourly breakdowns, timelines, and session logs are retrieved from the TTS Server (`GET /api/Attendance/tracker/dashboard/client`) as the Single Source of Truth. The Dashboard never falls back to local SQLite calculations for official metrics. Local activity recording and SQLite persistence remain strictly for attendance-bound capture, upload, and diagnostics.
 - **Privacy:** Input activity is monitored with Win32 `GetLastInputInfo`. The client does not record keystrokes, window titles, URLs, clipboard contents, or screenshots. Foreground executable-name tracking remains optional.
 - **Sign-in and troubleshooting:** Tenant-aware ERP login, protected device credentials, SignalR synchronization, retention, backup, diagnostics, and essential settings remain available.
 - **Pause and active-presence check:** Pause is an explicit local privacy control and is offered only while the employee is clocked in, the Server permits recording, and the tracker is actually recording. Resume is offered only while that attendance is still active. Clock-out closes a pause and clears Resume. An active-presence prompt is shown only inside an active attendance session; a shift or overtime window alone never triggers it. The tray's today total is 0 before clock-in and otherwise reflects only the attendance-bound local capture.
@@ -166,13 +166,15 @@ The app checks at startup and once a day. If `version.json` advertises a newer v
 
 ## Official TTS Server Dashboard
 
-- The Visual Dashboard has separate local and official Server views.
-- The official view calls `GET /api/Attendance/tracker/dashboard/employee/me?from=...&to=...` and `GET /api/Attendance/tracker/timeline?date=...`.
-- It displays the employee KPI/day/project/app DTO fields returned by the server and optional timeline finality fields.
-- It does not calculate or substitute official figures from the local SQLite database.
-- Refreshes every 60 seconds while the dashboard is visible and supports manual refresh.
-- Authentication failures, offline server state, empty responses, and API errors are shown separately.
-- The server handoff also exposes the broader dashboard endpoints; Desktop currently implements the employee self-dashboard, the supported scope for its signed-in employee.
+- **Single Source of Truth:** `DashboardDataService` in `time_tracker/reporting/visualizer.py` retrieves the unified Dashboard payload from `GET /api/Attendance/tracker/dashboard/client?date=YYYY-MM-DD&timeZoneId=<IANA>` via `TrackerApiClient.get_client_dashboard()`.
+- **Separate Official Detail Tab:** The "Official TTS Server" tab (`/api/official`) also calls `GET /api/Attendance/tracker/dashboard/employee/me?from=...&to=...` and `GET /api/Attendance/tracker/timeline?date=...` for employee KPIs and finality metadata (`isFinal`, `finalAtUtc`, `resultVersion`).
+- **No local calculation fallback:** Official metrics, targets, remaining time, project totals, and historical summaries are never calculated or reconstructed from the local SQLite database.
+- **Refresh and Cache Behavior:**
+  - Initial load and manual refresh (`🔄 Refresh`, `/api/data?refresh=1`) fetch fresh data from the TTS Server and **replace** the previous snapshot completely (never accumulating totals).
+  - Auto-polling uses a short-lived in-memory cache (`15s` TTL) and refreshes every 60 seconds while the dashboard tab is visible.
+  - When the TTS Server is temporarily unavailable after a prior successful fetch, the cached snapshot is displayed with an explicit **stale-data** banner and badge (`status: "stale"`, `source: "tts-server-cache"`).
+  - When no valid cached Server snapshot exists (or re-authentication is required), the Dashboard displays an explicit **unavailable / unauthenticated** error state (`status: "unavailable"` / `"unauthenticated"`).
+- **Client Responsibilities:** The client continues to record attendance-bound local activity (Clock-in/Clock-out gated, Pause/Resume) and upload segments/events to the TTS Server, displaying only its own operational tracking state (`Recording`, `Paused`, `Stopped`).
 
 ## Local Data, Privacy & Retention
 

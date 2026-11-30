@@ -20,7 +20,6 @@ import openpyxl
 from time_tracker.core.calculator import calculate_day_metrics
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
-from time_tracker.reporting.reporter import export_csv_bundle, export_report
 from time_tracker.core.tracker import ActivityTracker
 
 WORK_DAYS = ["Sun", "Mon", "Tue", "Wed", "Thu"]
@@ -269,50 +268,6 @@ class TestMigrationFromPreviousSchema(unittest.TestCase):
 
             # Upgrading twice is safe (idempotent).
             Database(path)
-
-
-class TestCsvExport(unittest.TestCase):
-    def setUp(self) -> None:
-        self.tmp_dir = tempfile.TemporaryDirectory()
-        self.tmp_path = Path(self.tmp_dir.name)
-        self.db = Database(self.tmp_path / "data.db")
-        self.config = Config()
-        self.day = date(2026, 11, 9)
-        pid = self.db.add_project("مشروع ألف")
-        base = _ts(self.day, 10, 0)
-        self.db.record_input_event(base, app_name="برنامج.exe", project_id=pid)
-        self.db.record_input_event(base + 300, app_name="برنامج.exe", project_id=pid)
-        self.db.add_past_session("meeting", base + 600, base + 1200, note="اجتماع الفريق")
-
-    def tearDown(self) -> None:
-        self.tmp_dir.cleanup()
-
-    def test_csv_files_have_bom_and_utf8_arabic(self) -> None:
-        files = export_csv_bundle(
-            self.db, self.config, self.day, self.day,
-            open_folder=False, output_dir=self.tmp_path,
-        )
-        names = sorted(p.name for p in files)
-        for expected in ("DailySummary", "Sessions", "AppUsage", "Projects"):
-            self.assertTrue(any(expected in name for name in names), f"missing {expected}: {names}")
-        for path in files:
-            raw = path.read_bytes()
-            self.assertTrue(raw.startswith(b"\xef\xbb\xbf"), f"{path.name} is missing the UTF-8 BOM")
-            # Strict UTF-8 decoding must work and preserve Arabic text.
-            text = raw.decode("utf-8-sig")
-            self.assertNotIn("\ufffd", text)
-
-        joined = "".join(p.read_text(encoding="utf-8-sig") for p in files)
-        self.assertIn("مشروع ألف", joined)
-        self.assertIn("برنامج.exe", joined)
-
-    def test_excel_export_survives_arabic_names(self) -> None:
-        out = export_report(
-            self.db, self.config, self.day, self.day,
-            open_folder=False, output_dir=self.tmp_path,
-        )
-        wb = openpyxl.load_workbook(out)
-        self.assertIn("مشروع ألف", str([c.value for c in wb["Projects"][2]]))
 
 
 if __name__ == "__main__":

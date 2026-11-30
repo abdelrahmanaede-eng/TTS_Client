@@ -154,20 +154,11 @@ class TestAutomaticAggregation(unittest.TestCase):
         self.assertTrue(self.db.get_input_events_between(start, end))
 
     def test_dashboard_days_are_not_empty(self) -> None:
-        from time_tracker.reporting.visualizer import build_dashboard_data
-
         aggregate_missing_days(self.db, self.config, today=self.today)
-        data = build_dashboard_data(self.db, self.config, self.today - timedelta(days=20))
-        day = data["days"][self.days[19].isoformat()]
-        self.assertTrue(day.get("is_summarized"))
-        # Work days (Sun-Thu by default) must not come back empty even though they
-        # are older than the 14-day eager window and only exist as summaries now.
-        working = [
-            payload for key, payload in data["days"].items()
-            if not payload.get("is_summarized") or (payload.get("worked_hours") or 0) > 0
-        ]
-        self.assertTrue(working)
-        self.assertIn("worked_hours", day)
+        summary = self.db.get_daily_summary(self.days[19])
+        self.assertIsNotNone(summary)
+        assert summary is not None
+        self.assertGreater(summary["worked_sec"], 0)
 
 
 # ---------------------------------------------------------------------------

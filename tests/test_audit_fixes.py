@@ -35,7 +35,6 @@ from time_tracker.core.calculator import (
 from time_tracker.core.config import APP_VERSION, Config, is_valid_config, load_config
 from time_tracker.core.database import SCHEMA_VERSION, Database
 from time_tracker.localization.i18n import TRANSLATIONS
-from time_tracker.reporting.reporter import documents_folder_is_cloud_synced, export_csv_bundle
 from time_tracker.core.retention import get_day_metrics
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.system.updater import is_plain_filename, resolve_installer_path
@@ -571,50 +570,65 @@ class TestSmallFixes(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 class TestExportsAndDashboard(unittest.TestCase):
-    def test_csv_bundle_honours_a_custom_output_dir(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Database(Path(tmp) / "e.db")
-            out_dir = Path(tmp) / "chosen"
-            db.record_input_event(_ts(date(2026, 11, 9), 10, 0))
-            files = export_csv_bundle(
-                db, Config(), date(2026, 11, 9), date(2026, 11, 9),
-                open_folder=False, output_dir=out_dir,
-            )
-            self.assertTrue(files)
-            for path in files:
-                self.assertEqual(Path(path).parent, out_dir)
-                self.assertTrue(Path(path).exists())
-
-    def test_documents_sync_detection_returns_bool(self) -> None:
-        self.assertIsInstance(documents_folder_is_cloud_synced(), bool)
-
     def test_dashboard_escapes_script_breakouts(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Database(Path(tmp) / "v.db")
-            d = date(2026, 11, 9)
-            db.record_input_event(_ts(d, 10, 0))
-            db.add_past_session(
-                "meeting",
-                _ts(d, 11, 0),
-                _ts(d, 11, 30),
-                note='</script><img src=x onerror="alert(1)">',
-            )
-            html = generate_dashboard_html(build_dashboard_data(db, Config(), d))
-            self.assertNotIn("</script><img", html)
-            self.assertIn("<\\/script>", html)
+        d = date(2026, 11, 9)
+
+        class FakeApi:
+            def get_client_dashboard(self, target_date=None, time_zone_id=None):
+                d_str = (target_date or d).isoformat()
+                return {
+                    "selected_date": d_str,
+                    "available_dates": [d_str],
+                    "days": {
+                        d_str: {
+                            "date_str": d_str,
+                            "worked_hours": 0.5,
+                            "worked_formatted": "0h 30m",
+                            "sessions": [
+                                {
+                                    "type": "Meeting",
+                                    "source": "Desktop",
+                                    "start": "11:00:00",
+                                    "end": "11:30:00",
+                                    "duration_min": 30.0,
+                                    "note": '</script><img src=x onerror="alert(1)">',
+                                    "reason": "",
+                                }
+                            ],
+                        }
+                    },
+                    "comparison": {},
+                    "time_zone_id": "UTC",
+                }
+
+        html = generate_dashboard_html(build_dashboard_data(None, Config(), d, api_client=FakeApi()))
+        self.assertNotIn("</script><img", html)
+        self.assertIn("<\\/script>", html)
 
     def test_dashboard_compiles_only_the_working_set(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Database(Path(tmp) / "w.db")
-            end = date(2026, 11, 10)
-            for i in range(30):
-                day = end - timedelta(days=i)
-                db.record_input_event(_ts(day, 10, 0))
-            data = build_dashboard_data(db, Config(), end)
-            # Only the 14-day working set is compiled in full; older days are
-            # summary-only payloads (item 1 keeps those summaries fresh).
-            detailed = [d for d in data["days"].values() if not d.get("is_summarized")]
-            self.assertLessEqual(len(detailed), 16)
+        end = date(2026, 11, 10)
+
+        class FakeApi:
+            def get_client_dashboard(self, target_date=None, time_zone_id=None):
+                days = {}
+                for i in range(30):
+                    day = end - timedelta(days=i)
+                    days[day.isoformat()] = {
+                        "date_str": day.isoformat(),
+                        "worked_hours": 1.0,
+                        "is_summarized": i >= 14,
+                    }
+                return {
+                    "selected_date": end.isoformat(),
+                    "available_dates": sorted(days.keys(), reverse=True),
+                    "days": days,
+                    "comparison": {},
+                    "time_zone_id": "UTC",
+                }
+
+        data = build_dashboard_data(None, Config(), end, api_client=FakeApi())
+        detailed = [d for d in data["days"].values() if not d.get("is_summarized")]
+        self.assertLessEqual(len(detailed), 16)
 
 
 # ---------------------------------------------------------------------------

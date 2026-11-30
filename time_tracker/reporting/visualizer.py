@@ -1,21 +1,24 @@
 """Interactive Visual Dashboard for TimeTracker.
 
-Provides rich visual representations inspired by ActivityWatch:
-  1. Horizontal Interactive Timeline View (Gantt-style activity & app streams across 24h)
-  2. Summary Dashboard View with:
+Provides rich visual representations of official TTS Server-computed metrics:
+  1. Summary Dashboard View with:
      - 14-day history volume bar chart
+     - Period Comparison (Week / Month / Year)
      - Top Applications horizontal progress bars with durations & percentages
      - Hourly stacked bar chart (hours 0..23: Work vs Meeting vs Break vs Overtime)
-     - Donut distribution chart
-     - KPI cards (Worked, Overtime, Meeting, Break)
-     - Detailed Sessions Log
+     - KPI cards (Worked, Overtime, Meeting, Break) + Server target/progress
+     - Project Breakdowns
+     - Detailed Sessions & Activity Log
+  2. Horizontal Interactive Timeline View (Gantt-style activity & app streams)
+  3. Official TTS Server Detail View (/api/official)
 
-Generates a standalone, 100% local, offline-capable HTML dashboard and opens it
-in the default web browser. Zero network requests, zero CDN dependencies.
+All official dashboard metrics, summaries, targets, project statistics, and
+historical data are retrieved from the TTS Server as the Single Source of Truth.
 """
 
 from __future__ import annotations
 
+import copy
 import http.server
 import json
 import logging
@@ -24,11 +27,11 @@ import secrets
 import socketserver
 import tempfile
 import threading
-import time
+import time as _time
 import urllib.parse
 import webbrowser
-from dataclasses import asdict
-from datetime import date, datetime, time, timedelta
+from dataclasses import dataclass
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 from typing import TYPE_CHECKING
@@ -36,27 +39,13 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from time_tracker.system.tts_api import TrackerApiClient
 
-from time_tracker.core.calculator import (
-    AppUsageItem,
-    DayMetrics,
-    calculate_app_usage,
-    calculate_day_metrics,
-    clip_intervals,
-    events_to_active_intervals,
-    format_duration_hm,
-    get_day_boundaries,
-    intersect_intervals,
-    merge_intervals,
-    subtract_intervals,
-    total_duration_seconds,
-)
 from time_tracker.core.config import Config, get_app_dir, resolve_writable_dir
 from time_tracker.core.database import Database
-from time_tracker.core.retention import (
-    build_comparison,
-    get_day_app_usage,
-    get_day_metrics,
-    project_breakdown,
+from time_tracker.system.tts_api import (
+    TrackerApiError,
+    TrackerClientDashboard,
+    TrackerReauthenticationRequired,
+    parse_tracker_client_dashboard,
 )
 
 logger = logging.getLogger(__name__)
@@ -80,607 +69,270 @@ def get_dashboard_html_path() -> Path:
 
 
 # ---------------------------------------------------------------------------
-# Data Preparation
+# Server-Driven Dashboard Data Layer
 # ---------------------------------------------------------------------------
 
-def _get_hourly_breakdown(
-    target_date: date,
-    events: list[int],
-    sessions: list[dict[str, Any]],
-    config: Config,
-) -> list[dict[str, Any]]:
-    """Compute per-hour breakdown (hours 0..23) of worked, meeting, break, and overtime seconds."""
-    day_start_ts, day_end_ts = get_day_boundaries(target_date)
-    # Base active intervals
-    active_intervals = events_to_active_intervals(events, config.grace_period_seconds, is_live=False)
-    active_intervals = clip_intervals(active_intervals, day_start_ts, day_end_ts)
-
-    # Session intervals
-    meeting_raw = []
-    ot_raw = []
-    break_raw = []
-    for s in sessions:
-        st = max(int(s["start_ts"]), day_start_ts)
-        et = min(int(s["end_ts"]) if s.get("end_ts") is not None else day_end_ts, day_end_ts)
-        if et > st:
-            stype = s.get("session_type")
-            if stype == "meeting":
-                meeting_raw.append((st, et))
-            elif stype == "overtime":
-                ot_raw.append((st, et))
-            elif stype == "break":
-                break_raw.append((st, et))
-
-    meeting_intervals = merge_intervals(meeting_raw)
-    ot_intervals = merge_intervals(ot_raw)
-    break_intervals = merge_intervals(break_raw)
-
-    # Worked intervals
-    active_or_meeting = merge_intervals(active_intervals + meeting_intervals)
-    worked_intervals = []
-    overtime_active = []
-
-    overtime_active.extend(intersect_intervals(active_or_meeting, ot_intervals))
-    worked_intervals.extend(subtract_intervals(active_or_meeting, overtime_active))
-
-    final_worked = subtract_intervals(merge_intervals(worked_intervals), ot_intervals)
-    final_ot = merge_intervals(overtime_active)
-
-    hourly = []
-    for h in range(24):
-        h_start = day_start_ts + h * 3600
-        h_end = h_start + 3600
-
-        w_sec = total_duration_seconds(clip_intervals(final_worked, h_start, h_end))
-        m_sec = total_duration_seconds(clip_intervals(meeting_intervals, h_start, h_end))
-        ot_sec = total_duration_seconds(clip_intervals(final_ot, h_start, h_end))
-        b_sec = total_duration_seconds(clip_intervals(break_intervals, h_start, h_end))
-
-        hourly.append({
-            "hour": h,
-            "label": f"{h:02d}:00",
-            "worked_min": round(w_sec / 60.0, 1),
-            "meeting_min": round(m_sec / 60.0, 1),
-            "overtime_min": round(ot_sec / 60.0, 1),
-            "break_min": round(b_sec / 60.0, 1),
-            "total_min": round((w_sec + ot_sec) / 60.0, 1),
-        })
-
-    return hourly
-
-
-def _timeline_window(
-    d: date,
-    events: list[int],
-    sessions: list[dict[str, Any]],
-    events_with_apps: list[Any],
-    config: Config,
-) -> tuple[int, int]:
-    """Return the visible timeline span for a day.
-
-    Use the actual first/last activity with a small margin. When no activity is
-    available, show the full calendar day rather than assuming a work schedule.
-    """
-    day_start, day_end = get_day_boundaries(d)
-    margin = 30 * 60
-    stamps: list[int] = [int(t) for t in events if day_start <= int(t) < day_end]
-    for rec in events_with_apps:
-        ts = rec.get("ts") if isinstance(rec, dict) else rec[0]
-        if ts is not None and day_start <= int(ts) < day_end:
-            stamps.append(int(ts))
-    for s in sessions:
-        for key in ("start_ts", "end_ts"):
-            value = s.get(key)
-            if value is not None and day_start <= int(value) < day_end:
-                stamps.append(int(value))
-
-    if stamps:
-        start, end = min(stamps) - margin, max(stamps) + margin
-    else:
-        start, end = day_start, day_end
-
-    if stamps:
-        start, end = min(start, min(stamps) - margin), max(end, max(stamps) + margin)
-    start, end = max(day_start, start), min(day_end, end)
-    if end - start < 3600:
-        mid = (start + end) // 2
-        start, end = max(day_start, mid - 1800), min(day_end, mid + 1800)
-    return int(start), int(end)
-
-
-def _pct_in_window(ts: int, start: int, end: int) -> float:
-    """Clamp a timestamp into the visible window as a 0..100 percentage."""
-    span = max(1, end - start)
-    return round(max(0.0, min(100.0, ((int(ts) - start) / span) * 100.0)), 2)
-
-
-def _get_app_timeline_blocks(
-    events_with_apps: list[tuple[int, str]],
-    day_start_ts: int,
-    day_end_ts: int,
-    grace_seconds: int = 180,
-    window: tuple[int, int] | None = None,
-) -> list[dict[str, Any]]:
-    """Convert input event stream with applications into continuous timeline blocks."""
-    if not events_with_apps:
-        return []
-
-    win_start, win_end = window or (day_start_ts, day_end_ts)
-    sorted_events = sorted(events_with_apps, key=lambda x: x[0])
-    blocks: list[dict[str, Any]] = []
-
-    cur_app = None
-    cur_start = None
-    cur_end = None
-
-    for k in range(len(sorted_events)):
-        ts, app = sorted_events[k]
-        app_name = app or "Unknown"
-
-        # End of this event's grace span
-        if k < len(sorted_events) - 1:
-            diff = sorted_events[k + 1][0] - ts
-            span = min(grace_seconds, diff)
-        else:
-            span = grace_seconds
-
-        ev_start = ts
-        ev_end = ts + span
-
-        if cur_app == app_name and cur_end is not None and ev_start <= cur_end + 30:
-            # Extend existing block
-            cur_end = max(cur_end, ev_end)
-        else:
-            if cur_app is not None and cur_start is not None and cur_end is not None and cur_end > cur_start:
-                blocks.append({
-                    "app": cur_app,
-                    "start_ts": cur_start,
-                    "end_ts": cur_end,
-                    "duration_sec": cur_end - cur_start,
-                    "start_time": datetime.fromtimestamp(cur_start).strftime("%H:%M:%S"),
-                    "end_time": datetime.fromtimestamp(cur_end).strftime("%H:%M:%S"),
-                    "start_pct": _pct_in_window(cur_start, win_start, win_end),
-                    "width_pct": max(
-                        0.2,
-                        round(
-                            (_pct_in_window(cur_end, win_start, win_end)
-                             - _pct_in_window(cur_start, win_start, win_end)), 2
-                        ),
-                    ),
-                })
-            cur_app = app_name
-            cur_start = ev_start
-            cur_end = ev_end
-
-    if cur_app is not None and cur_start is not None and cur_end is not None and cur_end > cur_start:
-        blocks.append({
-            "app": cur_app,
-            "start_ts": cur_start,
-            "end_ts": cur_end,
-            "duration_sec": cur_end - cur_start,
-            "start_time": datetime.fromtimestamp(cur_start).strftime("%H:%M:%S"),
-            "end_time": datetime.fromtimestamp(cur_end).strftime("%H:%M:%S"),
-            "start_pct": _pct_in_window(cur_start, win_start, win_end),
-            "width_pct": max(
-                0.2,
-                round(
-                    (_pct_in_window(cur_end, win_start, win_end)
-                     - _pct_in_window(cur_start, win_start, win_end)), 2
-                ),
-            ),
-        })
-
-    return blocks
-
-
-def _get_status_timeline_blocks(
-    target_date: date,
-    events: list[int],
-    sessions: list[dict[str, Any]],
-    config: Config,
-    window: tuple[int, int] | None = None,
-) -> list[dict[str, Any]]:
-    """Convert status (Worked, Meeting, Break, Overtime) into horizontal timeline blocks."""
-    day_start_ts, day_end_ts = get_day_boundaries(target_date)
-    win_start, win_end = window or (day_start_ts, day_end_ts)
-    blocks: list[dict[str, Any]] = []
-
-    # 1. Sessions first
-    for s in sessions:
-        st = max(int(s["start_ts"]), day_start_ts)
-        et = min(int(s["end_ts"]) if s.get("end_ts") is not None else day_end_ts, day_end_ts)
-        if et > st:
-            stype = s.get("session_type", "meeting")
-            blocks.append({
-                "type": stype,
-                "label": stype.capitalize(),
-                "start_ts": st,
-                "end_ts": et,
-                "duration_sec": et - st,
-                "start_time": datetime.fromtimestamp(st).strftime("%H:%M:%S"),
-                "end_time": datetime.fromtimestamp(et).strftime("%H:%M:%S"),
-                "start_pct": _pct_in_window(st, win_start, win_end),
-                "width_pct": max(
-                    0.2,
-                    round(_pct_in_window(et, win_start, win_end)
-                          - _pct_in_window(st, win_start, win_end), 2),
-                ),
-                "note": s.get("note") or "",
-                "reason": s.get("reason") or "",
-            })
-
-    # 2. Active input intervals outside existing sessions
-    active_intervals = events_to_active_intervals(events, config.grace_period_seconds, is_live=False)
-    active_intervals = clip_intervals(active_intervals, day_start_ts, day_end_ts)
-
-    session_intervals = merge_intervals([(b["start_ts"], b["end_ts"]) for b in blocks])
-    pure_active = subtract_intervals(active_intervals, session_intervals)
-
-    for st, et in pure_active:
-        if et > st:
-            blocks.append({
-                "type": "worked",
-                "label": "Tracked activity",
-                "start_ts": st,
-                "end_ts": et,
-                "duration_sec": et - st,
-                "start_time": datetime.fromtimestamp(st).strftime("%H:%M:%S"),
-                "end_time": datetime.fromtimestamp(et).strftime("%H:%M:%S"),
-                "start_pct": _pct_in_window(st, win_start, win_end),
-                "width_pct": max(
-                    0.2,
-                    round(_pct_in_window(et, win_start, win_end)
-                          - _pct_in_window(st, win_start, win_end), 2),
-                ),
-                "note": "",
-                "reason": "",
-            })
-
-    blocks.sort(key=lambda x: x["start_ts"])
-    return blocks
-
-
-def _get_past_14_days_summary(db: Database, config: Config, target_date: date) -> list[dict[str, Any]]:
-    """Return summary for the past 14 days for the mini history bar chart."""
-    days = []
-    for i in range(13, -1, -1):
-        cur_d = target_date - timedelta(days=i)
-        d_start, d_end = get_day_boundaries(cur_d)
-        evs = db.get_input_events_between(d_start, d_end)
-        sess = db.get_sessions_between(d_start, d_end)
-        summary = db.get_daily_summary(cur_d)
-
-        # Reads daily_summary for days older than the retention window.
-        m = get_day_metrics(db, config, cur_d)
-        days.append({
-            "date": cur_d.strftime("%Y-%m-%d"),
-            "day_name": cur_d.strftime("%a"),
-            "is_target_day": cur_d == target_date,
-            "worked_hours": m.worked_hours,
-            "overtime_hours": m.overtime_hours,
-            "has_data": (len(evs) > 0 or len(sess) > 0 or summary is not None),
-        })
-    return days
-
-
-def build_activity_and_sessions_log(*args: Any, **kwargs: Any) -> Any:
-    """Public alias for :func:`_build_activity_and_sessions_log` (QUAL-05)."""
-    return _build_activity_and_sessions_log(*args, **kwargs)
-
-
-def _build_activity_and_sessions_log(
-    target_date: date,
-    events: list[int],
-    sessions: list[dict[str, Any]],
-    events_with_apps: list[dict[str, Any]],
-    config: Config,
-) -> list[dict[str, Any]]:
-    """Build a comprehensive chronological activity log including:
-    - Work intervals (active computer work with top application)
-    - Inactive / Idle intervals (away from PC)
-    - Meetings (recorded meeting sessions)
-    - Breaks & Pauses (recorded break sessions)
-    - Overtime sessions
-    """
-    day_start_ts, day_end_ts = get_day_boundaries(target_date)
-    is_today = (target_date == date.today())
-    now_ts = int(datetime.now().timestamp())
-    limit_ts = now_ts if is_today else day_end_ts
-
-    items: list[dict[str, Any]] = []
-    session_intervals: list[tuple[int, int]] = []
-
-    # 1. DB Sessions (Meeting, Break, Overtime)
-    for s in sessions:
-        st = max(int(s["start_ts"]), day_start_ts)
-        et = min(int(s["end_ts"]) if s.get("end_ts") is not None else limit_ts, day_end_ts)
-        if et > st:
-            dur_sec = et - st
-            dur_min = round(dur_sec / 60.0, 1)
-            stype = str(s.get("session_type", "")).capitalize()
-            session_intervals.append((st, et))
-            items.append({
-                "type": stype,
-                "category": stype.lower(),
-                "source": str(s.get("source", "Tray")).capitalize(),
-                "start_ts": st,
-                "end_ts": et,
-                "start": datetime.fromtimestamp(st).strftime("%H:%M:%S"),
-                "end": datetime.fromtimestamp(et).strftime("%H:%M:%S") if s.get("end_ts") is not None else "In Progress",
-                "duration_min": dur_min,
-                "duration_formatted": format_duration_hm(dur_sec),
-                "note": str(s.get("note") or ""),
-                "reason": str(s.get("reason") or ""),
-            })
-
-    # 2. Pure Active Work intervals outside sessions
-    active_intervals = events_to_active_intervals(events, config.grace_period_seconds, is_live=is_today)
-    active_intervals = clip_intervals(active_intervals, day_start_ts, day_end_ts)
-    merged_sess = merge_intervals(session_intervals)
-    pure_active = subtract_intervals(active_intervals, merged_sess)
-
-    # PERF-07: build the sorted timestamp list once, not per interval.
-    import bisect
-
-    ts_list = [ea[0] for ea in events_with_apps] if events_with_apps else []
-
-    for st, et in pure_active:
-        dur_sec = et - st
-        if dur_sec < 10:
-            continue
-        dur_min = round(dur_sec / 60.0, 1)
-
-        # PERF-07: bisect the pre-built sorted timestamp list to the window.
-        if ts_list:
-            lo = bisect.bisect_left(ts_list, st)
-            hi = bisect.bisect_right(ts_list, et)
-            interval_apps = [ea[1] for ea in events_with_apps[lo:hi] if ea[1]]
-        else:
-            interval_apps = []
-        top_app = "Computer"
-        if interval_apps:
-            from collections import Counter
-            top_app = Counter(interval_apps).most_common(1)[0][0]
-
-        items.append({
-            "type": "Work",
-            "category": "work",
-            "source": top_app,
-            "start_ts": st,
-            "end_ts": et,
-            "start": datetime.fromtimestamp(st).strftime("%H:%M:%S"),
-            "end": datetime.fromtimestamp(et).strftime("%H:%M:%S"),
-            "duration_min": dur_min,
-            "duration_formatted": format_duration_hm(dur_sec),
-            "note": f"Active work ({top_app})" if top_app != "Computer" else "Active computer work",
-            "reason": "Standard Work",
-        })
-
-    # 3. Inactive / Idle intervals between activities
-    all_starts = [it["start_ts"] for it in items]
-    all_ends = [it["end_ts"] for it in items]
-    if all_starts and all_ends:
-        day_first = min(all_starts)
-        day_last = max(all_ends)
-        busy_intervals = merge_intervals(active_intervals + merged_sess)
-        idle_intervals = subtract_intervals([(day_first, day_last)], busy_intervals)
-
-        for st, et in idle_intervals:
-            dur_sec = et - st
-            if dur_sec >= 60:  # Noticeable gaps >= 1 minute
-                dur_min = round(dur_sec / 60.0, 1)
-                items.append({
-                    "type": "Inactive",
-                    "category": "inactive",
-                    "source": "System",
-                    "start_ts": st,
-                    "end_ts": et,
-                    "start": datetime.fromtimestamp(st).strftime("%H:%M:%S"),
-                    "end": datetime.fromtimestamp(et).strftime("%H:%M:%S"),
-                    "duration_min": dur_min,
-                    "duration_formatted": format_duration_hm(dur_sec),
-                    "note": "Away from PC / Idle (خمول)",
-                    "reason": "No Activity Detected",
-                })
-
-    items.sort(key=lambda x: x["start_ts"])
-    return items
-
-
-# ---------------------------------------------------------------------------
-# HTML Dashboard Template Generator
-# ---------------------------------------------------------------------------
-
-def _build_single_day_data(
-    db: Database,
-    config: Config,
-    d: date,
-    history_14: list[dict[str, Any]] | None = None,
-    summary_only: bool = False,
-) -> dict[str, Any] | None:
-    """Compile metrics, sessions, apps, and timeline for a single day.
-
-    ``summary_only`` builds the cheap payload used for days outside the eager
-    window (P1-4): exact totals from ``daily_summary`` but no timeline, app or
-    project detail. It returns ``None`` when such a day has no summary row.
-    """
-    day_start_ts, day_end_ts = get_day_boundaries(d)
-    timeline_window: dict[str, Any] = {}
-
-    if summary_only:
-        summary = db.get_daily_summary(d)
-        if summary is None:
-            return None
-        from time_tracker.core.retention import metrics_from_summary
-
-        events: list[int] = []
-        events_with_apps: list[dict[str, Any]] = []
-        sessions: list[dict[str, Any]] = []
-        is_summarized = True
-        metrics = metrics_from_summary(config, d, summary)
-        app_usage: list[Any] = []
-    else:
-        events = db.get_input_events_between(day_start_ts, day_end_ts)
-        events_with_apps = db.get_input_events_with_apps(day_start_ts, day_end_ts)
-        sessions = db.get_sessions_between(day_start_ts, day_end_ts)
-        summary = db.get_daily_summary(d)
-        is_summarized = summary is not None
-
-        metrics = get_day_metrics(db, config, d, is_live=(d == date.today()))
-        app_usage = get_day_app_usage(db, config, d)
-
-    if is_summarized and not events:
-        # Raw events were purged by the retention policy: totals are still exact
-        # (daily_summary), but minute-by-minute timelines no longer exist.
-        hourly: list[dict[str, Any]] = []
-        status_blocks: list[dict[str, Any]] = []
-        app_blocks: list[dict[str, Any]] = []
-        activity_log: list[dict[str, Any]] = []
-    else:
-        win_start, win_end = _timeline_window(d, events, sessions, events_with_apps, config)
-        timeline_window = {
-            "start_ts": win_start,
-            "end_ts": win_end,
-            "start_label": datetime.fromtimestamp(win_start).strftime("%H:%M"),
-            "end_label": datetime.fromtimestamp(win_end).strftime("%H:%M"),
-        }
-        hourly = _get_hourly_breakdown(d, events, sessions, config)
-        status_blocks = _get_status_timeline_blocks(
-            d, events, sessions, config, window=(win_start, win_end)
-        )
-        app_blocks = _get_app_timeline_blocks(
-            events_with_apps, day_start_ts, day_end_ts, config.grace_period_seconds,
-            window=(win_start, win_end),
-        )
-        activity_log = _build_activity_and_sessions_log(d, events, sessions, events_with_apps, config)
-
-    # Clean sessions for table
-    formatted_sessions = []
-    for s in sessions:
-        st = int(s["start_ts"])
-        et = int(s["end_ts"]) if s.get("end_ts") is not None else None
-        st_dt = datetime.fromtimestamp(st).strftime("%H:%M:%S")
-        et_dt = datetime.fromtimestamp(et).strftime("%H:%M:%S") if et else "In Progress"
-        dur = round((et - st) / 60.0, 1) if et else 0.0
-        formatted_sessions.append({
-            "type": str(s.get("session_type", "")).capitalize(),
-            "source": str(s.get("source", "")).capitalize(),
-            "start": st_dt,
-            "end": et_dt,
-            "duration_min": dur,
-            "note": str(s.get("note") or ""),
-            "reason": str(s.get("reason") or ""),
-        })
-
-    # Color mapping for applications
-    app_palette = [
-        "#00bcd4", "#4caf50", "#ff9800", "#9c27b0", "#e91e63",
-        "#3f51b5", "#009688", "#ff5722", "#795548", "#607d8b"
-    ]
-    app_colors: dict[str, str] = {}
-    for idx, item in enumerate(app_usage):
-        app_colors[item.app_name] = app_palette[idx % len(app_palette)]
-
-    for b in app_blocks:
-        b["color"] = app_colors.get(b["app"], "#78909c")
-
+def _empty_day_payload(target_date: date) -> dict[str, Any]:
+    """Return an empty, non-authoritative placeholder day structure."""
+    date_str = target_date.strftime("%Y-%m-%d")
     return {
-        "date_str": d.strftime("%Y-%m-%d"),
-        "date_display": d.strftime("%A, %B %d, %Y"),
-        "day_name": metrics.day_name,
-        "has_activity": metrics.has_activity,
-        "worked_hours": metrics.worked_hours,
-        "worked_formatted": metrics.worked_formatted,
-        "overtime_hours": metrics.overtime_hours,
-        "overtime_formatted": metrics.overtime_formatted,
-        "meeting_hours": metrics.meeting_hours,
-        "meeting_formatted": metrics.meeting_formatted,
-        "unclassified_meeting_hours": metrics.unclassified_meeting_hours,
-        "unclassified_meeting_formatted": metrics.unclassified_meeting_formatted,
-        "break_hours": metrics.break_hours,
-        "break_formatted": metrics.break_formatted,
-        "first_activity": metrics.first_activity_formatted,
-        "last_activity": metrics.last_activity_formatted,
-        "total_events": len(events),
-        "app_usage": [asdict(item) for item in app_usage],
-        "app_colors": app_colors,
-        "hourly": hourly,
-        "status_blocks": status_blocks,
-        "app_blocks": app_blocks,
-        "timeline_window": timeline_window,
-        "history_14": history_14 or [],
-        "sessions": formatted_sessions,
-        "activity_log": activity_log,
-        "is_summarized": is_summarized,
-        "projects": [] if summary_only else project_breakdown(db, config, d, d),
+        "date_str": date_str,
+        "date_display": target_date.strftime("%A, %B %d, %Y"),
+        "day_name": target_date.strftime("%a"),
+        "has_activity": False,
+        "worked_hours": 0.0,
+        "worked_formatted": "0h 00m",
+        "overtime_hours": 0.0,
+        "overtime_formatted": "0h 00m",
+        "meeting_hours": 0.0,
+        "meeting_formatted": "0h 00m",
+        "unclassified_meeting_hours": 0.0,
+        "unclassified_meeting_formatted": "0h 00m",
+        "break_hours": 0.0,
+        "break_formatted": "0h 00m",
+        "remaining_hours": 0.0,
+        "remaining_formatted": "0h 00m",
+        "target_hours": 0.0,
+        "progress_pct": 0.0,
+        "first_activity": "-",
+        "last_activity": "-",
+        "total_events": 0,
+        "app_usage": [],
+        "app_colors": {},
+        "hourly": [
+            {
+                "hour": h,
+                "label": f"{h:02d}:00",
+                "worked_min": 0.0,
+                "meeting_min": 0.0,
+                "overtime_min": 0.0,
+                "break_min": 0.0,
+                "total_min": 0.0,
+            }
+            for h in range(24)
+        ],
+        "status_blocks": [],
+        "app_blocks": [],
+        "timeline_window": None,
+        "history_14": [],
+        "sessions": [],
+        "activity_log": [],
+        "is_summarized": False,
+        "projects": [],
+        "config": {},
     }
+
+
+def build_unavailable_dashboard_data(
+    target_date: date | None = None,
+    *,
+    status: str = "unavailable",
+    error_code: str = "official_dashboard_unavailable",
+    error_message: str = "TTS Server dashboard data is unavailable.",
+) -> dict[str, Any]:
+    """Build an explicit unavailable/error dashboard state without local DB fallback."""
+    d = target_date or date.today()
+    day = _empty_day_payload(d)
+    key = day["date_str"]
+    payload = dict(day)
+    payload["selected_date"] = key
+    payload["available_dates"] = [key]
+    payload["days"] = {key: day}
+    payload["comparison"] = {}
+    payload["time_zone_id"] = None
+    payload["status"] = status
+    payload["source"] = "none"
+    payload["is_stale"] = False
+    payload["fetched_at_utc"] = None
+    payload["error_code"] = error_code
+    payload["error_message"] = error_message
+    return payload
+
+
+def _normalize_server_dashboard_payload(
+    dto: TrackerClientDashboard,
+    *,
+    fetched_at_utc: str,
+) -> dict[str, Any]:
+    """Map a validated TrackerClientDashboard DTO into the unified Dashboard model."""
+    raw = copy.deepcopy(dto.payload)
+    selected_date = dto.selected_date
+    days = raw.get("days") if isinstance(raw.get("days"), dict) else {}
+    current_day = days.get(selected_date) if isinstance(days.get(selected_date), dict) else {}
+
+    parsed_selected = date.fromisoformat(selected_date)
+    fallback_shape = _empty_day_payload(parsed_selected)
+    for k, v in fallback_shape.items():
+        if k not in raw:
+            raw[k] = current_day.get(k, v) if current_day else v
+
+    raw["selected_date"] = selected_date
+    raw["available_dates"] = list(dto.available_dates) if dto.available_dates else sorted(days.keys(), reverse=True)
+    raw["days"] = days
+    raw["comparison"] = dto.comparison
+    raw["time_zone_id"] = dto.time_zone_id
+    raw["status"] = "ok"
+    raw["source"] = "tts-server"
+    raw["is_stale"] = False
+    raw["fetched_at_utc"] = fetched_at_utc
+    raw["error_code"] = None
+    raw["error_message"] = None
+    return raw
+
+
+@dataclass
+class _CachedDashboardSnapshot:
+    payload: dict[str, Any]
+    fetched_monotonic: float
+    fetched_at_utc: str
+
+
+class DashboardDataService:
+    """Server-driven Dashboard data service with explicit stale-cache handling.
+
+    Retrieves official dashboard metrics exclusively from the TTS Server
+    (``GET /api/Attendance/tracker/dashboard/client``). Never calculates or
+    reconstructs official metrics from the client's local SQLite database.
+    """
+
+    def __init__(
+        self,
+        api_client: TrackerApiClient | None = None,
+        *,
+        cache_ttl_seconds: float = 15.0,
+    ) -> None:
+        self._api_client = api_client
+        self.cache_ttl_seconds = float(cache_ttl_seconds)
+        self._cache: dict[str, _CachedDashboardSnapshot] = {}
+        self._cache_lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
+
+    @property
+    def api_client(self) -> TrackerApiClient | None:
+        return self._api_client
+
+    @api_client.setter
+    def api_client(self, value: TrackerApiClient | None) -> None:
+        with self._cache_lock:
+            if value is not self._api_client:
+                self._cache.clear()
+            self._api_client = value
+
+    def clear_cache(self) -> None:
+        with self._cache_lock:
+            self._cache.clear()
+
+    def get_dashboard_data(
+        self,
+        target_date: date | None = None,
+        *,
+        force_refresh: bool = False,
+        time_zone_id: str | None = None,
+    ) -> dict[str, Any]:
+        d = target_date or date.today()
+        key = d.isoformat()
+
+        client = self._api_client
+        if client is None:
+            return build_unavailable_dashboard_data(
+                d,
+                status="unauthenticated",
+                error_code="official_dashboard_unavailable",
+                error_message="TTS Server authentication is unavailable. Sign in to view dashboard metrics.",
+            )
+
+        now_mono = _time.monotonic()
+        if not force_refresh:
+            with self._cache_lock:
+                cached = self._cache.get(key)
+                if cached is not None and (now_mono - cached.fetched_monotonic) < self.cache_ttl_seconds:
+                    return copy.deepcopy(cached.payload)
+
+        with self._fetch_lock:
+            now_mono = _time.monotonic()
+            if not force_refresh:
+                with self._cache_lock:
+                    cached = self._cache.get(key)
+                    if cached is not None and (now_mono - cached.fetched_monotonic) < self.cache_ttl_seconds:
+                        return copy.deepcopy(cached.payload)
+
+            try:
+                raw_result = client.get_client_dashboard(
+                    target_date=d,
+                    time_zone_id=time_zone_id,
+                )
+                dto = (
+                    raw_result
+                    if isinstance(raw_result, TrackerClientDashboard)
+                    else parse_tracker_client_dashboard(raw_result)
+                )
+                fetched_at_utc = (
+                    datetime.now(timezone.utc)
+                    .isoformat(timespec="seconds")
+                    .replace("+00:00", "Z")
+                )
+                normalized = _normalize_server_dashboard_payload(
+                    dto,
+                    fetched_at_utc=fetched_at_utc,
+                )
+                with self._cache_lock:
+                    self._cache[key] = _CachedDashboardSnapshot(
+                        payload=copy.deepcopy(normalized),
+                        fetched_monotonic=_time.monotonic(),
+                        fetched_at_utc=fetched_at_utc,
+                    )
+                return normalized
+            except Exception as exc:
+                if isinstance(exc, TrackerReauthenticationRequired):
+                    status = "unauthenticated"
+                    code = "reauthentication_required"
+                elif isinstance(exc, TrackerApiError):
+                    status = "unauthenticated" if exc.status_code == 401 else "unavailable"
+                    code = exc.code
+                else:
+                    status = "unavailable"
+                    code = "official_dashboard_error"
+
+                logger.warning("TTS Server dashboard fetch failed (%s): %s", code, exc)
+
+                with self._cache_lock:
+                    cached = self._cache.get(key)
+                    if cached is not None and not isinstance(exc, TrackerReauthenticationRequired):
+                        stale_payload = copy.deepcopy(cached.payload)
+                        stale_payload["status"] = "stale"
+                        stale_payload["source"] = "tts-server-cache"
+                        stale_payload["is_stale"] = True
+                        stale_payload["error_code"] = code
+                        stale_payload["error_message"] = str(exc)
+                        return stale_payload
+
+                return build_unavailable_dashboard_data(
+                    d,
+                    status=status,
+                    error_code=code,
+                    error_message=str(exc),
+                )
 
 
 def build_dashboard_data(
-    db: Database,
-    config: Config,
+    db: Database | None = None,
+    config: Config | None = None,
     target_date: date | None = None,
+    *,
+    api_client: TrackerApiClient | None = None,
+    time_zone_id: str | None = None,
 ) -> dict[str, Any]:
-    """Compile all necessary data for the interactive visualization dashboard."""
-    d = target_date or date.today()
-    # Item 1c: older days are read from daily_summary, so make sure their rows
-    # exist (and are fresh) before the page is compiled.
-    try:
-        from time_tracker.core.retention import aggregate_missing_days
+    """Retrieve the Server-authoritative dashboard payload via DashboardDataService.
 
-        aggregate_missing_days(db, config)
-    except Exception as exc:
-        logger.warning("Could not refresh daily summaries for the dashboard: %s", exc)
-    history_14 = _get_past_14_days_summary(db, config, d)
-
-    # Collect distinct dates to make available in day filter
-    dates_to_compile: set[date] = {
-        datetime.strptime(item["date"], "%Y-%m-%d").date() for item in history_14
-    }
-    dates_to_compile.add(d)
-    dates_to_compile.add(date.today())
-
-    if hasattr(db, "get_recorded_dates"):
-        try:
-            # PERF-08: cap the number of historical days embedded in the payload;
-            # older days remain queryable via the API instead of bloating the HTML.
-            cutoff = date.today() - timedelta(days=90)
-            for d_str in db.get_recorded_dates():
-                try:
-                    dd = datetime.strptime(d_str, "%Y-%m-%d").date()
-                except (TypeError, ValueError):
-                    continue
-                if dd >= cutoff:
-                    dates_to_compile.add(dd)
-        except Exception as exc:
-            logger.warning("Could not retrieve recorded dates: %s", exc)
-
-    # P1-4: compile the last 14 days (plus the selected day) in full detail; older
-    # days come from daily_summary only, which keeps large histories fast.
-    eager_start = d - timedelta(days=13)
-    days_map: dict[str, Any] = {}
-    for item_d in sorted(dates_to_compile, reverse=True):
-        d_key = item_d.strftime("%Y-%m-%d")
-        if item_d >= eager_start:
-            days_map[d_key] = _build_single_day_data(db, config, item_d, history_14=history_14)
-            continue
-        summary_day = _build_single_day_data(
-            db, config, item_d, history_14=history_14, summary_only=True
-        )
-        if summary_day is not None:
-            days_map[d_key] = summary_day
-
-    target_key = d.strftime("%Y-%m-%d")
-    current_day = days_map.get(target_key) or _build_single_day_data(db, config, d, history_14=history_14)
-
-    payload = dict(current_day)
-    payload["selected_date"] = target_key
-    payload["available_dates"] = sorted(days_map.keys(), reverse=True)
-    payload["days"] = days_map
-    # Week / month / year totals compared with the previous period (uses
-    # daily_summary for dates older than the retention window).
-    payload["comparison"] = build_comparison(db, config, today=d, is_live=True)
-    return payload
+    ``db`` and ``config`` are accepted for call-site compatibility only and are
+    never used to compute or reconstruct official dashboard metrics.
+    """
+    _ = (db, config)
+    return DashboardDataService(api_client).get_dashboard_data(
+        target_date=target_date,
+        force_refresh=True,
+        time_zone_id=time_zone_id,
+    )
 
 
 def generate_dashboard_html(
@@ -1288,7 +940,7 @@ def generate_dashboard_html(
       <div class="logo-badge">⏱</div>
       <div class="title-group">
         <h1>BUSSMA_TTS — Time Tracking System</h1>
-        <p>by Bussma • <a href="https://www.bussma.com" target="_blank" style="color: #38bdf8; text-decoration: none;">www.bussma.com</a> • Local Dashboard, plus separate Official TTS Server view</p>
+        <p>by Bussma • <a href="https://www.bussma.com" target="_blank" style="color: #38bdf8; text-decoration: none;">www.bussma.com</a> • Official TTS Server Dashboard (Authoritative)</p>
       </div>
     </div>
 
@@ -1302,15 +954,17 @@ def generate_dashboard_html(
         <button class="btn btn-today" id="today-btn" title="Jump to Today">Today / اليوم</button>
       </div>
       <div class="current-date-badge" id="date-display">{data['date_display']}</div>
-      <button id="live-refresh-btn" class="btn btn-primary" title="تحديث لحظي بدون إعادة تحميل الصفحة / Live Instant Refresh">🔄 Refresh</button>
-      <span id="live-status-badge" style="font-size: 11px; color: #4ade80; background: rgba(34, 197, 94, 0.15); border: 1px solid rgba(34, 197, 94, 0.4); padding: 5px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">● Live Sync</span>
+      <button id="live-refresh-btn" class="btn btn-primary" title="تحديث من خادم TTS / Refresh from TTS Server">🔄 Refresh</button>
+      <span id="live-status-badge" style="font-size: 11px; color: #4ade80; background: rgba(34, 197, 94, 0.15); border: 1px solid rgba(34, 197, 94, 0.4); padding: 5px 10px; border-radius: 12px; display: inline-flex; align-items: center; gap: 4px;">● TTS Server</span>
     </div>
   </header>
 
+  <div id="server-status-banner" style="display:none; margin-bottom: 16px; padding: 12px 16px; border-radius: 10px; font-size: 13px; border: 1px solid rgba(245, 158, 11, 0.45); background: rgba(245, 158, 11, 0.12); color: #fde68a;"></div>
+
   <!-- View Switcher Tabs -->
   <div class="view-tabs">
-    <button class="tab-btn active" id="tab-summary-btn" data-view="summary">📊 Local Activity Summary</button>
-    <button class="tab-btn" id="tab-timeline-btn" data-view="timeline">⏱ Local Work-Window Timeline</button>
+    <button class="tab-btn active" id="tab-summary-btn" data-view="summary">📊 Summary Dashboard</button>
+    <button class="tab-btn" id="tab-timeline-btn" data-view="timeline">⏱ Work-Window Timeline</button>
     <button class="tab-btn" id="tab-official-btn" data-view="official">🏛 Official TTS Server</button>
   </div>
 
@@ -1318,7 +972,7 @@ def generate_dashboard_html(
   <div class="history-card">
     <div class="history-header">
       <span>14-Day Activity Trend</span>
-      <span id="history-scope-sub">Attendance-bounded local activity</span>
+      <span id="history-scope-sub">Authoritative TTS Server totals</span>
     </div>
     <div class="history-bars" id="history-bars-container"></div>
   </div>
@@ -1328,22 +982,22 @@ def generate_dashboard_html(
     <div class="kpi-card kpi-worked">
       <div class="kpi-title">Worked Time</div>
       <div class="kpi-val" id="kpi-val-worked">{data['worked_formatted']}</div>
-      <div class="kpi-sub" id="kpi-sub-worked">Locally captured while clocked in</div>
+      <div class="kpi-sub" id="kpi-sub-worked">Authoritative TTS Server total</div>
     </div>
     <div class="kpi-card kpi-ot">
       <div class="kpi-title">Overtime</div>
       <div class="kpi-val" id="kpi-val-ot">{data['overtime_formatted']}</div>
-      <div class="kpi-sub">Explicitly recorded locally</div>
+      <div class="kpi-sub" id="kpi-sub-ot">Approved by TTS Server</div>
     </div>
     <div class="kpi-card kpi-meeting">
       <div class="kpi-title">Meetings (in Worked)</div>
       <div class="kpi-val" id="kpi-val-meeting">{data['meeting_formatted']}</div>
-      <div class="kpi-sub">Included in Worked / ضمن العمل</div>
+      <div class="kpi-sub" id="kpi-sub-meeting">Confirmed meetings (included in Worked)</div>
     </div>
     <div class="kpi-card kpi-break">
       <div class="kpi-title">Break / Idle</div>
       <div class="kpi-val" id="kpi-val-break">{data['break_formatted']}</div>
-      <div class="kpi-sub">Gaps & recorded breaks</div>
+      <div class="kpi-sub" id="kpi-sub-break">Server-calculated breaks & gaps</div>
     </div>
   </div>
 
@@ -1482,7 +1136,7 @@ def generate_dashboard_html(
 const ROOT_DATA = {data_json};
 const SERVER_PORT = {server_port_js};
 const SERVER_TOKEN = "{server_token_js}";
-const DAYS = ROOT_DATA.days || {{}};
+let DAYS = ROOT_DATA.days || {{}};
 let ACTIVE_DATE = ROOT_DATA.selected_date || ROOT_DATA.date_str;
 let CURRENT_DATA = DAYS[ACTIVE_DATE] || ROOT_DATA;
 
@@ -1879,39 +1533,95 @@ function initDateControls() {{
   dropdown.value = ACTIVE_DATE;
 }}
 
-function selectDay(dateStr) {{
-  if (!dateStr) return;
-  ACTIVE_DATE = dateStr;
-  CURRENT_DATA = DAYS[dateStr] || getEmptyDay(dateStr);
+function updateServerStatusBanner(rootData) {{
+  const banner = document.getElementById("server-status-banner");
+  const badge = document.getElementById("live-status-badge");
+  const status = (rootData && rootData.status) || "ok";
+  const errMsg = (rootData && rootData.error_message) || "";
+  const fetchedAt = (rootData && rootData.fetched_at_utc) ? new Date(rootData.fetched_at_utc).toLocaleTimeString() : "";
 
+  if (banner) {{
+    if (status === "stale") {{
+      banner.style.display = "block";
+      banner.style.borderColor = "rgba(245, 158, 11, 0.45)";
+      banner.style.background = "rgba(245, 158, 11, 0.12)";
+      banner.style.color = "#fde68a";
+      banner.textContent = `⚠ Showing cached (stale) TTS Server data${{fetchedAt ? " from " + fetchedAt : ""}}. Server refresh failed: ${{errMsg || "Server unavailable"}}`;
+    }} else if (status === "unavailable" || status === "unauthenticated") {{
+      banner.style.display = "block";
+      banner.style.borderColor = "rgba(239, 68, 68, 0.45)";
+      banner.style.background = "rgba(239, 68, 68, 0.12)";
+      banner.style.color = "#fecaca";
+      banner.textContent = `✕ Official TTS Server data unavailable: ${{errMsg || "Sign in or retry when connected."}}`;
+    }} else {{
+      banner.style.display = "none";
+      banner.textContent = "";
+    }}
+  }}
+
+  if (badge) {{
+    if (status === "ok") {{
+      badge.textContent = fetchedAt ? `● TTS Server (${{fetchedAt}})` : "● TTS Server";
+      badge.style.color = "#4ade80";
+      badge.style.borderColor = "rgba(34, 197, 94, 0.4)";
+      badge.style.background = "rgba(34, 197, 94, 0.15)";
+    }} else if (status === "stale") {{
+      badge.textContent = fetchedAt ? `⚠ Stale Cache (${{fetchedAt}})` : "⚠ Stale Cache";
+      badge.style.color = "#fbbf24";
+      badge.style.borderColor = "rgba(245, 158, 11, 0.4)";
+      badge.style.background = "rgba(245, 158, 11, 0.15)";
+    }} else {{
+      badge.textContent = "○ Server Unavailable";
+      badge.style.color = "#f87171";
+      badge.style.borderColor = "rgba(239, 68, 68, 0.4)";
+      badge.style.background = "rgba(239, 68, 68, 0.15)";
+    }}
+  }}
+}}
+
+function updateWorkedKpiSub() {{
+  const sub = document.getElementById("kpi-sub-worked");
+  if (!sub) return;
+  const targetH = Number(CURRENT_DATA.target_hours || 0);
+  const pct = CURRENT_DATA.progress_pct;
+  const rem = CURRENT_DATA.remaining_formatted;
+  if (targetH > 0 && pct !== undefined && pct !== null) {{
+    sub.textContent = `Target: ${{targetH}}h • ${{pct}}% • Remaining: ${{rem || '0h 00m'}}`;
+  }} else {{
+    sub.textContent = "Authoritative TTS Server total";
+  }}
+}}
+
+function renderSelectedDay() {{
   const picker = document.getElementById("date-picker-input");
-  if (picker) picker.value = dateStr;
+  if (picker) picker.value = ACTIVE_DATE;
 
   const dropdown = document.getElementById("date-dropdown");
   if (dropdown) {{
-    if (![...dropdown.options].some(o => o.value === dateStr)) {{
+    if (![...dropdown.options].some(o => o.value === ACTIVE_DATE)) {{
       const opt = document.createElement("option");
-      opt.value = dateStr;
-      opt.innerText = dateStr;
+      opt.value = ACTIVE_DATE;
+      opt.innerText = ACTIVE_DATE;
       dropdown.prepend(opt);
     }}
-    dropdown.value = dateStr;
+    dropdown.value = ACTIVE_DATE;
   }}
 
   const dateDisp = document.getElementById("date-display");
-  if (dateDisp) dateDisp.innerText = CURRENT_DATA.date_display;
+  if (dateDisp) dateDisp.innerText = CURRENT_DATA.date_display || ACTIVE_DATE;
 
   const kWorked = document.getElementById("kpi-val-worked");
-  if (kWorked) kWorked.innerText = CURRENT_DATA.worked_formatted;
+  if (kWorked) kWorked.innerText = CURRENT_DATA.worked_formatted || "0h 00m";
+  updateWorkedKpiSub();
 
   const kOt = document.getElementById("kpi-val-ot");
-  if (kOt) kOt.innerText = CURRENT_DATA.overtime_formatted;
+  if (kOt) kOt.innerText = CURRENT_DATA.overtime_formatted || "0h 00m";
 
   const kMeeting = document.getElementById("kpi-val-meeting");
-  if (kMeeting) kMeeting.innerText = CURRENT_DATA.meeting_formatted;
+  if (kMeeting) kMeeting.innerText = CURRENT_DATA.meeting_formatted || "0h 00m";
 
   const kBreak = document.getElementById("kpi-val-break");
-  if (kBreak) kBreak.innerText = CURRENT_DATA.break_formatted;
+  if (kBreak) kBreak.innerText = CURRENT_DATA.break_formatted || "0h 00m";
 
   const appsCount = document.getElementById("apps-active-count");
   if (appsCount) appsCount.innerText = `${{(CURRENT_DATA.app_usage || []).length}} apps active`;
@@ -1922,6 +1632,17 @@ function selectDay(dateStr) {{
   renderSessions();
   renderTimeline();
   renderProjects();
+}}
+
+function selectDay(dateStr) {{
+  if (!dateStr) return;
+  ACTIVE_DATE = dateStr;
+  const hasDay = Boolean(DAYS[dateStr]);
+  CURRENT_DATA = DAYS[dateStr] || getEmptyDay(dateStr);
+  renderSelectedDay();
+  if (!hasDay && (SERVER_PORT || location.port)) {{
+    fetchLiveDashboardData(false);
+  }}
 }}
 
 function onDateInputChange(val) {{
@@ -2129,7 +1850,7 @@ async function fetchOfficialDashboardData(showLoading = false) {{
   }}
 }}
 
-// Live Dashboard Asynchronous Synchronization (Proposal 2)
+// Live Dashboard Asynchronous Synchronization with TTS Server
 async function fetchLiveDashboardData(userTriggered = false) {{
   const btn = document.getElementById("live-refresh-btn");
   const badge = document.getElementById("live-status-badge");
@@ -2149,38 +1870,37 @@ async function fetchLiveDashboardData(userTriggered = false) {{
   try {{
     const host = location.hostname || "127.0.0.1";
     const proto = location.protocol.startsWith("http") ? location.protocol : "http:";
-    const url = `${{proto}}//${{host}}:${{port}}/api/data?date=${{encodeURIComponent(ACTIVE_DATE)}}`;
+    const refreshParam = userTriggered ? "&refresh=1" : "";
+    const url = `${{proto}}//${{host}}:${{port}}/api/data?date=${{encodeURIComponent(ACTIVE_DATE)}}${{refreshParam}}`;
     const resp = await fetch(url, {{ headers: {{ "Authorization": `Bearer ${{token}}` }} }});
     lastStatus = resp.status;
-    if (!resp.ok) throw new Error("HTTP " + resp.status);
     const json = await resp.json();
-    if (json && json.success && json.data) {{
+    if (json && json.data) {{
       const freshRoot = json.data;
       Object.assign(ROOT_DATA, freshRoot);
-      const freshDays = freshRoot.days || {{}};
-      for (const k in freshDays) {{
-        DAYS[k] = freshDays[k];
-      }}
+      // Replace the snapshot completely so totals are never accumulated or merged across refreshes.
+      DAYS = freshRoot.days || {{}};
       if (DAYS[ACTIVE_DATE]) {{
         CURRENT_DATA = DAYS[ACTIVE_DATE];
       }} else if (ACTIVE_DATE === freshRoot.selected_date) {{
         CURRENT_DATA = freshRoot;
+      }} else {{
+        CURRENT_DATA = getEmptyDay(ACTIVE_DATE);
       }}
-      renderDay();
+      initDateControls();
+      renderSelectedDay();
       renderComparison();
-      if (badge) {{
-        const timeStr = new Date().toLocaleTimeString();
-        badge.textContent = `● Live (${{timeStr}})`;
-        badge.style.color = "#4ade80";
-      }}
+      updateServerStatusBanner(freshRoot);
+    }} else if (!resp.ok) {{
+      throw new Error((json && (json.message || json.error)) || ("HTTP " + resp.status));
     }}
   }} catch (err) {{
     console.warn("Live sync error:", err);
     if (badge) {{
       badge.textContent = lastStatus === 401
         ? "○ Session expired — reopen the dashboard from the tray"
-        : "○ Offline";
-      badge.style.color = "#f59e0b";
+        : "○ Server Unavailable";
+      badge.style.color = "#f87171";
     }}
   }} finally {{
     if (btn) btn.textContent = "🔄 Refresh";
@@ -2227,8 +1947,9 @@ function bindInlineHandlers() {{
 // Initialize all controls and views
 bindInlineHandlers();
 initDateControls();
-selectDay(ACTIVE_DATE);
+renderSelectedDay();
 renderComparison();
+updateServerStatusBanner(ROOT_DATA);
 </script>
 </body>
 </html>
@@ -2288,7 +2009,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
             try:
                 date_str = params.get("date", [None])[0]
                 target_d = date.fromisoformat(date_str) if date_str else date.today()
-                data = build_dashboard_data(srv.db, srv.config, target_date=target_d)
+                data = srv.dashboard_service.get_dashboard_data(target_date=target_d)
                 html_str = generate_dashboard_html(data, server_port=srv.port, server_token=srv.token)
                 html_bytes = html_str.encode("utf-8")
                 self.send_response(200)
@@ -2371,18 +2092,23 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
             try:
                 date_str = params.get("date", [None])[0]
                 target_d = date.fromisoformat(date_str) if date_str else date.today()
-                cache_key = target_d.isoformat()
-                now = datetime.now().timestamp()
-                # PERF-01: serve a short-lived cached payload to avoid rebuilding
-                # the whole dataset on every poll.
-                cache = getattr(srv, "_data_cache", None)
-                if cache is not None and cache.get("key") == cache_key and (now - cache.get("ts", 0)) < 15.0:
-                    body = cache["body"]
-                else:
-                    data = build_dashboard_data(srv.db, srv.config, target_date=target_d)
-                    body = json.dumps({"success": True, "data": data}).encode("utf-8")
-                    srv._data_cache = {"key": cache_key, "ts": now, "body": body}
-                self.send_response(200)
+                force_refresh = params.get("refresh", ["0"])[0] in ("1", "true", "yes")
+                data = srv.dashboard_service.get_dashboard_data(
+                    target_date=target_d,
+                    force_refresh=force_refresh,
+                )
+                dash_status = data.get("status", "ok")
+                is_available = dash_status in ("ok", "stale")
+                http_status = 200 if is_available else (401 if dash_status == "unauthenticated" else 503)
+                payload = {
+                    "success": is_available,
+                    "data": data,
+                }
+                if not is_available:
+                    payload["error"] = data.get("error_code") or "official_dashboard_unavailable"
+                    payload["message"] = data.get("error_message") or "TTS Server dashboard data is unavailable."
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                self.send_response(http_status)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
@@ -2391,7 +2117,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
             except Exception as exc:
                 logger.error("Error retrieving live dashboard data: %s", exc, exc_info=True)
-                body = json.dumps({"success": False, "error": str(exc)}).encode("utf-8")
+                body = json.dumps({"success": False, "error": "official_dashboard_error", "message": str(exc)}).encode("utf-8")
                 self.send_response(500)
                 self.send_header("Content-Type", "application/json; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
@@ -2414,14 +2140,15 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
 class DashboardServer:
     def __init__(
         self,
-        db: Database,
-        config: Config,
+        db: Database | None,
+        config: Config | None,
         port: int = 0,
         api_client: TrackerApiClient | None = None,
     ) -> None:
         self.db = db
         self.config = config
-        self.api_client = api_client
+        self._api_client = api_client
+        self.dashboard_service = DashboardDataService(api_client)
         self.token = secrets.token_hex(16)
         self._httpd = socketserver.TCPServer(("127.0.0.1", port), _DashboardHttpHandler)
         self._httpd.dashboard_instance = self  # type: ignore
@@ -2429,6 +2156,15 @@ class DashboardServer:
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="DashboardServerThread", daemon=True)
         self._thread.start()
         logger.info("DashboardServer listening on http://127.0.0.1:%d", self.port)
+
+    @property
+    def api_client(self) -> TrackerApiClient | None:
+        return self._api_client
+
+    @api_client.setter
+    def api_client(self, value: TrackerApiClient | None) -> None:
+        self._api_client = value
+        self.dashboard_service.api_client = value
 
     def get_url(self, target_date: date | None = None) -> str:
         d_param = f"&date={target_date.isoformat()}" if target_date else ""
@@ -2474,21 +2210,24 @@ def stop_dashboard_server() -> None:
 
 
 def open_dashboard(
-    db: Database,
-    config: Config,
+    db: Database | None,
+    config: Config | None,
     target_date: date | None = None,
     open_browser: bool = True,
     api_client: TrackerApiClient | None = None,
 ) -> Path:
-    """Compile and open the visual dashboard in the default web browser."""
-    data = build_dashboard_data(db, config, target_date=target_date)
-
+    """Fetch Server-authoritative dashboard data and open the visual dashboard."""
     server: DashboardServer | None = None
     if getattr(config, "enable_dashboard_server", True):
         try:
             server = get_or_start_dashboard_server(db, config, api_client=api_client)
         except Exception as exc:
             logger.warning("Could not start DashboardServer (%s); fallback to static file.", exc)
+
+    if server is not None:
+        data = server.dashboard_service.get_dashboard_data(target_date=target_date, force_refresh=True)
+    else:
+        data = DashboardDataService(api_client).get_dashboard_data(target_date=target_date, force_refresh=True)
 
     server_port = server.port if server else None
     server_token = server.token if server else None

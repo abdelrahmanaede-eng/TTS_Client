@@ -20,7 +20,6 @@ from unittest import mock
 import time_tracker.ui.dialogs as dialogs
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
-from time_tracker.reporting.reporter import _build_official_pdf_html, export_pdf_report, find_headless_browser
 from time_tracker.core.tracker import (
     ActivityTracker,
     get_active_application_name,
@@ -120,7 +119,25 @@ class TestProposal2DashboardServerAndApi(unittest.TestCase):
 
     def test_dashboard_server_lifecycle_and_endpoints(self) -> None:
         """DashboardServer binds to 127.0.0.1 on an ephemeral port with token auth."""
-        server = get_or_start_dashboard_server(self.db, self.config)
+        class FakeApi:
+            def get_client_dashboard(self, target_date=None, time_zone_id=None):
+                d_str = (target_date or date.today()).isoformat()
+                return {
+                    "selected_date": d_str,
+                    "available_dates": [d_str],
+                    "days": {
+                        d_str: {
+                            "date_str": d_str,
+                            "worked_hours": 2.0,
+                            "worked_formatted": "2h 00m",
+                            "history_14": [{"date": d_str, "day_name": "Mon", "worked_hours": 2.0, "overtime_hours": 0.0}],
+                        }
+                    },
+                    "comparison": {},
+                    "time_zone_id": "UTC",
+                }
+
+        server = get_or_start_dashboard_server(self.db, self.config, api_client=FakeApi())
         self.assertGreater(server.port, 0)
         self.assertTrue(len(server.token) >= 16)
 
@@ -133,13 +150,14 @@ class TestProposal2DashboardServerAndApi(unittest.TestCase):
         ping_data = json.loads(req_ping.read().decode("utf-8"))
         self.assertEqual(ping_data.get("status"), "ok")
 
-        # 2. Data endpoint with valid token
+        # 2. Data endpoint with valid token and mocked Server API
         req_data = urllib.request.urlopen(f"http://127.0.0.1:{server.port}/api/data?token={server.token}")
         self.assertEqual(req_data.status, 200)
         body = json.loads(req_data.read().decode("utf-8"))
         self.assertTrue(body.get("success"))
         self.assertIn("data", body)
         self.assertIn("history_14", body["data"])
+        self.assertEqual(body["data"]["source"], "tts-server")
 
         # 3. Request without token must be rejected with 401 Unauthorized
         try:
@@ -158,72 +176,6 @@ class TestProposal2DashboardServerAndApi(unittest.TestCase):
         self.assertIn("fetchLiveDashboardData", html)
         self.assertIn("live-refresh-btn", html)
         self.assertIn("live-status-badge", html)
-
-
-class TestProposal3PDFExport(unittest.TestCase):
-    """Proposal 3: Official HR Timesheet PDF Export with Bussma Seal."""
-
-    def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
-        self.db = Database(Path(self.tmp.name) / "test.db")
-        self.config = Config()
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
-
-    def test_headless_browser_discovery(self) -> None:
-        """find_headless_browser discovers msedge or chrome on Windows."""
-        browser = find_headless_browser()
-        self.assertIsNotNone(browser)
-        self.assertTrue(Path(browser).exists())
-
-    def test_build_official_pdf_html(self) -> None:
-        """_build_official_pdf_html builds bilingual report with seal and approval blocks."""
-        today = date.today()
-        start_d = today.replace(day=1)
-        end_d = today
-        totals = {"worked": 160.0, "overtime": 10.0, "meeting": 15.0, "break": 5.0}
-        rows = [
-            [today.isoformat(), "Sun", "09:30", "17:30", 8.0, 1.0, 0.5, 0.0, 0.0]
-        ]
-        html = _build_official_pdf_html(
-            logo_base64="",
-            start_date=start_d,
-            end_date=end_d,
-            report_uid="BSS-TEST-001",
-            now_str="2026-11-15 12:00",
-            employee_name="Ahmed Ali",
-            totals=totals,
-            rows=rows,
-            projects=[{"name": "Client Portal", "worked_hours": 20.0, "sessions": 5, "percentage": 12.5}],
-        )
-
-        self.assertIn("BUSSMA", html)
-        self.assertIn("Ahmed Ali", html)
-        self.assertIn("مؤسسة بصمة", html)
-        self.assertIn("official-seal", html)
-        self.assertIn("approval-section", html)
-        self.assertIn("Client Portal", html)
-
-    def test_export_pdf_report_generates_file(self) -> None:
-        """export_pdf_report creates a valid non-empty PDF file."""
-        today = date.today()
-        # Seed an input event
-        ts = int(time.time())
-        self.db.record_input_event(ts, app_name="Code.exe")
-
-        out_path = export_pdf_report(
-            self.db,
-            self.config,
-            start_date=today,
-            end_date=today,
-            output_dir=Path(self.tmp.name),
-            open_folder=False,
-        )
-
-        self.assertTrue(out_path.exists())
-        self.assertGreater(out_path.stat().st_size, 0)
-        self.assertIn(out_path.suffix, [".pdf", ".html"])
 
 
 class TestProposal5TkinterFallbacksAndLogging(unittest.TestCase):

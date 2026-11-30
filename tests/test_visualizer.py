@@ -1,15 +1,178 @@
-"""Unit tests for TimeTracker visual dashboard generator."""
+"""Unit tests for the Server-driven TimeTracker visual dashboard."""
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
+import urllib.error
+import urllib.request
 from datetime import date, datetime, time
 from pathlib import Path
+from typing import Any
 
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
-from time_tracker.reporting.visualizer import build_dashboard_data, generate_dashboard_html, open_dashboard
+from time_tracker.reporting.visualizer import (
+    DashboardDataService,
+    DashboardServer,
+    build_dashboard_data,
+    generate_dashboard_html,
+    open_dashboard,
+    stop_dashboard_server,
+)
+from time_tracker.system.tts_api import TrackerApiError, TrackerReauthenticationRequired
+
+
+def _sample_server_payload(
+    d: date,
+    *,
+    worked_hours: float = 5.5,
+    worked_formatted: str = "5h 30m",
+    target_hours: float = 8.0,
+    progress_pct: float = 68.75,
+    remaining_hours: float = 2.5,
+    remaining_formatted: str = "2h 30m",
+    extra_days: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    d_str = d.isoformat()
+    day_payload = {
+        "date_str": d_str,
+        "date_display": "Monday, November 09, 2026",
+        "day_name": "Mon",
+        "has_activity": True,
+        "worked_hours": worked_hours,
+        "worked_formatted": worked_formatted,
+        "overtime_hours": 1.0,
+        "overtime_formatted": "1h 00m",
+        "meeting_hours": 0.5,
+        "meeting_formatted": "0h 30m",
+        "unclassified_meeting_hours": 0.0,
+        "unclassified_meeting_formatted": "0h 00m",
+        "break_hours": 0.25,
+        "break_formatted": "0h 15m",
+        "remaining_hours": remaining_hours,
+        "remaining_formatted": remaining_formatted,
+        "target_hours": target_hours,
+        "progress_pct": progress_pct,
+        "first_activity": "09:00:00",
+        "last_activity": "15:30:00",
+        "total_events": 120,
+        "app_usage": [
+            {
+                "app_name": "Code.exe",
+                "active_seconds": 14400,
+                "active_hours": 4.0,
+                "formatted": "4h 00m",
+                "percentage": 72.7,
+            }
+        ],
+        "app_colors": {"Code.exe": "#00bcd4"},
+        "hourly": [
+            {
+                "hour": h,
+                "label": f"{h:02d}:00",
+                "worked_min": 60.0 if h == 9 else 0.0,
+                "meeting_min": 30.0 if h == 11 else 0.0,
+                "overtime_min": 0.0,
+                "break_min": 0.0,
+                "total_min": 60.0 if h == 9 else 0.0,
+            }
+            for h in range(24)
+        ],
+        "status_blocks": [
+            {
+                "type": "worked",
+                "label": "Worked",
+                "start_time": "09:00",
+                "end_time": "10:00",
+                "duration_sec": 3600,
+                "start_pct": 10.0,
+                "width_pct": 25.0,
+            }
+        ],
+        "app_blocks": [
+            {
+                "app": "Code.exe",
+                "start_time": "09:00",
+                "end_time": "10:00",
+                "duration_sec": 3600,
+                "start_pct": 10.0,
+                "width_pct": 25.0,
+                "color": "#00bcd4",
+            }
+        ],
+        "timeline_window": {
+            "start_ts": 1762678800,
+            "end_ts": 1762704000,
+            "start_label": "09:00",
+            "end_label": "16:00",
+        },
+        "history_14": [
+            {
+                "date": d_str,
+                "day_name": "Mon",
+                "worked_hours": worked_hours,
+                "overtime_hours": 1.0,
+            }
+        ],
+        "sessions": [
+            {
+                "type": "Meeting",
+                "source": "Desktop",
+                "start": "11:00:00",
+                "end": "11:30:00",
+                "duration_min": 30.0,
+                "note": "Daily Sync",
+                "reason": "Standup",
+                "claim_status": "confirmed",
+                "counted": True,
+            }
+        ],
+        "activity_log": [],
+        "is_summarized": False,
+        "projects": [
+            {
+                "project_id": 42,
+                "name": "ERP Core",
+                "worked_sec": 19800,
+                "worked_formatted": "5h 30m",
+                "percentage": 100.0,
+            }
+        ],
+        "config": {"daily_target": target_hours},
+    }
+    days = {d_str: day_payload}
+    if extra_days:
+        days.update(extra_days)
+    return {
+        "selected_date": d_str,
+        "available_dates": sorted(days.keys(), reverse=True),
+        "days": days,
+        "comparison": {
+            "week": {
+                "current": {"worked_formatted": "22h 00m", "start": "2026-11-08", "end": "2026-11-14"},
+                "previous": {"worked_formatted": "20h 00m", "start": "2026-11-01", "end": "2026-11-07"},
+                "delta": {"worked_pct": 10.0},
+                "top_app": "Code.exe",
+                "previous_top_app": "chrome.exe",
+            }
+        },
+        "time_zone_id": "Africa/Cairo",
+    }
+
+
+class _MockDashboardApi:
+    def __init__(self, payloads: list[dict[str, Any] | Exception]) -> None:
+        self._payloads = list(payloads)
+        self.calls: list[tuple[date | None, str | None]] = []
+
+    def get_client_dashboard(self, target_date: date | None = None, time_zone_id: str | None = None) -> dict[str, Any]:
+        self.calls.append((target_date, time_zone_id))
+        item = self._payloads.pop(0) if len(self._payloads) > 1 else self._payloads[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
 
 
 class TestVisualizer(unittest.TestCase):
@@ -20,64 +183,161 @@ class TestVisualizer(unittest.TestCase):
         self.config = Config()
 
     def tearDown(self):
+        stop_dashboard_server()
         self.tmp.cleanup()
 
-    def test_build_dashboard_data_structure(self):
-        d = date(2026, 11, 9)  # Monday
+    def test_server_values_win_without_local_recalculation(self):
+        d = date(2026, 11, 9)
         base_ts = int(datetime.combine(d, time(10, 0)).timestamp())
+        # Seed local DB with conflicting events/sessions that must be ignored.
+        self.db.record_input_events_batch([(base_ts, "notepad.exe"), (base_ts + 60, "notepad.exe")])
+        self.db.add_past_session("meeting", base_ts + 300, base_ts + 600, note="Local Only")
 
-        # Insert some events with apps
-        self.db.record_input_events_batch([
-            (base_ts, "chrome.exe"),
-            (base_ts + 60, "chrome.exe"),
-            (base_ts + 120, "Code.exe"),
-            (base_ts + 180, "Code.exe"),
-        ])
+        api = _MockDashboardApi([_sample_server_payload(d, worked_hours=7.25, worked_formatted="7h 15m")])
+        data = build_dashboard_data(self.db, self.config, target_date=d, api_client=api)
 
-        # Insert a meeting session
-        self.db.add_past_session("meeting", base_ts + 300, base_ts + 600, note="Daily Sync")
-
-        data = build_dashboard_data(self.db, self.config, target_date=d)
-
-        # Check required fields
-        self.assertIn("date_str", data)
-        self.assertIn("worked_hours", data)
-        self.assertIn("hourly", data)
-        self.assertEqual(len(data["hourly"]), 24)
-        self.assertIn("status_blocks", data)
-        self.assertIn("app_blocks", data)
-        self.assertIn("history_14", data)
-        self.assertEqual(len(data["history_14"]), 14)
-        self.assertIn("app_usage", data)
-        self.assertIn("sessions", data)
-        self.assertIn("days", data)
-        self.assertIn("available_dates", data)
-        self.assertIn(d.strftime("%Y-%m-%d"), data["days"])
-
-        # Check meeting session exists in sessions
-        self.assertEqual(len(data["sessions"]), 1)
-        self.assertEqual(data["sessions"][0]["type"], "Meeting")
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["source"], "tts-server")
+        self.assertFalse(data["is_stale"])
+        self.assertEqual(data["worked_hours"], 7.25)
+        self.assertEqual(data["worked_formatted"], "7h 15m")
+        self.assertEqual(data["target_hours"], 8.0)
+        self.assertEqual(data["progress_pct"], 68.75)
+        self.assertEqual(data["remaining_formatted"], "2h 30m")
+        self.assertEqual(data["projects"][0]["name"], "ERP Core")
+        self.assertEqual(data["comparison"]["week"]["current"]["worked_formatted"], "22h 00m")
         self.assertEqual(data["sessions"][0]["note"], "Daily Sync")
 
-        # Check timeline blocks have percentages
-        for b in data["status_blocks"]:
-            self.assertIn("start_pct", b)
-            self.assertIn("width_pct", b)
-            self.assertGreaterEqual(b["start_pct"], 0.0)
-            self.assertLessEqual(b["start_pct"], 100.0)
+    def test_no_local_fallback_when_server_unavailable(self):
+        d = date(2026, 11, 9)
+        base_ts = int(datetime.combine(d, time(10, 0)).timestamp())
+        # Even with local DB activity, unavailable server must never fall back to local numbers.
+        self.db.record_input_events_batch([(base_ts, "chrome.exe"), (base_ts + 60, "chrome.exe")])
+        self.db.add_past_session("meeting", base_ts + 300, base_ts + 600, note="Local Meeting")
 
-        for b in data["app_blocks"]:
-            self.assertIn("start_pct", b)
-            self.assertIn("width_pct", b)
-            self.assertIn("color", b)
+        api = _MockDashboardApi([TrackerApiError(None, "network_error", "Connection refused")])
+        data = build_dashboard_data(self.db, self.config, target_date=d, api_client=api)
+
+        self.assertEqual(data["status"], "unavailable")
+        self.assertEqual(data["source"], "none")
+        self.assertFalse(data["is_stale"])
+        self.assertEqual(data["worked_hours"], 0.0)
+        self.assertEqual(data["worked_formatted"], "0h 00m")
+        self.assertEqual(data["sessions"], [])
+        self.assertEqual(data["projects"], [])
+
+    def test_refresh_replaces_totals_and_never_accumulates(self):
+        d = date(2026, 11, 9)
+        stale_day = "2026-11-01"
+        first = _sample_server_payload(
+            d,
+            worked_hours=4.0,
+            worked_formatted="4h 00m",
+            extra_days={stale_day: {"date_str": stale_day, "worked_hours": 3.0}},
+        )
+        second = _sample_server_payload(d, worked_hours=6.0, worked_formatted="6h 00m")
+        api = _MockDashboardApi([first, second])
+        service = DashboardDataService(api, cache_ttl_seconds=60.0)
+
+        snap1 = service.get_dashboard_data(d)
+        self.assertEqual(snap1["worked_hours"], 4.0)
+        self.assertIn(stale_day, snap1["days"])
+
+        snap2 = service.get_dashboard_data(d, force_refresh=True)
+        self.assertEqual(snap2["worked_hours"], 6.0)
+        self.assertEqual(snap2["worked_formatted"], "6h 00m")
+        self.assertNotIn(stale_day, snap2["days"])
+
+    def test_stale_cache_is_explicitly_marked_when_server_fails_after_success(self):
+        d = date(2026, 11, 9)
+        api = _MockDashboardApi([
+            _sample_server_payload(d, worked_hours=5.5, worked_formatted="5h 30m"),
+            TrackerApiError(503, "server_error", "Service Unavailable"),
+        ])
+        service = DashboardDataService(api, cache_ttl_seconds=60.0)
+
+        fresh = service.get_dashboard_data(d)
+        self.assertEqual(fresh["status"], "ok")
+        self.assertFalse(fresh["is_stale"])
+
+        stale = service.get_dashboard_data(d, force_refresh=True)
+        self.assertEqual(stale["status"], "stale")
+        self.assertEqual(stale["source"], "tts-server-cache")
+        self.assertTrue(stale["is_stale"])
+        self.assertEqual(stale["worked_hours"], 5.5)
+        self.assertIn("Service Unavailable", stale["error_message"])
+
+    def test_reauthentication_error_does_not_serve_stale_cache(self):
+        d = date(2026, 11, 9)
+        api = _MockDashboardApi([
+            _sample_server_payload(d),
+            TrackerReauthenticationRequired(401, "tracker.relogin_required", "Sign in again."),
+        ])
+        service = DashboardDataService(api, cache_ttl_seconds=60.0)
+        service.get_dashboard_data(d)
+
+        result = service.get_dashboard_data(d, force_refresh=True)
+        self.assertEqual(result["status"], "unauthenticated")
+        self.assertEqual(result["error_code"], "reauthentication_required")
+        self.assertEqual(result["worked_hours"], 0.0)
+
+    def test_empty_server_response_is_handled_safely(self):
+        d = date(2026, 11, 9)
+        api = _MockDashboardApi([
+            {
+                "selected_date": d.isoformat(),
+                "available_dates": [],
+                "days": {},
+                "comparison": {},
+                "time_zone_id": "UTC",
+            }
+        ])
+        data = build_dashboard_data(self.db, self.config, target_date=d, api_client=api)
+        self.assertEqual(data["status"], "ok")
+        self.assertEqual(data["worked_hours"], 0.0)
+        self.assertEqual(data["projects"], [])
+        self.assertEqual(data["hourly"].__len__(), 24)
+
+    def test_dashboard_server_api_data_refresh_and_unavailable_status(self):
+        d = date(2026, 11, 9)
+        api = _MockDashboardApi([
+            _sample_server_payload(d, worked_hours=3.0, worked_formatted="3h 00m"),
+            _sample_server_payload(d, worked_hours=4.5, worked_formatted="4h 30m"),
+        ])
+        srv = DashboardServer(self.db, self.config, port=0, api_client=api)
+
+        resp1 = urllib.request.urlopen(
+            f"http://127.0.0.1:{srv.port}/api/data?date={d.isoformat()}&token={srv.token}"
+        )
+        body1 = json.loads(resp1.read().decode("utf-8"))
+        self.assertTrue(body1["success"])
+        self.assertEqual(body1["data"]["worked_hours"], 3.0)
+
+        resp2 = urllib.request.urlopen(
+            f"http://127.0.0.1:{srv.port}/api/data?date={d.isoformat()}&refresh=1&token={srv.token}"
+        )
+        body2 = json.loads(resp2.read().decode("utf-8"))
+        self.assertTrue(body2["success"])
+        self.assertEqual(body2["data"]["worked_hours"], 4.5)
+
+        # Unauthenticated server returns 401 without falling back to local DB.
+        srv.api_client = None
+        with self.assertRaises(urllib.error.HTTPError) as ctx:
+            urllib.request.urlopen(
+                f"http://127.0.0.1:{srv.port}/api/data?date={d.isoformat()}&token={srv.token}"
+            )
+        self.assertEqual(ctx.exception.code, 401)
 
     def test_generate_dashboard_html_contents(self):
         d = date(2026, 11, 9)
-        data = build_dashboard_data(self.db, self.config, target_date=d)
+        api = _MockDashboardApi([_sample_server_payload(d)])
+        data = build_dashboard_data(self.db, self.config, target_date=d, api_client=api)
         html = generate_dashboard_html(data)
 
         self.assertIn("<!DOCTYPE html>", html)
         self.assertIn("BUSSMA_TTS — Time Tracking System", html)
+        self.assertIn("Official TTS Server Dashboard (Authoritative)", html)
+        self.assertIn("server-status-banner", html)
         self.assertIn("Interactive Activity Timeline", html)
         self.assertIn("Top Applications", html)
         self.assertIn("Hourly Activity Breakdown", html)
@@ -85,9 +345,18 @@ class TestVisualizer(unittest.TestCase):
         self.assertIn("day-filter-bar", html)
         self.assertIn("date-picker-input", html)
         self.assertIn("date-dropdown", html)
+        self.assertNotIn("Locally captured while clocked in", html)
 
     def test_open_dashboard_writes_file(self):
-        out_file = open_dashboard(self.db, self.config, target_date=date(2026, 11, 9), open_browser=False)
+        d = date(2026, 11, 9)
+        api = _MockDashboardApi([_sample_server_payload(d)])
+        out_file = open_dashboard(
+            self.db,
+            self.config,
+            target_date=d,
+            open_browser=False,
+            api_client=api,
+        )
         self.assertTrue(out_file.exists())
         self.assertGreater(out_file.stat().st_size, 1000)
 

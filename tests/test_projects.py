@@ -12,7 +12,6 @@ import openpyxl
 from time_tracker.core.calculator import calculate_project_usage
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
-from time_tracker.reporting.reporter import export_report, export_csv_bundle
 from time_tracker.core.retention import project_breakdown
 from time_tracker.core.tracker import ActivityTracker
 
@@ -118,29 +117,6 @@ class TestProjectAttribution(unittest.TestCase):
         rows = project_breakdown(self.db, self.config, self.day, self.day)
         names = {row["name"] for row in rows}
         self.assertIn("Unassigned", names)
-
-    def test_excel_projects_sheet(self) -> None:
-        out = export_report(
-            self.db, self.config, self.day, self.day,
-            open_folder=False, output_dir=Path(self.tmp_dir.name),
-        )
-        wb = openpyxl.load_workbook(out)
-        self.assertIn("Projects", wb.sheetnames)
-        ws = wb["Projects"]
-        self.assertEqual([cell.value for cell in ws[1]][0], "Project")
-        project_names = [ws.cell(row=r, column=1).value for r in range(2, ws.max_row + 1)]
-        self.assertIn("Alpha", project_names)
-
-    def test_csv_bundle_includes_projects_file(self) -> None:
-        files = export_csv_bundle(
-            self.db, self.config, self.day, self.day,
-            open_folder=False, output_dir=Path(self.tmp_dir.name),
-        )
-        self.assertEqual(len(files), 4)
-        project_csv = [p for p in files if "Projects" in p.name]
-        self.assertEqual(len(project_csv), 1)
-        content = project_csv[0].read_text(encoding="utf-8-sig")
-        self.assertIn("Alpha", content)
 
 
 if __name__ == "__main__":

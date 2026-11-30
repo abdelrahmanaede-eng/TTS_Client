@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import urllib.parse
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Literal, overload
@@ -123,6 +124,16 @@ class TrackerEmployeeDashboard:
     days: tuple[dict[str, Any], ...]
     projects: tuple[dict[str, Any], ...]
     apps: tuple[dict[str, Any], ...]
+    payload: dict[str, Any]
+
+
+@dataclass(frozen=True)
+class TrackerClientDashboard:
+    selected_date: str
+    available_dates: tuple[str, ...]
+    days: dict[str, dict[str, Any]]
+    comparison: dict[str, Any]
+    time_zone_id: str | None
     payload: dict[str, Any]
 
 
@@ -280,6 +291,32 @@ class TrackerApiClient:
             ),
         )
         return parse_tracker_employee_dashboard(payload)
+
+    def get_client_dashboard(
+        self,
+        target_date: date | None = None,
+        time_zone_id: str | None = None,
+    ) -> TrackerClientDashboard:
+        """Fetch the Server-computed desktop dashboard payload."""
+        if target_date is not None and (not isinstance(target_date, date) or isinstance(target_date, datetime)):
+            raise TypeError("target_date must be a date or None.")
+        params: dict[str, str] = {}
+        if target_date is not None:
+            params["date"] = target_date.isoformat()
+        tz = time_zone_id
+        if tz is None:
+            try:
+                tz = local_time_zone_id()
+            except TrackerApiError:
+                tz = None
+        if tz:
+            params["timeZoneId"] = tz
+        query = f"?{urllib.parse.urlencode(params)}" if params else ""
+        payload = self._authorized_request(
+            "GET",
+            f"/api/Attendance/tracker/dashboard/client{query}",
+        )
+        return parse_tracker_client_dashboard(payload)
 
     def upload_activity_segments(
         self, batch_id: str, segments: list[dict[str, Any]]
@@ -563,6 +600,52 @@ def parse_tracker_employee_dashboard(payload: Any) -> TrackerEmployeeDashboard:
         days=tuple(days),
         projects=tuple(projects),
         apps=tuple(apps),
+        payload=data,
+    )
+
+
+def parse_tracker_client_dashboard(payload: Any) -> TrackerClientDashboard:
+    """Validate the Server-computed desktop dashboard payload."""
+    data = _require_object(payload, "Tracker client dashboard response")
+    selected_date = _required_string(data, "selected_date")
+    try:
+        parsed_selected = date.fromisoformat(selected_date)
+    except ValueError as exc:
+        raise _invalid_response("Tracker client dashboard selected_date must be YYYY-MM-DD.") from exc
+    if parsed_selected.isoformat() != selected_date:
+        raise _invalid_response("Tracker client dashboard selected_date must be YYYY-MM-DD.")
+
+    raw_days = data.get("days")
+    if not isinstance(raw_days, dict):
+        raise _invalid_response("Tracker client dashboard days must be an object.")
+    days: dict[str, dict[str, Any]] = {}
+    for key, value in raw_days.items():
+        if not isinstance(key, str) or not isinstance(value, dict):
+            raise _invalid_response("Tracker client dashboard days entries must map date strings to objects.")
+        days[key] = value
+
+    raw_available = data.get("available_dates")
+    if not isinstance(raw_available, list) or not all(isinstance(item, str) for item in raw_available):
+        raise _invalid_response("Tracker client dashboard available_dates must be a list of strings.")
+
+    raw_comparison = data.get("comparison")
+    if raw_comparison is None:
+        comparison: dict[str, Any] = {}
+    elif isinstance(raw_comparison, dict):
+        comparison = raw_comparison
+    else:
+        raise _invalid_response("Tracker client dashboard comparison must be an object.")
+
+    tz = data.get("time_zone_id")
+    if tz is not None and not isinstance(tz, str):
+        raise _invalid_response("Tracker client dashboard time_zone_id must be a string or null.")
+
+    return TrackerClientDashboard(
+        selected_date=selected_date,
+        available_dates=tuple(raw_available),
+        days=days,
+        comparison=comparison,
+        time_zone_id=tz,
         payload=data,
     )
 

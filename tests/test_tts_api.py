@@ -353,3 +353,50 @@ def test_network_failure_is_reported_as_temporary(monkeypatch: pytest.MonkeyPatc
 
     assert raised.value.code == "network_error"
     assert raised.value.is_temporary
+
+
+def test_client_dashboard_endpoint_parses_server_payload(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+    response = {
+        "selected_date": "2026-11-28",
+        "available_dates": ["2026-11-28"],
+        "days": {
+            "2026-11-28": {
+                "date_str": "2026-11-28",
+                "worked_hours": 6.5,
+                "worked_formatted": "6h 30m",
+                "target_hours": 8.0,
+                "progress_pct": 81.25,
+                "remaining_hours": 1.5,
+                "remaining_formatted": "1h 30m",
+            }
+        },
+        "comparison": {"week": {"current": {"worked_hours": 30.0}}},
+        "time_zone_id": "Africa/Cairo",
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["request"] = request
+        return _Response(response)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    dashboard = tts_api.TrackerApiClient(_session()).get_client_dashboard(
+        date(2026, 11, 28),
+        time_zone_id="Africa/Cairo",
+    )
+
+    request = captured["request"]
+    assert request.full_url == (
+        "https://apiv2.bussma.com/api/Attendance/tracker/dashboard/client"
+        "?date=2026-11-28&timeZoneId=Africa%2FCairo"
+    )
+    assert dashboard.selected_date == "2026-11-28"
+    assert dashboard.time_zone_id == "Africa/Cairo"
+    assert dashboard.days["2026-11-28"]["worked_hours"] == 6.5
+    assert dashboard.comparison["week"]["current"]["worked_hours"] == 30.0
+
+
+def test_client_dashboard_parser_rejects_invalid_payload() -> None:
+    with pytest.raises(tts_api.TrackerApiError) as raised:
+        tts_api.parse_tracker_client_dashboard({"selected_date": "2026-11-28", "days": "bad"})
+    assert raised.value.code == "invalid_response"

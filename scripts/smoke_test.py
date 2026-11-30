@@ -32,7 +32,6 @@ from time_tracker.core.calculator import get_day_boundaries  # noqa: E402
 from time_tracker.core.config import Config  # noqa: E402
 from time_tracker.core.database import SCHEMA_VERSION, Database  # noqa: E402
 from openpyxl import load_workbook  # noqa: E402
-from time_tracker.reporting.reporter import export_csv_bundle, export_report  # noqa: E402
 from time_tracker.core.retention import (  # noqa: E402
     aggregate_missing_days,
     get_day_metrics,
@@ -293,54 +292,6 @@ def step_aggregate_and_retention(db: Database, config: Config, tmp: Path) -> dic
 
 
 def step_exports_and_dashboard(db: Database, config: Config, tmp: Path) -> None:
-    out = tmp / "reports"
-    out.mkdir(parents=True, exist_ok=True)
-    xlsx = export_report(
-        db, config, start_date=MONDAY, end_date=date(2026, 11, 13),
-        open_folder=False, output_dir=out,
-    )
-    csv_files = export_csv_bundle(
-        db, config, start_date=MONDAY, end_date=date(2026, 11, 13),
-        open_folder=False, output_dir=out,
-    )
-    check("export: Excel file written", xlsx.exists(), xlsx.name)
-    check("export: CSV bundle written", len(csv_files) >= 1, f"{len(csv_files)} file(s)")
-
-    wb = load_workbook(xlsx)
-    ws = wb["Daily Summary"]
-    # Sum the per-day rows; compare with the CSV TOTALS row for the same range.
-    xlsx_sums = [0.0, 0.0, 0.0, 0.0]
-    day_rows = 0
-    for row in ws.iter_rows(min_row=2, values_only=True):
-        if not row or not isinstance(row[0], str) or not row[0][:4].isdigit():
-            continue
-        day_rows += 1
-        for i, col in enumerate((4, 5, 6, 7)):
-            try:
-                xlsx_sums[i] += float(row[col] or 0)
-            except (TypeError, ValueError, IndexError):
-                pass
-    xlsx_totals = [round(v, 2) for v in xlsx_sums]
-    check("export: Excel daily summary has day rows", day_rows >= 5, f"{day_rows} rows")
-
-    csv_totals: list[Any] = []
-    summary_csv = next(p for p in csv_files if "DailySummary" in p.name)
-    with open(summary_csv, "r", encoding="utf-8-sig", newline="") as handle:
-        for row in csv.reader(handle):
-            if row and row[0].strip().upper().startswith("TOTAL"):
-                csv_totals = row
-                break
-
-    def num(values: list[Any], idx: int) -> float:
-        try:
-            return round(float(values[idx]), 2)
-        except (IndexError, TypeError, ValueError):
-            return -999.0
-
-    csv_sums = [num(csv_totals, i) for i in (4, 5, 6, 7)]
-    same = all(abs(a - b) < 0.02 for a, b in zip(xlsx_totals, csv_sums))
-    check("export: Excel and CSV totals match", same, f"xlsx={xlsx_totals} csv={csv_sums}")
-
     data = build_dashboard_data(db, config, date(2026, 11, 13))
     empty_days = []
     for iso, payload in data["days"].items():

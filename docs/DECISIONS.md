@@ -827,3 +827,14 @@ remaining-hours calculations that duplicate (and can contradict) the Server.
    Today Total, target removal, and data-folder UI removal. Existing calculator,
    reporter, retention, autostart, tracking-clock, integration, PDF and i18n
    tests were updated. Full suite: **434 passed**; `compileall` clean.
+
+## 36. TTS Server as Single Source of Truth for the Visual Dashboard
+
+### Observation
+The Visual Dashboard (`time_tracker/reporting/visualizer.py`) previously compiled its Summary and Timeline views from the local SQLite database (`calculator.py`, `retention.py`) while keeping a separate `/api/official` tab for the Server. Now that the TTS Server exposes `GET /api/Attendance/tracker/dashboard/client`, client-side dashboard aggregation can diverge from Server-corrected totals, approved claims, and shift targets.
+
+### Decision
+1. **API Client (`time_tracker/system/tts_api.py`):** Added `TrackerApiClient.get_client_dashboard(target_date, time_zone_id)` and `parse_tracker_client_dashboard()` calling `GET /api/Attendance/tracker/dashboard/client`.
+2. **Server-Driven Data Layer (`DashboardDataService` in `visualizer.py`):** Replaced all local SQLite dashboard aggregation (`_get_hourly_breakdown`, `_timeline_window`, `_get_app_timeline_blocks`, `_get_status_timeline_blocks`, `_get_past_14_days_summary`, `_build_activity_and_sessions_log`, `_build_single_day_data`) with `DashboardDataService` and `build_unavailable_dashboard_data`.
+3. **Refresh, Caching & Unavailable States:** Successful refreshes replace the cached snapshot completely (never accumulating totals). Temporary Server failures serve the prior cached snapshot with an explicit `stale` status and UI warning banner; missing cache or `TrackerReauthenticationRequired` surfaces an explicit `unavailable` / `unauthenticated` state with zero local-DB fallback.
+4. **Local Tracking Preserved:** Attendance-bound capture, Pause/Resume, `calculator.py`, and `retention.py` remain intact for local tracking state, upload, and diagnostics.
