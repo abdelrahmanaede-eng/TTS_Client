@@ -1,7 +1,7 @@
 """Pure calculation functions for TimeTracker.
 
 Implements the trailing grace period model, interval algebra,
-observed-activity metrics, half-day target overrides, and day/range summaries.
+observed-activity metrics and day/range summaries. Work targets are Server-owned.
 No database or UI dependencies so it is completely unit-testable.
 """
 
@@ -403,14 +403,6 @@ def get_day_boundaries(d: date) -> tuple[int, int]:
         return start_ts, start_ts + 86400
 
 
-def half_day_target_hours(daily_target_hours: float) -> float:
-    """Return half of the configured daily target (P0-4)."""
-    try:
-        return max(0.0, round(float(daily_target_hours) / 2.0, 2))
-    except (TypeError, ValueError):
-        return 4.0
-
-
 # =====================================================================
 # 4. Active Applications Usage
 # =====================================================================
@@ -535,8 +527,6 @@ class DayMetrics:
     last_activity_ts: int | None
     worked_seconds: int
     overtime_seconds: int
-    target_seconds: int
-    remaining_seconds: int
     meeting_seconds: int = 0
     break_seconds: int = 0
     # Meeting time that no Worked/Overtime interval covers (a weekend or
@@ -559,14 +549,6 @@ class DayMetrics:
     @property
     def break_hours(self) -> float:
         return round(self.break_seconds / 3600.0, 2)
-
-    @property
-    def target_hours(self) -> float:
-        return round(self.target_seconds / 3600.0, 2)
-
-    @property
-    def remaining_hours(self) -> float:
-        return round(self.remaining_seconds / 3600.0, 2)
 
     @property
     def worked_formatted(self) -> str:
@@ -593,10 +575,6 @@ class DayMetrics:
         return format_duration_hm(self.unclassified_meeting_seconds)
 
     @property
-    def remaining_formatted(self) -> str:
-        return format_duration_hm(self.remaining_seconds)
-
-    @property
     def first_activity_formatted(self) -> str:
         if self.first_activity_ts is None:
             return "-"
@@ -621,7 +599,6 @@ def calculate_day_metrics(
     target_date: date,
     events: Sequence[int],
     sessions: Sequence[dict[str, Any]],
-    daily_target_hours: float = 8.0,
     grace_seconds: int = 180,
     is_live: bool = False,
     now_ts: int | None = None,
@@ -629,7 +606,8 @@ def calculate_day_metrics(
 ) -> DayMetrics:
     """Calculate locally observed activity metrics without inferring a schedule.
 
-    ``confirm_credits`` holds intervals already credited by confirmed presence
+    Work targets, progress and remaining hours are Server-owned and are not
+    calculated on the client. ``confirm_credits`` holds intervals already credited by confirmed presence
     checks (see :func:`presence_credit_intervals`).  They are merged with the
     normal active intervals and with meetings, so no time is counted twice.
     """
@@ -708,8 +686,6 @@ def calculate_day_metrics(
         subtract_intervals(meeting_intervals, merge_intervals(final_worked + final_overtime))
     )
     has_activity = bool(day_events or meeting_intervals or overtime_intervals or break_intervals)
-    target_seconds = int(daily_target_hours * 3600) if has_activity else 0
-    remaining_seconds = max(0, target_seconds - worked_seconds)
 
     # Update first/last activity if meetings or breaks happened
     extra_intervals = meeting_intervals + break_intervals
@@ -735,8 +711,6 @@ def calculate_day_metrics(
         last_activity_ts=last_activity_ts,
         worked_seconds=worked_seconds,
         overtime_seconds=overtime_seconds,
-        target_seconds=target_seconds,
-        remaining_seconds=remaining_seconds,
         meeting_seconds=meeting_seconds,
         break_seconds=break_seconds,
         unclassified_meeting_seconds=unclassified_meeting_seconds,

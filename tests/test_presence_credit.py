@@ -37,7 +37,6 @@ def _metrics(d: date, events: list[int], sessions: list[dict[str, Any]], credits
         target_date=d,
         events=events,
         sessions=sessions,
-        daily_target_hours=8.0,
         grace_seconds=180,
         is_live=False,
         confirm_credits=credits,
@@ -264,7 +263,6 @@ class TestTrackerPresenceCredit(unittest.TestCase):
         self.tmp_dir = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.tmp_dir.name) / "test.db")
         self.config = Config(
-            daily_target_hours=8.0,
             grace_period_seconds=180,
             active_check_enabled=True,
             active_check_interval_min=10,
@@ -286,6 +284,7 @@ class TestTrackerPresenceCredit(unittest.TestCase):
             now_dt_fn=self.env.get_dt,
         )
         self.tracker.set_server_eligible(True)
+        self.tracker.set_clocked_in(True)
 
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()

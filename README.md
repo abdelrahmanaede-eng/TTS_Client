@@ -29,7 +29,7 @@ Bussma_EA/                      <- workspace root
     ├── assets/                <- icons, official logo, egypt_holidays.json
     ├── docs/                  <- DECISIONS.md, USER_GUIDE.md, test_checklist.md
     ├── scripts/               <- aggregate_reports.py and development/release tools
-    ├── tests/                 <- 28 test files / 425 tests (pytest, fully offline)
+    ├── tests/                 <- test files / 434 tests (pytest, fully offline)
     ├── dist/                  <- built artifacts: TimeTracker\ app folder,
     │                             TimeTracker_Setup.exe, version.json
     ├── build_installer.bat    <- real build script (PyInstaller + Inno Setup 6)
@@ -73,7 +73,7 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 ### Current status
 - Version **1.4.5**.
 - The Desktop scope now follows the reduced TTS Server-controlled client described above.
-- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**425 passed**), and `python scripts/smoke_test.py` (**21/21 checks passed**).
+- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**434 passed**), and `python scripts/smoke_test.py` (**21/21 checks passed**).
 - The installer has not been rebuilt, and the tests do not validate against a live/deployed TTS Server.
 - Previously published test counts and installer artifacts describe earlier revisions only; they do not verify the current source.
 
@@ -81,14 +81,14 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 
 ## Current TTS Desktop behavior
 
-- **Server-controlled tracking:** A fresh Server shift, active attendance/clock-in, or applicable pending/approved overtime request must authorize capture. This gate applies to both manual launch and Windows autostart. A manual launch outside those conditions may stay open in the tray, but it does not collect activity.
+- **Server-controlled, attendance-bound tracking:** Capture requires a fresh Server active attendance (clock-in) **and** the Server tracking policy. A shift window or an applicable pending/approved overtime request never authorizes recording on its own. This gate applies to manual launch, Windows autostart, and recovery; a tracker cannot resume capture without attendance. Clock-out stops recording and invalidates the session state immediately.
 - **Remote Work permission:** `trackerAllowed == false` prohibits collection for that Server session; the client discards activity attributed to that attendance and does not upload it. The Server supplies session and project identity; Desktop does not select or submit a local project.
-- **No local attendance workflow:** Local overtime prompts/actions, meeting and ordinary break controls, past-meeting entry, smart meeting detection/reminders, and half-day mode have been retired. Pause remains as a local privacy control.
-- **No report exports:** PDF, CSV, and Excel export actions and automatic weekly exports are removed from the Desktop UI. Existing historical data is preserved.
-- **Local Dashboard retained:** It is a local view of captured activity and explicitly recorded local sessions, not official attendance, shift, holiday, lateness, or overtime figures. Empty days are not inferred from a local calendar. Archived summaries created by older versions are preserved as historical local data.
+- **No local attendance workflow:** Local overtime prompts/actions, meeting and ordinary break controls, past-meeting entry, smart meeting detection/reminders, half-day mode, and client-side daily/weekly/monthly targets have been retired. Work targets are calculated only by the TTS Server. Pause remains as a local privacy control, available only while clocked in and actively recording; Resume requires the same attendance to still be active, and clock-out clears any pause.
+- **No report exports:** PDF, CSV, and Excel export actions and automatic weekly exports are removed from the Desktop UI. Existing historical data is preserved. The tray also has no "Open Data Folder" entry; only the log folder and diagnostics bundle are exposed for support, and the local database/directory remains on disk.
+- **Local Dashboard retained:** It is a local view of captured activity and explicitly recorded local sessions, not official attendance, shift, holiday, lateness, overtime, or target figures. Empty days are not inferred from a local calendar. Archived summaries created by older versions are preserved as historical local data, and legacy `target_sec` columns stay at 0.
 - **Privacy:** Input activity is monitored with Win32 `GetLastInputInfo`. The client does not record keystrokes, window titles, URLs, clipboard contents, or screenshots. Foreground executable-name tracking remains optional.
 - **Sign-in and troubleshooting:** Tenant-aware ERP login, protected device credentials, SignalR synchronization, retention, backup, diagnostics, and essential settings remain available.
-- **Pause and active-presence check:** Pause is an explicit local privacy control. An active-presence prompt is shown only while Server capture eligibility is active.
+- **Pause and active-presence check:** Pause is an explicit local privacy control and is offered only while the employee is clocked in, the Server permits recording, and the tracker is actually recording. Resume is offered only while that attendance is still active. Clock-out closes a pause and clears Resume. An active-presence prompt is shown only inside an active attendance session; a shift or overtime window alone never triggers it. The tray's today total is 0 before clock-in and otherwise reflects only the attendance-bound local capture.
 
 ---
 
@@ -205,7 +205,7 @@ The app checks at startup and once a day. If `version.json` advertises a newer v
 - **Autostart is a hidden watcher.** The Windows autostart entry passes `--autostart`. Both automatic and manual launches use the same fresh Server eligibility rules for capture. Desktop does not create local overtime sessions or ask the employee to submit overtime; those decisions belong to Server/Mobile.
 - A Desktop shutdown, crash, or sleep never ends the official Mobile session; only the Server/Mobile lifecycle does.
 - Official shift times and holidays are Server-owned (`Hello.shift` / `Hello.holidays`), not editable or stored as local configuration. Old `work_start`, `work_end`, `work_days`, and `holidays` keys are removed from existing config files on load. The local end-of-day summary has been removed. After `SessionChanged`, Desktop reports a mobile clock-out only when the prior session/attendance matches a non-null `clockOutAtUtc` from `/api/Attendance/state` and capture is no longer authorized.
-- Local reports count observed tracked intervals without applying a local work calendar. They do not infer late arrival, shift remaining, holiday/weekend status, or overtime from time of day. Configured daily/weekly targets are local goals only.
+- Local reports count observed tracked intervals without applying a local work calendar. They do not infer late arrival, shift remaining, holiday/weekend status, or overtime from time of day. The client stores no daily, weekly, or monthly target and performs no target/progress/remaining calculation; those figures are Server-owned.
 
 ---
 

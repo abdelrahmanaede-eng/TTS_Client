@@ -31,11 +31,11 @@ class TestI18n(unittest.TestCase):
 
     def test_formatting_placeholders(self):
         """Translate strings containing formatting placeholders."""
-        en_res = t("menu_today_worked", "en", worked="5h 20m", target=8)
-        self.assertEqual(en_res, "Today: 5h 20m / 8h worked")
+        en_res = t("menu_today_worked", "en", worked="5h 20m")
+        self.assertEqual(en_res, "Today: 5h 20m worked")
 
-        ar_res = t("menu_today_worked", "ar", worked="5h 20m", target=8)
-        self.assertEqual(ar_res, "اليوم: 5h 20m / 8 س عمل")
+        ar_res = t("menu_today_worked", "ar", worked="5h 20m")
+        self.assertEqual(ar_res, "اليوم: 5h 20m عمل")
 
         self.assertEqual(
             t("notif_remote_clockout", "en"),

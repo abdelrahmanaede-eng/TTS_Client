@@ -30,7 +30,6 @@ from time_tracker.core.calculator import (
     MAX_CONFIRM_CREDIT_SECONDS,
     calculate_day_metrics,
     get_day_boundaries,
-    half_day_target_hours,
     presence_credit_intervals,
 )
 from time_tracker.core.config import APP_VERSION, Config, is_valid_config, load_config
@@ -50,13 +49,11 @@ def _metrics(
     d: date,
     events: list[int],
     sessions: list[dict[str, Any]],
-    daily_target: float = 8.0,
 ) -> Any:
     return calculate_day_metrics(
         target_date=d,
         events=events,
         sessions=sessions,
-        daily_target_hours=daily_target,
         grace_seconds=180,
         is_live=False,
     )
@@ -223,17 +220,17 @@ class TestLegacyScheduleConfigMigration(unittest.TestCase):
                 encoding="utf-8",
             )
             cfg = load_config(path)
-            self.assertTrue(is_valid_config({"daily_target_hours": 8.0}))
+            self.assertFalse(hasattr(cfg, "daily_target_hours"))
             self.assertFalse(any(hasattr(cfg, key) for key in ("work_start", "work_end", "work_days", "holidays")))
             saved = json.loads(path.read_text(encoding="utf-8"))
-            self.assertFalse(any(key in saved for key in ("work_start", "work_end", "work_days", "holidays")))
+            self.assertFalse(any(key in saved for key in ("work_start", "work_end", "work_days", "holidays", "daily_target_hours")))
 
 
 # ---------------------------------------------------------------------------
 # D5 / P0-4: presence cap and half-day target
 # ---------------------------------------------------------------------------
 
-class TestPresenceCapAndHalfDay(unittest.TestCase):
+class TestPresenceCap(unittest.TestCase):
     def test_credit_cap_constant_is_five_minutes(self) -> None:
         self.assertEqual(MAX_CONFIRM_CREDIT_SECONDS, 300)
 
@@ -243,19 +240,6 @@ class TestPresenceCapAndHalfDay(unittest.TestCase):
         records = [(base, "chrome.exe", "input"), (base + 3600, "chrome.exe", "confirm")]
         credits = presence_credit_intervals(records, 3600)
         self.assertEqual(credits, [(base, base + 300)])
-
-    def test_half_day_target_is_half_of_daily_target(self) -> None:
-        self.assertEqual(half_day_target_hours(8.0), 4.0)
-        self.assertEqual(half_day_target_hours(6.0), 3.0)
-        self.assertEqual(half_day_target_hours(0), 0.0)
-
-    def test_half_day_metrics_use_six_hour_target(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp:
-            db = Database(Path(tmp) / "d.db")
-            cfg = Config(daily_target_hours=6.0)
-            d = date(2026, 11, 9)
-            metrics = get_day_metrics(db, cfg, d, half_day_dates={d})
-            self.assertEqual(metrics.target_hours, 0.0)
 
 
 # ---------------------------------------------------------------------------
@@ -423,7 +407,6 @@ class TestPauseFlag(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = Database(Path(self.tmp.name) / "pause.db")
         self.config = Config(
-            daily_target_hours=8.0,
             active_check_enabled=False,
         )
         self.env = _MockEnv(datetime(2026, 11, 9, 10, 0, 0))
@@ -437,6 +420,8 @@ class TestPauseFlag(unittest.TestCase):
             time_fn=self.env.get_time,
             now_dt_fn=self.env.get_dt,
         )
+        self.tracker.set_server_eligible(True)
+        self.tracker.set_clocked_in(True)
 
     def tearDown(self) -> None:
         self.tmp.cleanup()
@@ -462,6 +447,31 @@ class TestPauseFlag(unittest.TestCase):
         self.assertFalse(self.tracker.is_paused())
         self.assertIsNone(self.db.get_open_session("break"))
         self.assertEqual(len(self.db.get_sessions_between(0, 2_000_000_000)), 1)
+
+    def test_pause_is_unavailable_without_clock_in(self) -> None:
+        self.tracker.set_clocked_in(False)
+        self.assertFalse(self.tracker.can_pause_tracking)
+        self.assertFalse(self.tracker.toggle_pause(15))
+        self.assertFalse(self.tracker.is_paused())
+
+    def test_pause_is_unavailable_when_not_recording(self) -> None:
+        self.tracker.set_server_eligible(False)
+        self.assertFalse(self.tracker.can_pause_tracking)
+        self.assertFalse(self.tracker.toggle_pause(15))
+        self.assertFalse(self.tracker.is_paused())
+
+    def test_resume_is_available_during_active_attendance(self) -> None:
+        self.assertTrue(self.tracker.toggle_pause(15))
+        self.assertTrue(self.tracker.can_resume_tracking)
+        self.assertFalse(self.tracker.toggle_pause(15))
+        self.assertFalse(self.tracker.is_paused())
+
+    def test_clock_out_invalidates_pause_state(self) -> None:
+        self.assertTrue(self.tracker.toggle_pause(15))
+        self.tracker.set_clocked_in(False)
+        self.assertFalse(self.tracker.is_paused())
+        self.assertFalse(self.tracker.can_resume_tracking)
+        self.assertIsNone(self.db.get_open_session("break"))
 
 
 # ---------------------------------------------------------------------------

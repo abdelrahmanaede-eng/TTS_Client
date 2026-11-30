@@ -2,7 +2,7 @@
 
 قاعدة البيانات من نوع **SQLite**، ومعرّفة في `timetracker/database.py` (الثابت `SCHEMA` + دوال الـ migrations في `_init_db`).
 
-- **ملف القاعدة:** `%APPDATA%/TimeTracker/data.db` (افتراضياً عبر `get_app_dir() / "data.db"`).
+- **ملف القاعدة:** `%LOCALAPPDATA%/TimeTracker/data.db` (افتراضياً عبر `get_app_dir() / "data.db"`).
 - **إصدار الـ schema الحالي:** `6` (ثابت `SCHEMA_VERSION`)، مخزّن في جدول `schema_version`.
 - **النسخ الاحتياطي:** قبل أي ترقية schema يُعمل backup تلقائي في `Documents\TimeTracker\Backups`.
 
@@ -79,7 +79,7 @@
 | `overtime_sec` | INTEGER | NOT NULL DEFAULT `0` |
 | `meeting_sec` | INTEGER | NOT NULL DEFAULT `0` |
 | `break_sec` | INTEGER | NOT NULL DEFAULT `0` |
-| `target_sec` | INTEGER | NOT NULL DEFAULT `0` |
+| `target_sec` | INTEGER | NOT NULL DEFAULT `0` — عمود قديم للتوافق فقط؛ العميل لم يعد يحسب أو يخزّن أهدافاً (الأهداف مملوكة للخادم) ويُكتب `0` |
 | `app_secs` | TEXT | NOT NULL DEFAULT `'{}'` — JSON: ثوانٍ لكل تطبيق |
 | `project_secs` | TEXT | NOT NULL DEFAULT `'{}'` — JSON: ثوانٍ لكل مشروع |
 | `unclassified_meeting_sec` | INTEGER | NOT NULL DEFAULT `0` (أُضيف في v4) |
@@ -114,7 +114,7 @@
 
 ## ملاحظات إضافية
 
-- العطلة (holidays) **لا تُخزّن في قاعدة البيانات**؛ هي محفوظة في ملف الإعدادات (`config.json`) كقائمة تواريخ.
+- العطلات (holidays) لم تعد محفوظة محلياً؛ أصبحت مملوكة للخادم (`Hello.holidays`)، ومفاتيح `holidays` القديمة تُزال من `config.json` عند التحميل.
 - الـ migrations تصير داخل معاملة واحدة (`BEGIN IMMEDIATE`) وهي idempotent، وتشمل:
   - إضافة أعمدة `app_name` / `source` / `project_id` / `day` إلى `input_events`.
   - إضافة `note` / `reason` / `is_pause` / `day` / `change_day` / `project_id` إلى `sessions`.

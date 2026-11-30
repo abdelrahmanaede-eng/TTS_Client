@@ -9,7 +9,7 @@ import sys
 import threading
 import time
 from dataclasses import replace
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -18,12 +18,11 @@ import pystray
 from pystray import Menu, MenuItem
 
 from time_tracker.system.autostart import is_autostart_enabled, set_autostart
-from time_tracker.core.config import APP_VERSION, Config, get_app_dir
+from time_tracker.core.config import APP_VERSION, Config
 from time_tracker.core.database import Database
 from time_tracker.core.remote_capture import RemoteSegmentCollector
 from time_tracker.core.remote_eligibility import (
     evaluate_capture_policy,
-    evaluate_capture_eligibility,
     shift_window,
 )
 from time_tracker.core.remote_upload import RemoteUploader
@@ -243,15 +242,9 @@ class TrayApp:
         return self._icons.get(state, self._icons["Active"])
 
     def _format_tooltip(self) -> str:
-        metrics = self.tracker.today_metrics
         status = self.tracker.current_status
-        target_h = int(metrics.target_hours) if metrics else int(self.config.daily_target_hours)
         lang = self.config.language
-
-        if metrics:
-            worked = metrics.worked_formatted
-        else:
-            worked = "0h 00m"
+        worked = self.tracker.today_worked_formatted
 
         status_key = f"status_{status.lower().replace(' ', '_')}"
         localized_status = t(status_key, lang)
@@ -261,7 +254,6 @@ class TrayApp:
             lang,
             status=localized_status,
             worked=worked,
-            target=target_h,
         )
 
     def _server_retry_enabled(self) -> bool:
@@ -332,9 +324,7 @@ class TrayApp:
         )
 
     def _build_menu(self) -> Menu:
-        metrics = self.tracker.today_metrics
-        target_h = int(metrics.target_hours) if metrics else int(self.config.daily_target_hours)
-        worked_text = metrics.worked_formatted if metrics else "0h 00m"
+        worked_text = self.tracker.today_worked_formatted
         lang = self.config.language
 
         # RTL: wrap Latin/number runs with LRM so mixed labels such as
@@ -343,19 +333,23 @@ class TrayApp:
             effective_lang = lang_arg or lang
             return bidi_text(t(key, effective_lang, **kwargs), effective_lang)
 
-        # Information labels
-        label_today = mt("menu_today_worked", worked=worked_text, target=target_h)
-        label_week = mt("menu_this_week", summary=self.tracker.week_summary_formatted)
-        label_month = mt("menu_this_month", summary=self.tracker.month_summary_formatted)
+        # Information labels. Today's total is gated by the Server clock-in
+        # state; weekly/monthly summaries belong to the official Server view.
+        label_today = mt("menu_today_worked", worked=worked_text)
         label_top_app = mt("menu_top_app", app=self.tracker.top_app_formatted)
 
-        pause_action_text = mt("action_resume_tracking") if self.tracker.is_paused() else mt("action_pause_tracking")
+        # Pause/Resume exists only inside a clocked-in, recording attendance
+        # session. The tracker enforces the same rules behind the menu.
+        if self.tracker.can_resume_tracking:
+            pause_action_text = mt("action_resume_tracking")
+            pause_enabled = True
+        else:
+            pause_action_text = mt("action_pause_tracking")
+            pause_enabled = bool(self.tracker.can_pause_tracking)
 
         # Keep the read-only local summary compact beside the Server controls.
         summary_submenu = Menu(
             MenuItem(label_today, None, enabled=False),
-            MenuItem(label_week, None, enabled=False),
-            MenuItem(label_month, None, enabled=False),
             MenuItem(label_top_app, None, enabled=False),
         )
 
@@ -367,10 +361,13 @@ class TrayApp:
             # Separator
             Menu.SEPARATOR,
             # 2. Essential local control
-            MenuItem(pause_action_text, lambda icon, item: self._toggle_pause()),
+            MenuItem(
+                pause_action_text,
+                lambda icon, item: self._toggle_pause(),
+                enabled=lambda item: pause_enabled,
+            ),
             # 3. Reports & Utilities
             MenuItem(mt("action_dashboard", lang), lambda icon, item: self._open_dashboard()),
-            MenuItem(mt("action_open_data_folder", lang), lambda icon, item: self._open_data_folder()),
             MenuItem(mt("action_open_logs", lang), lambda icon, item: self._open_log_folder()),
             MenuItem(mt("action_diagnostics", lang), lambda icon, item: self._create_diagnostics()),
             MenuItem(mt("action_check_update", lang), lambda icon, item: self._check_update_manual()),
@@ -773,7 +770,41 @@ class TrayApp:
         self.tracker.set_server_eligible(policy.capture_allowed)
         self.tracker.set_server_tracking_enabled(policy.tracking_enabled)
         self.tracker.set_server_app_tracking_enabled(policy.app_tracking_enabled)
+        self._apply_attendance_clock(attendance_state, attendance_is_authoritative)
         return policy.capture_allowed
+
+    @staticmethod
+    def _local_date_of_utc(value: str) -> date | None:
+        """Local calendar date of a Server UTC timestamp (``None`` if unusable)."""
+        text = str(value).strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            return datetime.fromisoformat(text).astimezone().date()
+        except (TypeError, ValueError):
+            return None
+
+    def _apply_attendance_clock(self, attendance_state: Any, authoritative: bool) -> None:
+        """Mirror Server attendance into the tracker's clock-in state.
+
+        Only a fresh Server attendance may authorize a presence check, so an
+        unknown/stale response clears the clock-in flag instead of reusing the
+        previous value. The day flag stays set after a confirmed clock-out so
+        the tray can show the finalized total, and is cleared at midnight or
+        when the Server reports no attendance for today.
+        """
+        if not authoritative or attendance_state is None:
+            self.tracker.set_clocked_in(False)
+            return
+
+        clocked_in = bool(getattr(attendance_state, "attendance_active", False))
+        session_today = clocked_in
+        if not clocked_in:
+            clock_out_at = getattr(attendance_state, "clock_out_at_utc", None)
+            if getattr(attendance_state, "attendance_id", None) and clock_out_at:
+                session_today = self._local_date_of_utc(clock_out_at) == datetime.now().date()
+        self.tracker.set_clocked_in(clocked_in)
+        self.tracker.set_session_today(session_today)
 
     def _start_eligibility_watch(self) -> None:
         with self._server_state_lock:
@@ -1115,16 +1146,20 @@ class TrayApp:
 
     def _toggle_pause(self) -> None:
         if self.tracker.is_paused():
-            self.tracker.toggle_pause()
-            self._on_tracker_state_change()
-        else:
-            def on_selected(minutes: int | None) -> None:
-                if minutes is None:
-                    return  # Tk-unavailable fallback (BUG-05)
-                self.tracker.toggle_pause(minutes)
+            if self.tracker.can_resume_tracking:
+                self.tracker.toggle_pause()
                 self._on_tracker_state_change()
+            return
+        if not self.tracker.can_pause_tracking:
+            return
 
-            show_pause_dialog_async(on_selected, lang=self.config.language)
+        def on_selected(minutes: int | None) -> None:
+            if minutes is None:
+                return  # Tk-unavailable fallback (BUG-05)
+            self.tracker.toggle_pause(minutes)
+            self._on_tracker_state_change()
+
+        show_pause_dialog_async(on_selected, lang=self.config.language)
 
     def _open_settings(self) -> None:
         def on_save(new_config: Config) -> None:
@@ -1241,12 +1276,6 @@ class TrayApp:
                 on_install_ready(info.installer_path)
 
         show_update_dialog_async(info.version, info.notes, on_click_install, on_later=on_later, lang=lang)
-
-    def _open_data_folder(self) -> None:
-        try:
-            os.startfile(get_app_dir())
-        except Exception as exc:
-            logger.warning("Error opening data directory: %s", exc)
 
     def _open_log_folder(self) -> None:
         """Reveal the log files from the tray menu."""

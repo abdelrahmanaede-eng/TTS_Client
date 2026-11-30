@@ -61,20 +61,18 @@ class TestCalculationScenarios(unittest.TestCase):
         d: date,
         events: list[int],
         sessions: list[dict],
-        daily_target: float = 8.0,
         is_live: bool = False,
     ):
         return calculate_day_metrics(
             target_date=d,
             events=events,
             sessions=sessions,
-            daily_target_hours=daily_target,
             grace_seconds=180,
             is_live=is_live,
         )
 
     def test_full_8h_workday(self):
-        """8 hours of continuous events within work window → 8.0 worked, 0 remaining."""
+        """8 hours of continuous events → 8.05 worked, no client target."""
         d = date(2026, 11, 9)  # Monday
         day_start, _ = get_day_boundaries(d)
         # Events every minute from 09:30 to 17:30 (480 intervals + 1 endpoint)
@@ -82,11 +80,10 @@ class TestCalculationScenarios(unittest.TestCase):
         events = [day_start + start_offset + i * 60 for i in range(481)]
         m = self._metrics(d, events, [])
         self.assertEqual(m.worked_hours, 8.05)
-        self.assertEqual(m.remaining_hours, 0.0)
         self.assertEqual(m.overtime_hours, 0.0)
 
-    def test_partial_5h_workday_3h_remaining(self):
-        """5 hours of work inside the work window → 3h remaining."""
+    def test_partial_5h_workday(self):
+        """5 hours of work → 5.05 worked; targets are Server-owned."""
         d = date(2026, 11, 9)  # Monday
         day_start, _ = get_day_boundaries(d)
         # Events every minute from 10:00 to 15:00 (300 intervals)
@@ -94,8 +91,6 @@ class TestCalculationScenarios(unittest.TestCase):
         m = self._metrics(d, events, [])
         # B12: the finished day keeps the 3-minute tail of its last event.
         self.assertEqual(m.worked_hours, 5.05)
-        self.assertEqual(m.target_hours, 8.0)
-        self.assertEqual(m.remaining_hours, 2.95)
 
     def test_server_holiday_does_not_change_local_activity_calculation(self):
         """Local metrics do not apply a locally configured holiday calendar."""
@@ -104,7 +99,6 @@ class TestCalculationScenarios(unittest.TestCase):
         events = [day_start + 10 * 3600 + i * 60 for i in range(60)]
         m = self._metrics(d, events, [])
         self.assertEqual(m.worked_seconds, 62 * 60)
-        self.assertEqual(m.target_hours, 8.0)
         self.assertTrue(m.has_activity)
 
     def test_holiday_with_accepted_overtime(self):
@@ -157,18 +151,6 @@ class TestCalculationScenarios(unittest.TestCase):
         # D2: the break is unworked time, so all 30 minutes are reported.
         self.assertEqual(m.break_seconds, 1800)
         self.assertEqual(m.worked_hours, 2.0)
-
-    def test_half_day_target_4h(self):
-        """Half-day mode: target is 4.0h, remaining computed correctly."""
-        d = date(2026, 11, 9)
-        day_start, _ = get_day_boundaries(d)
-        # 3 hours of work
-        events = [day_start + 10 * 3600 + i * 60 for i in range(181)]
-        m = self._metrics(d, events, [], daily_target=4.0)
-        # 3 h of activity plus the 3-minute day-close tail (B12).
-        self.assertEqual(m.target_hours, 4.0)
-        self.assertEqual(m.worked_hours, 3.05)
-        self.assertEqual(m.remaining_hours, 0.95)
 
     def test_midnight_cross_session_splits_to_two_days(self):
         """Session crossing midnight (Mon 23:30 → Tue 01:30) splits into two day-segments."""
@@ -230,16 +212,6 @@ class TestCalculationScenarios(unittest.TestCase):
         self.assertEqual(m.worked_seconds, 62 * 60)
         self.assertEqual(m.overtime_hours, 0.0)
         self.assertTrue(m.has_activity)
-
-    def test_remaining_cannot_go_negative(self):
-        """Remaining hours must never be negative (clamped at 0)."""
-        d = date(2026, 11, 9)
-        day_start, _ = get_day_boundaries(d)
-        # Full 8h + extra events (still inside work window, but target=4h)
-        events = [day_start + 9 * 3600 + 30 * 60 + i * 60 for i in range(481)]
-        m = self._metrics(d, events, [], daily_target=4.0)
-        self.assertGreaterEqual(m.remaining_seconds, 0)
-        self.assertEqual(m.remaining_hours, 0.0)
 
 
 # ===========================================================================
@@ -529,7 +501,7 @@ class TestConfigScenarios(unittest.TestCase):
             cfg = load_config(cfg_path)
             saved = json.loads(cfg_path.read_text(encoding="utf-8"))
 
-            self.assertEqual(cfg.daily_target_hours, 7.5)
+            self.assertFalse(hasattr(cfg, "daily_target_hours"))
             self.assertEqual(cfg.language, "ar")
             for key in ("work_start", "work_end", "work_days", "holidays"):
                 self.assertNotIn(key, saved)
@@ -541,7 +513,7 @@ class TestConfigScenarios(unittest.TestCase):
             cfg_path = Path(tmp) / "config.json"
             cfg_path.write_text(json.dumps({"daily_target_hours": 8.0}), encoding="utf-8")
             cfg = load_config(cfg_path)
-            self.assertEqual(cfg.weekly_target_hours, 40.0)
+            self.assertFalse(hasattr(cfg, "weekly_target_hours"))
             self.assertFalse(hasattr(cfg, "enable_end_of_day_notification"))
             self.assertTrue(cfg.enable_auto_weekly_backup)
             self.assertEqual(cfg.grace_period_seconds, 180)
@@ -551,16 +523,13 @@ class TestConfigScenarios(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             cfg_path = Path(tmp) / "config.json"
             original = Config(
-                daily_target_hours=7.5,
-                weekly_target_hours=37.5,
                 enable_stretch_reminder=False,
                 stretch_reminder_minutes=90,
             )
             original.save(cfg_path)
             reloaded = load_config(cfg_path)
 
-            self.assertAlmostEqual(reloaded.daily_target_hours, 7.5)
-            self.assertAlmostEqual(reloaded.weekly_target_hours, 37.5)
+            self.assertFalse(hasattr(reloaded, "daily_target_hours"))
             self.assertFalse(reloaded.enable_stretch_reminder)
             self.assertEqual(reloaded.stretch_reminder_minutes, 90)
 
@@ -582,7 +551,7 @@ class TestReporterScenarios(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def _export(self, d: date, end_date: date | None = None, half_day_dates=None) -> Path:
+    def _export(self, d: date, end_date: date | None = None) -> Path:
         return export_report(
             self.db,
             self.config,
@@ -590,7 +559,6 @@ class TestReporterScenarios(unittest.TestCase):
             end_date=end_date or d,
             open_folder=False,
             output_dir=self.tmp_path,
-            half_day_dates=half_day_dates,
         )
 
     def _base_ts(self, d: date, hour: int, minute: int = 0) -> int:
@@ -680,17 +648,6 @@ class TestReporterScenarios(unittest.TestCase):
             "included in Worked" in str(ws.cell(row=row, column=2).value)
             for row in note_rows
         ))
-
-    def test_half_day_in_report_shows_4h_target(self):
-        """When half_day_dates is provided, Target in report shows 4.0h."""
-        d = date(2026, 11, 9)
-        base = self._base_ts(d, 10, 0)
-        self.db.record_input_events_batch([base + i * 60 for i in range(60)])
-        out = self._export(d, half_day_dates={d})
-        wb = openpyxl.load_workbook(out)
-        ws = wb["Daily Summary"]
-        data_row = [cell.value for cell in ws[2]]
-        self.assertEqual(data_row[8], 4.0)  # Target = 4.0h (half day)
 
     def test_barchart_added_to_summary_sheet(self):
         """BarChart object is embedded in the Daily Summary sheet."""

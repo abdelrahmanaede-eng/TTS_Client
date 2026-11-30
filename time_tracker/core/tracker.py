@@ -12,17 +12,14 @@ import logging
 import sys
 import threading
 import time
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
 from time_tracker.core.calculator import (
     AppUsageItem,
     DayMetrics,
-    calculate_day_metrics,
     format_duration_hm,
-    get_day_boundaries,
-    presence_credit_intervals,
 )
 from time_tracker.core.command_bus import CommandBus
 from time_tracker.core.config import APP_VERSION, Config
@@ -33,11 +30,8 @@ from time_tracker.ui.dialogs import (
 )
 from time_tracker.localization.i18n import t
 from time_tracker.core.retention import (
-    active_check_interval_seconds,
-    bucket_records_by_day,
     get_day_app_usage,
     get_day_metrics,
-    metrics_from_summary,
     purge_old_data,
 )
 from time_tracker.system.updater import UpdateInfo, check_for_update
@@ -49,7 +43,11 @@ PAUSE_UNTIL_RESUMED_SECONDS = 86400 * 30  # ~30 days, effectively "until resumed
 SLEEP_WAKE_THRESHOLD_SECONDS = 300.0
 WORKSTATION_LOCK_IDLE_FLOOR_SECONDS = 1800.0
 ACTIVE_CHECK_TIMEOUT_SECONDS = 60
-GRACE_PERIOD_DEFAULT_SECONDS = 180.0
+
+# Clock-in state derived from the authoritative Server attendance record.
+CLOCK_STATE_NOT_STARTED = "not_started"
+CLOCK_STATE_IN = "in"
+CLOCK_STATE_OUT = "out"
 
 
 def _command(method):
@@ -314,11 +312,18 @@ class ActivityTracker:
         self._active_check_popup_started_ts: float = 0.0
         self._active_check_idle_mode: bool = False
 
-        # Day state
-        self._current_date: date = date.today()
+        # Day state (from the tracker's own clock, not the process wall clock).
+        self._current_date: date = self._now_dt_fn().date()
+
+        # Clock-in state. Only a fresh Server attendance record sets these; a
+        # local launch, a Server shift or an overtime window never implies that
+        # the employee started a tracked work session.
+        self._clocked_in: bool = False
+        self._session_today: bool = False
 
         # Local pause and reminders
         self._pause_until_ts: int | None = None
+        self._workstation_locked: bool = False
         self._last_stretch_reminder_ts: int = 0
 
         self._remote_work_session_active: bool = False
@@ -337,22 +342,16 @@ class ActivityTracker:
         self._server_tracking_enabled: bool = True
         self._server_app_tracking_allowed: bool = True
 
-        # Metrics cache (P1-3): the day is recomputed at most every 30 s and the
-        # week/month ranges at most once a minute, unless a mutation forces it.
+        # Metrics cache (P1-3): the captured day is recomputed at most every
+        # 30 s, unless a mutation (clock-in/out, confirmation) forces it.
         self._metrics_ts: float = 0.0
-        self._period_totals_ts: float = 0.0
         self._last_event_ts: int = 0
         self.DAY_METRICS_MAX_AGE = 30.0
-        self.PERIOD_TOTALS_MAX_AGE = 60.0
 
         # Metrics cache
         self._current_status: str = "Active"
         self._today_metrics: DayMetrics | None = None
         self._today_app_usage: list[AppUsageItem] = []
-        self._week_worked_seconds: int = 0
-        self._week_target_seconds: int = int(config.weekly_target_hours * 3600)
-        self._month_worked_seconds: int = 0
-        self._month_target_seconds: int = 0
         self._has_error: bool = False
 
         # Callbacks
@@ -383,16 +382,39 @@ class ActivityTracker:
         return "None"
 
     @property
-    def week_summary_formatted(self) -> str:
-        worked = format_duration_hm(self._week_worked_seconds)
-        target = f"{int(self._week_target_seconds / 3600)}h"
-        return f"{worked} / {target}"
+    def clocked_in(self) -> bool:
+        """True only while a fresh Server attendance session is active."""
+        return self._clocked_in
 
     @property
-    def month_summary_formatted(self) -> str:
-        worked = format_duration_hm(self._month_worked_seconds)
-        target = f"{int(self._month_target_seconds / 3600)}h" if self._month_target_seconds > 0 else "160h"
-        return f"{worked} / {target}"
+    def session_today(self) -> bool:
+        """True once the Server confirmed an attendance session today."""
+        return self._session_today
+
+    @property
+    def clock_state(self) -> str:
+        """Clock-in state: not started, clocked in, or clocked out."""
+        if not self._session_today:
+            return CLOCK_STATE_NOT_STARTED
+        return CLOCK_STATE_IN if self._clocked_in else CLOCK_STATE_OUT
+
+    @property
+    def today_total_seconds(self) -> int:
+        """Today's tray total, gated by the authoritative clock-in state.
+
+        Without a Server-confirmed attendance session there is no work session
+        to accumulate, so the total stays 0 even when Server shift eligibility
+        allowed activity capture. After clock-out the captured day keeps its
+        finalized total.
+        """
+        if not self._session_today:
+            return 0
+        metrics = self._today_metrics
+        return metrics.worked_seconds if metrics else 0
+
+    @property
+    def today_worked_formatted(self) -> str:
+        return format_duration_hm(self.today_total_seconds)
 
     @property
     def has_error(self) -> bool:
@@ -414,16 +436,41 @@ class ActivityTracker:
             return False
         return int(self._time_fn()) < self._pause_until_ts
 
-    def _expire_pause(self) -> bool:
-        """End an expired pause, closing only the pause session (P1-8)."""
-        if self._pause_until_ts is None or int(self._time_fn()) < self._pause_until_ts:
-            return False
+    def _clear_pause(self) -> None:
+        """Drop any pause state, closing only its pause session (P1-8).
+
+        Also closes a pause-flagged break recovered from the database after a
+        restart, where the in-memory pause timer has not been restored. Real
+        breaks are never touched.
+        """
         now_ts = int(self._time_fn())
         self._pause_until_ts = None
         open_break = self.db.get_open_session("break")
         if open_break and int(open_break.get("is_pause") or 0) == 1:
             self.db.end_session("break", now_ts)
+
+    def _expire_pause(self) -> bool:
+        """End an expired pause, closing only the pause session (P1-8)."""
+        if self._pause_until_ts is None or int(self._time_fn()) < self._pause_until_ts:
+            return False
+        self._clear_pause()
         return True
+
+    @property
+    def can_pause_tracking(self) -> bool:
+        """Pause is available only inside a clocked-in, recording session."""
+        return bool(
+            self._clocked_in
+            and self.capture_allowed
+            and not self.is_paused()
+            and not self.is_break_active()
+            and not self._workstation_locked
+        )
+
+    @property
+    def can_resume_tracking(self) -> bool:
+        """Resume is valid only while the attendance session is still active."""
+        return bool(self._clocked_in and self.is_paused())
 
     @property
     def remote_work_session_active(self) -> bool:
@@ -445,9 +492,13 @@ class ActivityTracker:
     def capture_allowed(self) -> bool:
         """Whether activity may be observed right now.
 
-        A prohibited Remote Work session, disabled Server tracking, or missing
-        fresh Server eligibility blocks collection in either launch mode.
+        Attendance is a mandatory boundary: a Server shift or overtime window
+        authorizes nothing on its own. Collection also requires the Server
+        tracking policy, the session's ``trackerAllowed`` flag and an active
+        attendance (clock-in) captured from fresh Server state.
         """
+        if not self._clocked_in:
+            return False
         if self._remote_work_session_active and not self._remote_session_collection_allowed:
             return False
         if not self._server_tracking_enabled:
@@ -465,6 +516,53 @@ class ActivityTracker:
     def set_server_eligible(self, eligible: bool) -> None:
         """Apply the evaluated Server eligibility to activity collection."""
         self._server_eligible = bool(eligible)
+
+    def _reset_presence_cycle(self, now: float | None = None) -> None:
+        """Restart the presence-check timer for a new tracking session."""
+        self._active_check_cycle_start_ts = self._time_fn() if now is None else now
+        self._active_check_idle_mode = False
+        self._active_check_popup_showing = False
+        self._active_check_popup_started_ts = 0.0
+
+    @_command
+    def set_clocked_in(self, clocked_in: bool) -> None:
+        """Apply the authoritative Server clock-in state.
+
+        This is the only input that authorizes the active-presence popup. A
+        fresh Server shift or overtime window authorizes capture but never a
+        tracked work session, so it must not ask "are you still active?".
+        """
+        clocked_in = bool(clocked_in)
+        changed = clocked_in != self._clocked_in
+        self._clocked_in = clocked_in
+        if clocked_in and not self._session_today:
+            self._session_today = True
+            changed = True
+        if not clocked_in:
+            # Clock-out invalidates any pause/resume state with the session.
+            self._clear_pause()
+        if changed:
+            # A session boundary must never inherit elapsed presence time from
+            # outside the session (clock-in) or fire a late popup (clock-out).
+            self._reset_presence_cycle()
+            self._refresh_metrics(force=True)
+
+    @_command
+    def set_session_today(self, session_today: bool) -> None:
+        """Track whether the Server confirmed attendance for the current day.
+
+        Kept separately from ``clocked_in`` so the finalized tray total stays
+        visible after clock-out while a never-clocked-in day shows 0.
+        """
+        session_today = bool(session_today)
+        if session_today == self._session_today:
+            return
+        self._session_today = session_today
+        if not session_today:
+            self._clocked_in = False
+            self._clear_pause()
+            self._reset_presence_cycle()
+        self._refresh_metrics(force=True)
 
     @_command
     def set_remote_work_session_active(self, active: bool) -> None:
@@ -619,13 +717,17 @@ class ActivityTracker:
     # ---------------------------------------------------------
     @_command
     def toggle_pause(self, minutes: int = 30) -> bool:
-        """Pause or unpause tracking."""
+        """Pause or unpause tracking inside the active attendance session.
+
+        Pausing requires an active clock-in and a genuinely recording session;
+        resuming requires the same attendance to still be active. Clock-out
+        clears the state before this can be reached.
+        """
         now_ts = int(self._time_fn())
         if self.is_paused():
-            self._pause_until_ts = None
-            open_break = self.db.get_open_session("break")
-            if open_break and int(open_break.get("is_pause") or 0) == 1:
-                self.db.end_session("break", now_ts)
+            if not self.can_resume_tracking:
+                return False
+            self._clear_pause()
             self._notify("notif_pause_resumed")
             self._refresh_metrics(force=True)
             return False
@@ -633,6 +735,9 @@ class ActivityTracker:
         # A pause must not be layered over a real break session (P1-8).
         if self.is_break_active():
             self._notify("notif_pause_break_open")
+            return False
+
+        if not self.can_pause_tracking:
             return False
 
         if minutes <= 0:
@@ -718,10 +823,7 @@ class ActivityTracker:
             self._continuous_active_seconds = 0.0
             # Decisons 21.4: a wake must also restart the presence-check cycle so
             # no popup appears before the user has had a chance to return.
-            self._active_check_cycle_start_ts = now_time_wall
-            self._active_check_idle_mode = False
-            self._active_check_popup_showing = False
-            self._active_check_popup_started_ts = 0.0
+            self._reset_presence_cycle(now_time_wall)
             # Foreground window may have changed while asleep; invalidate the HWND cache.
             reset_active_app_cache()
 
@@ -731,10 +833,12 @@ class ActivityTracker:
         today = now_dt.date()
         if today != self._current_date:
             self._current_date = today
-            self._active_check_cycle_start_ts = now_time_wall
-            self._active_check_idle_mode = False
-            self._active_check_popup_showing = False
-            self._active_check_popup_started_ts = 0.0
+            # Attendance from the previous day must not leak into today's total,
+            # pause state or presence check before the Server reports again.
+            self._clocked_in = False
+            self._session_today = False
+            self._clear_pause()
+            self._reset_presence_cycle(now_time_wall)
             open_ot = self.db.get_open_session("overtime")
             if open_ot and open_ot.get("source") == "auto":
                 self.db.end_session("overtime", self._last_input_ts)
@@ -783,6 +887,7 @@ class ActivityTracker:
 
         # Check workstation lock state (Win + L)
         locked = self._is_workstation_locked()
+        self._workstation_locked = bool(locked)
         if locked:
             self._idle_seconds = max(self._idle_seconds, WORKSTATION_LOCK_IDLE_FLOOR_SECONDS)
             self._continuous_active_seconds = 0.0
@@ -866,7 +971,7 @@ class ActivityTracker:
         presence-check interval), so a confirmation credits the full period and
         not just the trailing grace.
         """
-        if not self.capture_allowed:
+        if not self.capture_allowed or not self._clocked_in:
             return
         active_app = self._effective_app_name()
         self.db.record_input_event(
@@ -882,6 +987,10 @@ class ActivityTracker:
         """Apply the presence-check outcome on the owner thread."""
         self._active_check_popup_showing = False
         self._active_check_popup_started_ts = 0.0
+        if not self._clocked_in:
+            # A late callback from a popup shown before clock-out must not
+            # credit idle time or enter idle mode outside a tracked session.
+            return
         if confirmed:
             logger.info("ActiveCheck: user confirmed presence — gap credited.")
             confirm_ts = int(self._time_fn())
@@ -895,8 +1004,11 @@ class ActivityTracker:
 
     def _evaluate_active_check(self, now_time_wall: float) -> None:
         """Evaluate whether to prompt user with Cattr-style 'Are you active?' presence check."""
-        if not self.capture_allowed:
-            self._active_check_cycle_start_ts = now_time_wall
+        if not self.capture_allowed or not self._clocked_in:
+            # Capture eligibility (a Server shift or overtime window) is not a
+            # clock-in. Without an authoritative attendance session there is no
+            # tracked work session to ask the user about.
+            self._reset_presence_cycle(now_time_wall)
             return
         if not getattr(self.config, "active_check_enabled", True):
             self._active_check_cycle_start_ts = now_time_wall
@@ -1092,64 +1204,14 @@ class ActivityTracker:
                     except Exception as exc:
                         logger.error("Weekly retention cleanup failed: %s", exc)
 
-    def _range_totals(self, start_d: date, end_d: date, today: date) -> tuple[int, int]:
-        """Return ``(worked_seconds, active_days)`` for [start_d, end_d].
-
-        Raw events are used where available; days already purged by the retention
-        policy are read from ``daily_summary`` so historical totals stay intact.
-        """
-        start_ts = get_day_boundaries(start_d)[0]
-        end_ts = get_day_boundaries(end_d)[1]
-
-        records = self.db.get_input_events_with_details(start_ts, end_ts)
-        credits = presence_credit_intervals(records, active_check_interval_seconds(self.config))
-        sessions = self.db.get_sessions_between(start_ts, end_ts)
-        summaries = {s["date"]: s for s in self.db.get_daily_summaries(start_d, end_d)}
-
-        # PERF-05 / QUAL-03: shared bucket-by-day primitive.
-        records_by_day = bucket_records_by_day(records)
-
-        worked = 0
-        active_days_count = 0
-        cur = start_d
-        while cur <= end_d:
-            key = cur.isoformat()
-            if key in summaries:
-                metrics = metrics_from_summary(self.config, cur, summaries[key])
-            else:
-                d_st, d_et = get_day_boundaries(cur)
-                day_records = records_by_day.get(cur, [])
-                d_ev = [rec[0] for rec in day_records]
-                d_sess = [
-                    s for s in sessions
-                    if int(s["start_ts"]) < d_et
-                    and (s.get("end_ts") is None or int(s["end_ts"]) >= d_st)
-                ]
-                metrics = calculate_day_metrics(
-                    target_date=cur,
-                    events=d_ev,
-                    sessions=d_sess,
-                    daily_target_hours=self.config.daily_target_hours,
-                    grace_seconds=self.config.grace_period_seconds,
-                    is_live=(cur == today),
-                    confirm_credits=credits,
-                )
-
-            worked += metrics.worked_seconds
-            if metrics.has_activity:
-                active_days_count += 1
-            cur += timedelta(days=1)
-
-        return worked, active_days_count
-
     @_command
     def _refresh_metrics(self, force: bool = False) -> None:
-        """Refresh cached metrics on the bus owner thread (P1-3 caching)."""
         """Refresh cached metrics without recomputing everything on every tick.
 
-        Day totals are refreshed at most every 30 s and week/month ranges at most
-        once a minute; explicit mutations (server state, confirmations) and
-        UI actions pass ``force=True`` (P1-3).
+        Day totals are refreshed at most every 30 s; explicit mutations (server
+        state, clock-in/out, confirmations) and UI actions pass ``force=True``
+        (P1-3). Weekly/monthly summaries are Server-owned and are not calculated
+        here.
         """
         self._expire_pause()
         now_wall = float(self._time_fn())
@@ -1168,19 +1230,6 @@ class ActivityTracker:
                 now_ts=int(now_wall),
             )
             self._metrics_ts = now_wall
-            changed = True
-
-        if force or self._period_totals_ts <= 0 or (now_wall - self._period_totals_ts) >= self.PERIOD_TOTALS_MAX_AGE:
-            # Weekly aggregation (current week starting Monday)
-            start_week = today - timedelta(days=today.weekday())
-            self._week_worked_seconds, _ = self._range_totals(start_week, today, today)
-
-            # Monthly aggregation
-            start_month = today.replace(day=1)
-            month_worked, active_days_count = self._range_totals(start_month, today, today)
-            self._month_worked_seconds = month_worked
-            self._month_target_seconds = int(active_days_count * self.config.daily_target_hours * 3600)
-            self._period_totals_ts = now_wall
             changed = True
 
         # Status Priority

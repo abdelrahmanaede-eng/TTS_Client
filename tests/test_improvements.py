@@ -182,9 +182,9 @@ class TestProposal3PDFExport(unittest.TestCase):
         today = date.today()
         start_d = today.replace(day=1)
         end_d = today
-        totals = {"worked": 160.0, "target": 160.0, "overtime": 10.0, "meeting": 15.0, "break": 5.0}
+        totals = {"worked": 160.0, "overtime": 10.0, "meeting": 15.0, "break": 5.0}
         rows = [
-            [today.isoformat(), "Sun", "09:30", "17:30", 8.0, 1.0, 0.5, 0.0, 8.0, 0.0, 0.0]
+            [today.isoformat(), "Sun", "09:30", "17:30", 8.0, 1.0, 0.5, 0.0, 0.0]
         ]
         html = _build_official_pdf_html(
             logo_base64="",
@@ -194,7 +194,6 @@ class TestProposal3PDFExport(unittest.TestCase):
             now_str="2026-11-15 12:00",
             employee_name="Ahmed Ali",
             totals=totals,
-            compliance_pct=100.0,
             rows=rows,
             projects=[{"name": "Client Portal", "worked_hours": 20.0, "sessions": 5, "percentage": 12.5}],
         )

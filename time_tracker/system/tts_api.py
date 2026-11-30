@@ -166,6 +166,8 @@ class TrackerSegmentResult:
     attendance_id: str | None
     project_id: str | None
     code: str | None
+    session_check_in_utc: str | None = None
+    session_check_out_utc: str | None = None
 
 
 @dataclass(frozen=True)
@@ -607,6 +609,12 @@ def parse_segment_batch_result(payload: Any) -> TrackerSegmentBatchResult:
                 attendance_id=_required_id(item, "attendanceId"),
                 project_id=_required_id(item, "projectId"),
                 code=_required_string(item, "code", nullable=True),
+                session_check_in_utc=_optional_utc(
+                    item.get("sessionCheckInUtc"), "Segment result sessionCheckInUtc"
+                ),
+                session_check_out_utc=_optional_utc(
+                    item.get("sessionCheckOutUtc"), "Segment result sessionCheckOutUtc"
+                ),
             )
         )
     return TrackerSegmentBatchResult(

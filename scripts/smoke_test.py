@@ -122,6 +122,8 @@ def simulate_day(tracker: ActivityTracker, clock: Clock, day: date, plan: dict[s
     clock.wall_time = clock.dt.timestamp()
     clock.sys_ticks = int(clock.wall_time * 1000) & 0xFFFFFFFF
     clock.last_input_tick = clock.sys_ticks
+    # Capture is attendance-bound: simulate a Server clock-in for the day.
+    tracker.set_clocked_in(True)
 
     steps = int((8 * 60) / 5)  # 09:30 -> 17:30
     for step in range(steps):
@@ -142,6 +144,10 @@ def simulate_day(tracker: ActivityTracker, clock: Clock, day: date, plan: dict[s
                 tracker.db.end_session("break", int(clock.wall_time))
             if plan.get("confirm_at") == now.time():
                 tracker.record_active_confirmation(int(clock.wall_time))
+            # A day change clears the clock state; in production the Server poll
+            # re-asserts the active attendance. Mirror that here.
+            if not tracker.clocked_in:
+                tracker.set_clocked_in(True)
             tracker._tick(clock.get_time(), clock.get_dt())
 
     # Graceful shutdown of the simulated week: nothing may stay open.

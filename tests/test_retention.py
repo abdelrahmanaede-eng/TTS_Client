@@ -31,7 +31,6 @@ class TestRetentionAggregation(unittest.TestCase):
         self.tmp_path = Path(self.tmp_dir.name)
         self.db = Database(self.tmp_path / "data.db")
         self.config = Config(
-            daily_target_hours=8.0,
             grace_period_seconds=180,
             enable_retention_cleanup=True,
             retention_days=30,
@@ -66,7 +65,6 @@ class TestRetentionAggregation(unittest.TestCase):
             "overtime": m.overtime_seconds,
             "meeting": m.meeting_seconds,
             "break": m.break_seconds,
-            "target": m.target_seconds,
             "chrome": apps.get("chrome.exe", 0),
         }
 

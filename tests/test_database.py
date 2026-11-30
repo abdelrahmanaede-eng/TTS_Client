@@ -15,7 +15,7 @@ class TestConfig(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp_dir:
             cfg_path = Path(tmp_dir) / "config.json"
             cfg = load_config(cfg_path)
-            self.assertEqual(cfg.daily_target_hours, 8.0)
+            self.assertFalse(hasattr(cfg, "daily_target_hours"))
             self.assertEqual(cfg.grace_period_seconds, 180)
             self.assertEqual(cfg.tick_interval_seconds, 5)
             self.assertTrue(cfg.autostart_enabled)
@@ -26,7 +26,7 @@ class TestConfig(unittest.TestCase):
             cfg_path = Path(tmp_dir) / "config.json"
             cfg_path.write_text("{corrupted json contents", encoding="utf-8")
             cfg = load_config(cfg_path)
-            self.assertEqual(cfg.daily_target_hours, 8.0)
+            self.assertFalse(hasattr(cfg, "daily_target_hours"))
             # File should now contain valid JSON
             self.assertNotIn('"work_start"', cfg_path.read_text(encoding="utf-8"))
 

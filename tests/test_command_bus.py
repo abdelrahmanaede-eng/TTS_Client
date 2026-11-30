@@ -126,6 +126,9 @@ class TestTrackerUsesBus(unittest.TestCase):
             tracker.start()
             try:
                 self.assertTrue(tracker._bus.is_running)
+                # Pause requires an active, recording attendance session.
+                tracker.set_server_eligible(True)
+                tracker.set_clocked_in(True)
                 # submit+wait keeps the original synchronous signature.
                 self.assertTrue(tracker.toggle_pause(15))
                 self.assertTrue(tracker.is_paused())

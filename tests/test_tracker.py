@@ -64,7 +64,6 @@ class TestTrackerActiveCheck(unittest.TestCase):
 
         # Work window 09:30 to 17:30 on Mondays
         self.config = Config(
-            daily_target_hours=8.0,
             grace_period_seconds=180,
             active_check_enabled=True,
             active_check_interval_min=3,
@@ -95,6 +94,9 @@ class TestTrackerActiveCheck(unittest.TestCase):
             now_dt_fn=self.env.get_dt,
         )
         self.tracker.set_server_eligible(True)
+        # A presence check requires an authoritative clock-in, not just Server
+        # capture eligibility (a shift or an overtime window).
+        self.tracker.set_clocked_in(True)
 
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
@@ -137,7 +139,6 @@ class TestTrackerActiveCheck(unittest.TestCase):
             target_date=d,
             events=[t0],
             sessions=[],
-            daily_target_hours=8.0,
             grace_seconds=180,
             is_live=False,
         )
@@ -178,7 +179,6 @@ class TestTrackerActiveCheck(unittest.TestCase):
             target_date=d,
             events=events,
             sessions=[],
-            daily_target_hours=8.0,
             grace_seconds=180,
             is_live=False,
         )
@@ -224,7 +224,6 @@ class TestTrackerActiveCheck(unittest.TestCase):
 
         # Settings dialog saves new config with interval = 3 minutes (180s)
         updated_config = Config(
-            daily_target_hours=8.0,
             grace_period_seconds=180,
             active_check_enabled=True,
             active_check_interval_min=3,

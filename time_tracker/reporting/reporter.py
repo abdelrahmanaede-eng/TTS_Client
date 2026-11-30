@@ -164,7 +164,6 @@ def export_report(
     end_date: date,
     open_folder: bool = True,
     output_dir: Path | None = None,
-    half_day_dates: set[date] | None = None,
 ) -> Path:
     """Generate and save Excel report for the date range [start_date, end_date].
 
@@ -216,8 +215,6 @@ def export_report(
         "Meeting Hours (included in Worked)",
         "Break Hours",
         "Overtime Hours",
-        "Target",
-        "Remaining",
         "Unclassified Meeting Hours",
     ]
 
@@ -236,14 +233,12 @@ def export_report(
     total_meeting = 0.0
     total_break = 0.0
     total_overtime = 0.0
-    total_target = 0.0
-    total_remaining = 0.0
     total_unclassified = 0.0
 
     while cur_date <= end_date:
         # Reads daily_summary for days older than the retention window, so the
         # totals of purged days stay exactly the same.
-        metrics = get_day_metrics(db, config, cur_date, half_day_dates=half_day_dates)
+        metrics = get_day_metrics(db, config, cur_date)
         # B17: identical row policy to the CSV export. A day is listed when it has
         # data. The local client has no authoritative work calendar for empty days.
         if not _day_has_data(db, cur_date) and not metrics.has_activity:
@@ -259,8 +254,6 @@ def export_report(
             metrics.meeting_hours,
             metrics.break_hours,
             metrics.overtime_hours,
-            metrics.target_hours,
-            metrics.remaining_hours,
             metrics.unclassified_meeting_hours,
         ]
         ws.append(row_data)
@@ -270,8 +263,6 @@ def export_report(
         total_meeting += metrics.meeting_hours
         total_break += metrics.break_hours
         total_overtime += metrics.overtime_hours
-        total_target += metrics.target_hours
-        total_remaining += metrics.remaining_hours
         total_unclassified += metrics.unclassified_meeting_hours
 
         cur_row = ws.max_row
@@ -300,8 +291,6 @@ def export_report(
         round(total_meeting, 2),
         round(total_break, 2),
         round(total_overtime, 2),
-        round(total_target, 2),
-        round(total_remaining, 2),
         round(total_unclassified, 2),
     ]
     ws.append(total_row)
@@ -326,31 +315,26 @@ def export_report(
     )
     note_cell.font = Font(name="Segoe UI", size=9, italic=True, color="666666")
 
-    # Add Visual Bar Chart (Worked vs Overtime vs Unworked Hours)
+    # Add Visual Bar Chart (Worked vs Overtime Hours)
     if rows_added > 0:
         try:
             chart = BarChart()
             chart.type = "col"
             chart.style = 10
-            chart.title = "Worked vs Overtime vs Unworked Hours"
+            chart.title = "Worked vs Overtime Hours"
             chart.y_axis.title = "Hours"
             chart.x_axis.title = "Date"
             chart.width = 16
             chart.height = 10
 
-            # Worked Hours (Col 5), Overtime Hours (Col 8), and Unworked/Remaining (Col 10)
+            # Worked Hours (Col 5) and Overtime Hours (Col 8)
             data_worked = Reference(ws, min_col=5, min_row=1, max_col=5, max_row=1 + rows_added)
             data_ot = Reference(ws, min_col=8, min_row=1, max_col=8, max_row=1 + rows_added)
-            data_unworked = Reference(ws, min_col=10, min_row=1, max_col=10, max_row=1 + rows_added)
             cats = Reference(ws, min_col=1, min_row=2, max_row=1 + rows_added)
 
             chart.add_data(data_worked, titles_from_data=True)
             chart.add_data(data_ot, titles_from_data=True)
-            chart.add_data(data_unworked, titles_from_data=True)
             chart.set_categories(cats)
-
-            if len(chart.series) >= 3:
-                chart.series[2].tx = SeriesLabel(v="Unworked Hours")
 
             ws.add_chart(chart, "L2")
         except Exception as exc:
@@ -716,18 +700,17 @@ def _daily_summary_rows(
     config: Config,
     start_date: date,
     end_date: date,
-    half_day_dates: set[date] | None = None,
 ) -> tuple[list[list[object]], dict[str, float]]:
     """Rows for the daily summary CSV plus range totals."""
     rows: list[list[object]] = []
     totals = {
         "worked": 0.0, "meeting": 0.0, "break": 0.0, "overtime": 0.0,
-        "target": 0.0, "unclassified": 0.0,
+        "unclassified": 0.0,
     }
 
     cur = start_date
     while cur <= end_date:
-        m = get_day_metrics(db, config, cur, half_day_dates=half_day_dates)
+        m = get_day_metrics(db, config, cur)
         has_data = (
             m.worked_seconds > 0 or m.meeting_seconds > 0
             or m.break_seconds > 0 or m.overtime_seconds > 0
@@ -742,8 +725,6 @@ def _daily_summary_rows(
                 m.meeting_hours,
                 m.break_hours,
                 m.overtime_hours,
-                m.target_hours,
-                m.remaining_hours,
                 m.unclassified_meeting_hours,
             ])
             totals["worked"] += m.worked_hours
@@ -751,7 +732,6 @@ def _daily_summary_rows(
             totals["meeting"] += m.meeting_hours
             totals["break"] += m.break_hours
             totals["overtime"] += m.overtime_hours
-            totals["target"] += m.target_hours
 
         cur += timedelta(days=1)
 
@@ -765,7 +745,6 @@ def export_csv_report(
     end_date: date,
     open_folder: bool = True,
     output_dir: Path | None = None,
-    half_day_dates: set[date] | None = None,
     excel_safe: bool = True,
 ) -> Path:
     """Legacy single-file daily summary CSV. Prefer :func:`export_csv_bundle`."""
@@ -773,7 +752,7 @@ def export_csv_report(
     reports_dir.mkdir(parents=True, exist_ok=True)
     file_path = reports_dir / f"TimeReport_{start_date.isoformat()}_to_{end_date.isoformat()}.csv"
 
-    rows, totals = _daily_summary_rows(db, config, start_date, end_date, half_day_dates)
+    rows, totals = _daily_summary_rows(db, config, start_date, end_date)
     rows.append([])
     rows.append([
         "TOTALS", "", "", "",
@@ -781,8 +760,6 @@ def export_csv_report(
         round(totals["meeting"], 2),
         round(totals["break"], 2),
         round(totals["overtime"], 2),
-        round(totals["target"], 2),
-        "",
         round(totals.get("unclassified", 0.0), 2),
     ])
 
@@ -791,8 +768,7 @@ def export_csv_report(
         [
             "Date", "Day", "First Activity", "Last Activity",
             "Worked Hours", "Meeting Hours (included in Worked)", "Break Hours",
-            "Overtime Hours", "Target Hours", "Remaining Hours",
-            "Unclassified Meeting Hours",
+            "Overtime Hours", "Unclassified Meeting Hours",
         ],
         rows,
         excel_safe=excel_safe,
@@ -814,7 +790,6 @@ def export_csv_bundle(
     end_date: date,
     open_folder: bool = True,
     output_dir: Path | None = None,
-    half_day_dates: set[date] | None = None,
     excel_safe: bool = True,
 ) -> list[Path]:
     """Export daily summary, sessions log, app usage and projects as separate CSVs.
@@ -832,7 +807,7 @@ def export_csv_bundle(
     written: list[Path] = []
 
     # 1. Daily summary
-    rows, totals = _daily_summary_rows(db, config, start_date, end_date, half_day_dates)
+    rows, totals = _daily_summary_rows(db, config, start_date, end_date)
     rows.append([])
     rows.append([
         "TOTALS", "", "", "",
@@ -840,8 +815,6 @@ def export_csv_bundle(
         round(totals["meeting"], 2),
         round(totals["break"], 2),
         round(totals["overtime"], 2),
-        round(totals["target"], 2),
-        "",
         round(totals.get("unclassified", 0.0), 2),
     ])
     written.append(_write_csv_file(
@@ -849,8 +822,7 @@ def export_csv_bundle(
         [
             "Date", "Day", "First Activity", "Last Activity",
             "Worked Hours", "Meeting Hours (included in Worked)", "Break Hours",
-            "Overtime Hours", "Target Hours", "Remaining Hours",
-            "Unclassified Meeting Hours",
+            "Overtime Hours", "Unclassified Meeting Hours",
         ],
         rows,
         excel_safe=excel_safe,
@@ -990,7 +962,6 @@ def _build_official_pdf_html(
     now_str: str,
     employee_name: str,
     totals: dict[str, float],
-    compliance_pct: float,
     rows: list[list[object]],
     projects: list[dict[str, Any]],
 ) -> str:
@@ -1002,7 +973,7 @@ def _build_official_pdf_html(
 
     table_rows_html = []
     for r in rows:
-        if not r or len(r) < 9:
+        if not r or len(r) < 8:
             continue
         d_val = str(r[0])
         day_val = str(r[1])
@@ -1012,13 +983,10 @@ def _build_official_pdf_html(
         meeting_h = hours_to_hm(r[5]) if isinstance(r[5], (int, float)) and float(r[5]) > 0 else "—"
         break_h = hours_to_hm(r[6]) if isinstance(r[6], (int, float)) and float(r[6]) > 0 else "—"
         ot_h = hours_to_hm(r[7]) if isinstance(r[7], (int, float)) and float(r[7]) > 0 else "—"
-        target_h = hours_to_hm(r[8])
 
         is_holiday = "holiday" in str(day_val).lower() or "عطلة" in str(day_val)
-        if isinstance(r[4], (int, float)) and float(r[4]) >= float(r[8] if isinstance(r[8], (int, float)) else 8):
-            status_badge = '<span class="badge badge-success">مكتمل / Done</span>'
-        elif isinstance(r[4], (int, float)) and float(r[4]) > 0:
-            status_badge = '<span class="badge badge-warning">جزئي / Partial</span>'
+        if isinstance(r[4], (int, float)) and float(r[4]) > 0:
+            status_badge = '<span class="badge badge-success">مسجل / Recorded</span>'
         elif is_holiday:
             status_badge = '<span class="badge badge-secondary">عطلة / Holiday</span>'
         else:
@@ -1034,7 +1002,6 @@ def _build_official_pdf_html(
             <td style="text-align: center; color: #b45309;">{ot_h}</td>
             <td style="text-align: center; color: #dc2626;">{meeting_h}</td>
             <td style="text-align: center; color: #4b5563;">{break_h}</td>
-            <td style="text-align: center;">{target_h}</td>
             <td style="text-align: center;">{status_badge}</td>
         </tr>
         """)
@@ -1330,20 +1297,12 @@ def _build_official_pdf_html(
       <div class="kpi-value">{hours_to_hm(totals['worked'])}</div>
     </div>
     <div class="kpi-card">
-      <div class="kpi-title">المستهدف الرسمي (Target)</div>
-      <div class="kpi-value">{hours_to_hm(totals['target'])}</div>
-    </div>
-    <div class="kpi-card">
       <div class="kpi-title">الوقت الإضافي (Overtime)</div>
       <div class="kpi-value" style="color: #b45309;">{hours_to_hm(totals['overtime'])}</div>
     </div>
     <div class="kpi-card">
       <div class="kpi-title">الاجتماعات (Meetings)</div>
       <div class="kpi-value" style="color: #dc2626;">{hours_to_hm(totals['meeting'])}</div>
-    </div>
-    <div class="kpi-card">
-      <div class="kpi-title">نسبة الالتزام (Compliance)</div>
-      <div class="kpi-value" style="color: #0d9488;">{compliance_pct:.1f}%</div>
     </div>
   </div>
 
@@ -1358,7 +1317,6 @@ def _build_official_pdf_html(
         <th style="width: 9%;">إضافي</th>
         <th style="width: 9%;">اجتماعات</th>
         <th style="width: 9%;">استراحات</th>
-        <th style="width: 9%;">المستهدف</th>
         <th style="width: 16%;">الحالة والاعتماد</th>
       </tr>
     </thead>
@@ -1370,8 +1328,7 @@ def _build_official_pdf_html(
         <td style="text-align: center; font-weight: bold; color: #b45309;">{hours_to_hm(totals['overtime'])}</td>
         <td style="text-align: center; font-weight: bold; color: #dc2626;">{hours_to_hm(totals['meeting'])}</td>
         <td style="text-align: center; font-weight: bold; color: #4b5563;">{hours_to_hm(totals['break'])}</td>
-        <td style="text-align: center; font-weight: bold;">{hours_to_hm(totals['target'])}</td>
-        <td style="text-align: center; font-weight: bold; color: #166534;">معتمد {compliance_pct:.1f}%</td>
+        <td style="text-align: center; font-weight: bold; color: #166534;">مسجل</td>
       </tr>
     </tbody>
   </table>
@@ -1419,13 +1376,13 @@ def export_pdf_report(
     end_date: date,
     open_folder: bool = True,
     output_dir: Path | None = None,
-    half_day_dates: set[date] | None = None,
     employee_name: str | None = None,
 ) -> Path:
     """Generate and save an official HR-ready PDF timesheet report with Bussma seal.
     
     Uses Windows built-in headless browser (msedge.exe) to render high quality
-    A4 printable PDF with seal, logo, approval blocks, and compliance breakdown.
+    A4 printable PDF with seal, logo and approval blocks. It reports locally
+    captured durations only; work targets and compliance are Server-owned.
     """
     _aggregate_before_build(db, config)
     reports_dir = output_dir or get_reports_dir()
@@ -1448,13 +1405,12 @@ def export_pdf_report(
         except Exception as exc:
             logger.warning("Could not encode official logo for PDF: %s", exc)
 
-    rows, totals = _daily_summary_rows(db, config, start_date, end_date, half_day_dates)
+    rows, totals = _daily_summary_rows(db, config, start_date, end_date)
     projects = project_breakdown(db, config, start_date, end_date)
 
     report_uid = f"BSS-TR-{start_date.strftime('%Y%m')}-{uuid.uuid4().hex[:8].upper()}"
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     emp = employee_name or "موظف رسمي / Official Staff"
-    compliance_pct = (totals["worked"] / totals["target"] * 100) if totals["target"] > 0 else 100.0
 
     html_content = _build_official_pdf_html(
         logo_base64=logo_base64,
@@ -1464,7 +1420,6 @@ def export_pdf_report(
         now_str=now_str,
         employee_name=emp,
         totals=totals,
-        compliance_pct=compliance_pct,
         rows=rows,
         projects=projects,
     )

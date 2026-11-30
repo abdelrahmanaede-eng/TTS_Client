@@ -106,10 +106,16 @@ class CapturePolicy:
 
     @property
     def capture_allowed(self) -> bool:
+        """Whether the Server permits recording for an active attendance.
+
+        Shift and overtime windows keep their Server meaning for reporting, but
+        they never authorize recording on their own: an active attendance
+        (clock-in) is a mandatory boundary for client capture.
+        """
         return (
             self.tracking_enabled
             and self.tracker_allowed
-            and self.eligibility.eligible
+            and self.eligibility.attendance_active
         )
 
 

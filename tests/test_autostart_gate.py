@@ -88,6 +88,7 @@ def test_eligible_autostart_start_captures_activity(tmp_path) -> None:
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_launch_mode("autostart")
     tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
 
     tracker._tick()
     assert tracker.capture_allowed is True
@@ -99,6 +100,7 @@ def test_losing_eligibility_stops_capture_without_ending_anything(tmp_path) -> N
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_launch_mode("autostart")
     tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
     tracker._tick()
     first = len(db.get_input_events_between(0, 2_000_000_000))
 
@@ -124,6 +126,7 @@ def test_server_eligibility_can_authorize_outside_local_schedule(tmp_path) -> No
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_launch_mode("manual")
     tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
 
     tracker._tick()
     assert tracker.capture_allowed is True
@@ -157,6 +160,8 @@ def test_prohibited_remote_session_records_no_local_or_server_activity(tmp_path)
         active=True,
         tracker_allowed=False,
     )
+    tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
 
     tracker._tick()
     assert db.get_input_events_between(0, 2_000_000_000) == []
@@ -174,6 +179,7 @@ def test_server_tracking_disabled_blocks_capture_and_remote_upload(tmp_path) -> 
         tracker_allowed=True,
     )
     tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
     tracker.set_server_tracking_enabled(False)
 
     tracker._tick()
@@ -193,6 +199,7 @@ def test_server_app_tracking_disabled_uses_disabled_app_name(tmp_path) -> None:
         tracker_allowed=True,
     )
     tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
     tracker.set_server_tracking_enabled(True)
     tracker.set_server_app_tracking_enabled(False)
 
@@ -235,6 +242,7 @@ def test_allowed_remote_session_attaches_server_attribution(tmp_path) -> None:
         tracker_allowed=True,
     )
     tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
 
     tracker._tick()
     details = db.get_input_events_with_remote_details(0, 2_000_000_000)
@@ -257,6 +265,12 @@ def _eligibility_app(*, snapshot, load_state, hello_received, attendance_state, 
 
         def set_server_app_tracking_enabled(self, enabled: bool) -> None:
             self.server_app_tracking_enabled = enabled
+
+        def set_clocked_in(self, clocked_in: bool) -> None:
+            self.clocked_in = bool(clocked_in)
+
+        def set_session_today(self, session_today: bool) -> None:
+            self.session_today = bool(session_today)
 
     app = object.__new__(TrayApp)
     app.launch_mode = "autostart"
@@ -294,7 +308,7 @@ def test_fresh_clock_in_is_stopped_when_tracking_policy_is_unknown() -> None:
     assert app.tracker.server_tracking_enabled is False
 
 
-def test_fresh_shift_can_authorize_when_attendance_state_is_unavailable() -> None:
+def test_fresh_shift_alone_cannot_authorize_without_attendance() -> None:
     now = datetime.now(timezone.utc)
     shift = SimpleNamespace(
         is_day_off=False,
@@ -315,7 +329,10 @@ def test_fresh_shift_can_authorize_when_attendance_state_is_unavailable() -> Non
 
     TrayApp._evaluate_capture_eligibility(app)
 
-    assert app.tracker.server_eligible is True
+    # A shift window is not attendance: without a fresh clock-in state the
+    # client must not enable capture.
+    assert app.tracker.server_eligible is False
+    assert app.tracker.clocked_in is False
 
 
 def test_expired_attendance_authority_does_not_open_autostart_gate() -> None:

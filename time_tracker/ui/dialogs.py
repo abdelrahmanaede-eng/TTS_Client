@@ -1819,7 +1819,7 @@ def show_settings_dialog_async(
             notebook = ttk.Notebook(root)
             notebook.pack(fill="both", expand=True, padx=15, pady=10)
 
-            # Tab 1: General and local preview targets
+            # Tab 1: General settings (targets are Server-owned)
             tab_general, tab_general_outer = make_scrollable(notebook)
             notebook.add(tab_general_outer, text=t("tab_general", lang))
 
@@ -1862,26 +1862,6 @@ def show_settings_dialog_async(
                 wraplength=520,
                 justify="left",
             ).pack(anchor="w", padx=18, pady=(12, 4))
-
-            targets_frame = tk.LabelFrame(
-                tab_general,
-                text=f" {t('sec_local_targets', lang)} ",
-                bg="#f8f9fa",
-                font=("Segoe UI", 9, "bold"),
-                padx=10,
-                pady=5,
-            )
-            targets_frame.pack(fill="x", padx=15, pady=10)
-
-            tk.Label(targets_frame, text=t("lbl_daily_target", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=0, column=0, sticky="e", pady=5, padx=5)
-            target_entry = tk.Entry(targets_frame, font=("Segoe UI", 9), width=8)
-            target_entry.insert(0, str(config.daily_target_hours))
-            target_entry.grid(row=0, column=1, sticky="w", pady=5, padx=5)
-
-            tk.Label(targets_frame, text=t("lbl_weekly_target", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=0, column=2, sticky="e", pady=5, padx=5)
-            weekly_entry = tk.Entry(targets_frame, font=("Segoe UI", 9), width=8)
-            weekly_entry.insert(0, str(config.weekly_target_hours))
-            weekly_entry.grid(row=0, column=3, sticky="w", pady=5, padx=5)
 
             # Tab 3: Reminders & Features
             tab_features, tab_features_outer = make_scrollable(notebook)
@@ -2224,17 +2204,6 @@ def show_settings_dialog_async(
 
             def save_all() -> None:
                 try:
-                    t_val = float(target_entry.get().strip())
-                    w_val = float(weekly_entry.get().strip())
-                except ValueError:
-                    messagebox.showerror(
-                        "Invalid Input",
-                        "Please verify the daily and weekly target hours.",
-                        parent=root,
-                    )
-                    return
-
-                try:
                     act_int = max(1, min(60, int(interval_spin.get().strip())))
                 except ValueError:
                     act_int = 3
@@ -2250,8 +2219,6 @@ def show_settings_dialog_async(
                     backup_keep_val = max(1, int(getattr(config, "backup_keep_count", 8)))
 
                 updated_cfg = Config(
-                    daily_target_hours=t_val,
-                    weekly_target_hours=w_val,
                     grace_period_seconds=config.grace_period_seconds,
                     tick_interval_seconds=config.tick_interval_seconds,
                     autostart_enabled=autostart_var.get(),

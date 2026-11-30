@@ -103,8 +103,8 @@ class TestOutputEscaping(unittest.TestCase):
         html = _build_official_pdf_html(
             "", date(2026, 11, 1), date(2026, 11, 30), "uid", "now",
             self.PAYLOAD,
-            {"worked": 8.0, "target": 8.0, "overtime": 0.0, "meeting": 0.0, "break": 0.0},
-            100.0, [], [{"name": self.PAYLOAD, "worked_hours": 8.0, "sessions": 1, "percentage": 100.0}],
+            {"worked": 8.0, "overtime": 0.0, "meeting": 0.0, "break": 0.0},
+            [], [{"name": self.PAYLOAD, "worked_hours": 8.0, "sessions": 1, "percentage": 100.0}],
         )
         self.assertNotIn(self.PAYLOAD, html)
         self.assertIn("&lt;img", html)

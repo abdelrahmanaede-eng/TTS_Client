@@ -195,7 +195,7 @@ class RemoteUploader:
             self.db.delete_remote_segment(segment_id)
             return True
         if status == "outside":
-            self._resplit_outside(segment_id, session)
+            self._resplit_outside(segment_id, session, item)
             return True
         if status == "refused":
             logger.info(
@@ -220,31 +220,47 @@ class RemoteUploader:
         self._fail_segment(row, item.code or "unknown_status", True)
         return False
 
-    def _resplit_outside(self, segment_id: str, session: Any) -> None:
+    def _resplit_outside(self, segment_id: str, session: Any, item: Any = None) -> None:
         """Re-split a Segment that is not wholly inside the session window.
 
-        Uses a refreshed authoritative session and always assigns a new Segment
-        ID, so the original immutable payload is never rewritten.
+        Uses a refreshed authoritative session (or the closed session window
+        returned on the ``segment_outside_session`` item) and always assigns a
+        new Segment ID, so the original immutable payload is never rewritten.
         """
         segment = self.db.get_remote_segment(segment_id)
         if segment is None:
             return
-        if session is None or not getattr(session, "is_open", False) or not getattr(session, "attendance_id", None):
-            try:
-                session = self.api_client.get_current_session()
-            except Exception as exc:
-                logger.warning("Could not refresh the session for an 'outside' Segment: %s", exc)
-                self._hold_outside_segment(segment_id, "session_refresh_failed")
-                return
 
         start_epoch = int(segment["original_start_epoch"])
         end_epoch = int(segment["original_end_epoch"])
+        now_epoch = int(self._now_fn().timestamp())
         window: tuple[int, int] | None = None
-        if session is not None and getattr(session, "is_open", False) and session.attendance_id:
-            window_start = _parse_epoch(getattr(session, "check_in_utc", None))
-            now_epoch = int(self._now_fn().timestamp())
-            if window_start is not None and str(session.attendance_id) == str(segment["attendance_id"]):
-                window = split_segment_window(start_epoch, end_epoch, window_start, now_epoch)
+
+        item_check_in = _parse_epoch(getattr(item, "session_check_in_utc", None))
+        item_attendance_id = getattr(item, "attendance_id", None)
+        if (
+            item_check_in is not None
+            and item_attendance_id is not None
+            and str(item_attendance_id) == str(segment["attendance_id"])
+        ):
+            item_check_out = _parse_epoch(getattr(item, "session_check_out_utc", None))
+            # Server allows closed-session segments to end up to 5 minutes after clock-out.
+            window_end = (item_check_out + 300) if item_check_out is not None else now_epoch
+            window = split_segment_window(start_epoch, end_epoch, item_check_in, window_end)
+
+        if window is None:
+            if session is None or not getattr(session, "is_open", False) or not getattr(session, "attendance_id", None):
+                try:
+                    session = self.api_client.get_current_session()
+                except Exception as exc:
+                    logger.warning("Could not refresh the session for an 'outside' Segment: %s", exc)
+                    self._hold_outside_segment(segment_id, "session_refresh_failed")
+                    return
+
+            if session is not None and getattr(session, "is_open", False) and session.attendance_id:
+                window_start = _parse_epoch(getattr(session, "check_in_utc", None))
+                if window_start is not None and str(session.attendance_id) == str(segment["attendance_id"]):
+                    window = split_segment_window(start_epoch, end_epoch, window_start, now_epoch)
 
         if window is None:
             logger.warning(

@@ -266,3 +266,30 @@ def test_interrupted_uploads_return_to_the_retry_queue(tmp_path: Path) -> None:
     assert uploader.reset_stale() == 2
     assert db.get_remote_segment(segment_id) is not None
     assert len(db.get_due_remote_event_outbox()) == 1
+
+
+def test_outside_closed_session_resplits_using_item_window(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db, start=BASE - 10, end=BASE + 90)
+    api = FakeApi(
+        segment_results=[
+            TrackerSegmentResult(
+                segment_id=segment_id,
+                status="outside",
+                attendance_id="900",
+                project_id="7",
+                code="segment_outside_session",
+                session_check_in_utc=_iso(BASE),
+                session_check_out_utc=_iso(BASE + 60),
+            )
+        ],
+        session=None,
+    )
+
+    assert _uploader(db, api).send_segments() == 1
+    assert db.get_remote_segment(segment_id) is None
+    due = db.get_due_remote_segment_outbox(now_utc=_iso(BASE + 300))
+    assert len(due) == 1
+    assert due[0]["segment_id"] != segment_id
+    assert due[0]["original_start_epoch"] == BASE
+    assert due[0]["original_end_epoch"] == BASE + 90

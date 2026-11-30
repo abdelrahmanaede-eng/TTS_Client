@@ -469,6 +469,7 @@ def test_mobile_clockout_notifies_only_after_server_confirms_capture_stopped(
     app = tray.TrayApp(database, Config(), tracker, api_client=api_client)
     tracker._server_eligible = True
     tracker._server_tracking_enabled = True
+    tracker._clocked_in = True
     tracker._remote_work_session_active = has_remote_session
     tracker._remote_session_collection_allowed = True
     session = TrackerWorkSession("attendance-1", "project-1", "Project", None, True, True)

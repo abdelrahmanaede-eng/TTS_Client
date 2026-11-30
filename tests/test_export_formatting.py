@@ -46,11 +46,11 @@ class TestDurationFormatting(unittest.TestCase):
 
     def test_pdf_uses_hours_and_minutes(self) -> None:
         rows = [[D.isoformat(), "Mon", "09:00:00", "15:31:00",
-                 1.5167, 0.0, 0.0, 0.0, 8.0, "Partial"]]
+                 1.5167, 0.0, 0.0, 0.0, 0.0]]
         html = _build_official_pdf_html(
             logo_base64="", start_date=D, end_date=D, report_uid="R-1",
-            now_str="now", employee_name="Tester", totals={"worked": 1.5167, "target": 8.0,
-            "overtime": 0.0, "meeting": 0.0, "break": 0.0}, compliance_pct=19.0,
+            now_str="now", employee_name="Tester", totals={"worked": 1.5167,
+            "overtime": 0.0, "meeting": 0.0, "break": 0.0},
             rows=rows, projects=[],
         )
         self.assertIn("1h 31m", html)

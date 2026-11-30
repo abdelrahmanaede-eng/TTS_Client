@@ -105,7 +105,6 @@ class TestCalculatorCore(unittest.TestCase):
         self.assertEqual(metrics.worked_seconds, 7380)
         self.assertEqual(metrics.worked_hours, 2.05)
         self.assertEqual(metrics.overtime_seconds, 0)
-        self.assertEqual(metrics.remaining_hours, 5.95)
 
     def test_weekend_activity_is_not_classified_by_local_calendar(self) -> None:
         """A local weekday setting cannot suppress activity on a Friday."""
@@ -190,24 +189,6 @@ class TestCalculatorCore(unittest.TestCase):
         self.assertEqual(d2_e, session_end)
         self.assertEqual(d2_e - d2_s, 90 * 60)  # 90 min on Tuesday
 
-    def test_remaining_calculation(self) -> None:
-        """Remaining time is max(0, target - worked)."""
-        target_date = date(2026, 11, 9)
-        day_start, _ = get_day_boundaries(target_date)
-
-        # 5 hours of work inside work window
-        events = [day_start + 10 * 3600 + i * 60 for i in range(301)]
-        metrics = calculate_day_metrics(
-            target_date=target_date,
-            events=events,
-            sessions=[],
-            daily_target_hours=8.0,
-        )
-        # B12: a finished day keeps the 180 s tail of its last event (5 h + 3 min).
-        self.assertEqual(metrics.worked_hours, 5.05)
-        self.assertEqual(metrics.target_hours, 8.0)
-        self.assertEqual(metrics.remaining_hours, 2.95)
-
     def test_calculate_app_usage(self) -> None:
         """Verify active application time breakdown and percentages."""
         # Events at minutes: 0 (chrome), 2 (chrome), 5 (Code), 7 (Code), 10 (excel), 12 (excel)
@@ -242,23 +223,6 @@ class TestCalculatorCore(unittest.TestCase):
         # Percentages: 300/720 = 41.7%, 120/720 = 16.7%
         self.assertAlmostEqual(app_map["chrome.exe"].percentage, 41.7, places=1)
         self.assertAlmostEqual(app_map["excel.exe"].percentage, 16.7, places=1)
-
-    def test_half_day_mode_target(self) -> None:
-        """Half-day mode uses 4.0h target hours."""
-        target_date = date(2026, 11, 9)
-        day_start, _ = get_day_boundaries(target_date)
-        # 3 hours of activity
-        events = [day_start + 10 * 3600 + i * 60 for i in range(181)]
-        metrics = calculate_day_metrics(
-            target_date=target_date,
-            events=events,
-            sessions=[],
-            daily_target_hours=4.0,  # Half-day
-        )
-        # 3 h of activity plus the 3-minute day-close tail (B12).
-        self.assertEqual(metrics.target_hours, 4.0)
-        self.assertEqual(metrics.worked_hours, 3.05)
-        self.assertEqual(metrics.remaining_hours, 0.95)
 
     def test_formatting_helpers(self) -> None:
         self.assertEqual(format_duration_hm(3600), "1h 00m")

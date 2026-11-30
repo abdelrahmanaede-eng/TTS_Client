@@ -25,7 +25,6 @@ from time_tracker.core.calculator import (
     calculate_project_usage,
     format_duration_hm,
     get_day_boundaries,
-    half_day_target_hours,
     presence_credit_intervals,
 )
 from time_tracker.core.config import Config
@@ -110,7 +109,8 @@ def metrics_from_summary(config: Config, d: date, summary: dict[str, Any]) -> Da
     meeting = int(summary.get("meeting_sec") or 0)
     break_seconds = int(summary.get("break_sec") or 0)
     has_activity = bool(worked or overtime or meeting or break_seconds)
-    target = int(summary.get("target_sec") or 0) if has_activity else 0
+    # ``target_sec`` is a legacy summary column; the client no longer computes
+    # or displays work targets (the Server owns them).
     return DayMetrics(
         target_date=d,
         day_name=d.strftime("%a"),
@@ -119,8 +119,6 @@ def metrics_from_summary(config: Config, d: date, summary: dict[str, Any]) -> Da
         last_activity_ts=None,
         worked_seconds=worked,
         overtime_seconds=overtime,
-        target_seconds=target,
-        remaining_seconds=max(0, target - worked),
         meeting_seconds=meeting,
         break_seconds=break_seconds,
         unclassified_meeting_seconds=int(summary.get("unclassified_meeting_sec") or 0),
@@ -131,7 +129,6 @@ def get_day_metrics(
     db: Database,
     config: Config,
     d: date,
-    half_day_dates: set[date] | None = None,
     is_live: bool = False,
     now_ts: int | None = None,
     ignore_summary: bool = False,
@@ -143,23 +140,17 @@ def get_day_metrics(
     """
     summary = db.get_daily_summary(d)
     # Raw data is authoritative while it exists (it carries first/last activity and
-    # honours per-call overrides such as a half-day target); the summary is the
+    # uses the same observed-activity model as live metrics); the summary is the
     # fallback for purged days.
     if summary is not None and not ignore_summary and not day_has_raw_data(db, d):
         return metrics_from_summary(config, d, summary)
 
     events, credits, _records = day_inputs(db, config, d)
     sessions = db.get_sessions_between(*get_day_boundaries(d))
-    target_h = (
-        half_day_target_hours(config.daily_target_hours)
-        if (half_day_dates and d in half_day_dates)
-        else config.daily_target_hours
-    )
     return calculate_day_metrics(
         target_date=d,
         events=events,
         sessions=sessions,
-        daily_target_hours=target_h,
         grace_seconds=config.grace_period_seconds,
         is_live=is_live,
         now_ts=now_ts,
@@ -271,7 +262,7 @@ def aggregate_day(db: Database, config: Config, d: date, recompute: bool = False
         overtime_sec=metrics.overtime_seconds,
         meeting_sec=metrics.meeting_seconds,
         break_sec=metrics.break_seconds,
-        target_sec=metrics.target_seconds,
+        target_sec=0,  # legacy column; targets are Server-owned
         app_secs=app_secs,
         project_secs=project_secs,
         data_version=db.get_day_data_version(d.isoformat()),
@@ -285,7 +276,6 @@ def aggregate_day(db: Database, config: Config, d: date, recompute: bool = False
         "meeting_sec": metrics.meeting_seconds,
         "break_sec": metrics.break_seconds,
         "unclassified_meeting_sec": metrics.unclassified_meeting_seconds,
-        "target_sec": metrics.target_seconds,
         "apps": app_secs,
         "projects": project_secs,
     }
@@ -408,7 +398,6 @@ class PeriodTotals:
     overtime_sec: int = 0
     meeting_sec: int = 0
     break_sec: int = 0
-    target_sec: int = 0
     days_with_data: int = 0
     app_secs: dict[str, int] = field(default_factory=dict)
 
@@ -433,8 +422,6 @@ class PeriodTotals:
             "break_sec": self.break_sec,
             "break_hours": round(self.break_sec / 3600.0, 2),
             "break_formatted": format_duration_hm(self.break_sec),
-            "target_sec": self.target_sec,
-            "target_hours": round(self.target_sec / 3600.0, 2),
             "days_with_data": self.days_with_data,
             "top_apps": [
                 {
@@ -480,7 +467,6 @@ def period_totals(
     start: date,
     end: date,
     label: str = "",
-    half_day_dates: set[date] | None = None,
     is_live: bool = False,
 ) -> PeriodTotals:
     """Aggregate a date range using raw data or ``daily_summary`` as appropriate.
@@ -518,11 +504,6 @@ def period_totals(
                 if int(s["start_ts"]) < d_et
                 and (s.get("end_ts") is None or int(s["end_ts"]) >= d_st)
             ]
-            target_h = (
-                half_day_target_hours(config.daily_target_hours)
-                if (half_day_dates and d in half_day_dates)
-                else config.daily_target_hours
-            )
             # Item 5: the current day must use live values so the dashboard,
             # tray and Excel agree with each other.
             day_is_live = bool(is_live and d == date.today())
@@ -530,7 +511,6 @@ def period_totals(
                 target_date=d,
                 events=[rec[0] for rec in day_records],
                 sessions=day_sessions,
-                daily_target_hours=target_h,
                 grace_seconds=config.grace_period_seconds,
                 is_live=day_is_live,
                 now_ts=int(datetime.now().timestamp()) if day_is_live else None,
@@ -547,7 +527,6 @@ def period_totals(
         totals.overtime_sec += metrics.overtime_seconds
         totals.meeting_sec += metrics.meeting_seconds
         totals.break_sec += metrics.break_seconds
-        totals.target_sec += metrics.target_seconds
         if metrics.worked_seconds or metrics.overtime_seconds or metrics.meeting_seconds:
             totals.days_with_data += 1
 
@@ -592,7 +571,6 @@ def build_comparison(
     db: Database,
     config: Config,
     today: date | None = None,
-    half_day_dates: set[date] | None = None,
     is_live: bool = False,
 ) -> dict[str, Any]:
     """Week / month / year totals compared with the previous period."""
@@ -601,11 +579,8 @@ def build_comparison(
 
     for kind in ("week", "month", "year"):
         cur_start, cur_end, prev_start, prev_end = _range_for_period(kind, today)
-        current = period_totals(
-            db, config, cur_start, cur_end, label=kind,
-            half_day_dates=half_day_dates, is_live=is_live,
-        )
-        previous = period_totals(db, config, prev_start, prev_end, label=kind, half_day_dates=half_day_dates)
+        current = period_totals(db, config, cur_start, cur_end, label=kind, is_live=is_live)
+        previous = period_totals(db, config, prev_start, prev_end, label=kind)
 
         result[kind] = {
             "current": current.to_dict(),
@@ -677,7 +652,6 @@ def project_breakdown(
                 target_date=d,
                 events=[r[0] for r in day_records],
                 sessions=day_sessions,
-                daily_target_hours=config.daily_target_hours,
                 grace_seconds=config.grace_period_seconds,
                 is_live=False,
                 confirm_credits=presence_credit_intervals(day_records, interval_sec),

@@ -66,7 +66,6 @@ def test_retired_local_workflow_methods_are_not_exposed(tmp_path) -> None:
 def test_end_of_day_notification_is_suppressed_without_server_eligibility(tmp_path) -> None:
     tracker = ActivityTracker(Database(tmp_path / "data.db"), Config())
     tracker._today_metrics = SimpleNamespace(
-        target_hours=8,
         worked_formatted="0h 00m",
         overtime_formatted="0h 00m",
     )

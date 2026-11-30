@@ -50,7 +50,7 @@ class TestReporter(unittest.TestCase):
             headers = [cell.value for cell in ws[1]]
             expected_headers = [
                 "Date", "Day", "First Activity", "Last Activity",
-                "Worked Hours", "Meeting Hours (included in Worked)", "Break Hours", "Overtime Hours", "Target", "Remaining",
+                "Worked Hours", "Meeting Hours (included in Worked)", "Break Hours", "Overtime Hours",
                 "Unclassified Meeting Hours",
             ]
             self.assertEqual(headers, expected_headers)
@@ -81,8 +81,7 @@ class TestReporter(unittest.TestCase):
             self.assertEqual(data_row[5], 0.0)  # Meeting Hours
             self.assertEqual(data_row[6], 0.0)  # Break Hours
             self.assertEqual(data_row[7], 0.0)  # Overtime Hours
-            self.assertEqual(data_row[8], 8.0)  # Target
-            self.assertEqual(data_row[9], 6.95)  # Remaining
+            self.assertEqual(data_row[8], 0.0)  # Unclassified Meeting Hours
 
             # Check Totals row
             total_row = [cell.value for cell in ws[3]]
@@ -91,20 +90,19 @@ class TestReporter(unittest.TestCase):
             self.assertEqual(total_row[5], 0.0)  # sum of meetings
             self.assertEqual(total_row[6], 0.0)  # sum of breaks
             self.assertEqual(total_row[7], 0.0)  # sum of overtime
-            self.assertEqual(total_row[8], 8.0)
-            self.assertEqual(total_row[9], 6.95)
+            self.assertEqual(total_row[8], 0.0)  # sum of unclassified
 
             # Ensure static values, not formula strings
             for cell in ws[3]:
                 if cell.value:
                     self.assertFalse(str(cell.value).startswith("="))
 
-            # Check Chart existence and series (Worked, Overtime, Unworked)
+            # Check Chart existence and series (Worked, Overtime)
             self.assertGreaterEqual(len(ws._charts), 1)
             chart = ws._charts[0]
             chart_title_str = str(chart.title.text.rich.p[0].r[0].t) if hasattr(chart.title, 'text') and hasattr(chart.title.text, 'rich') else str(chart.title)
-            self.assertIn("Unworked", chart_title_str)
-            self.assertEqual(len(chart.series), 3)
+            self.assertIn("Overtime", chart_title_str)
+            self.assertEqual(len(chart.series), 2)
 
     def test_export_csv_report(self) -> None:
         import csv
@@ -132,7 +130,8 @@ class TestReporter(unittest.TestCase):
                 self.assertGreater(len(reader), 2)
                 headers = reader[0]
                 self.assertIn("Worked Hours", headers)
-                self.assertIn("Target Hours", headers)
+                self.assertNotIn("Target Hours", headers)
+                self.assertNotIn("Remaining Hours", headers)
                 # Last non-empty row should be TOTALS
                 totals_row = [r for r in reader if r and r[0] == "TOTALS"]
                 self.assertEqual(len(totals_row), 1)

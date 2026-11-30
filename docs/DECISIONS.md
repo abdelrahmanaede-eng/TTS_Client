@@ -160,8 +160,6 @@ Every persisted setting is listed here. `GET`/defaults live in `config.py` (`DEF
 | `work_start` | `"HH:MM"` | `"09:30"` | Legacy local-history working window; no longer editable or authoritative for Server attendance. |
 | `work_end` | `"HH:MM"` | `"17:30"` | Legacy local-history working window; no longer editable or authoritative for Server attendance. |
 | `work_days` | list of `Mon`…`Sun` | `["Sun","Mon","Tue","Wed","Thu"]` | Legacy local-history work days; official shifts come from TTS Server. |
-| `daily_target_hours` | float | `8.0` | Daily target (*default, configurable*); half-day mode temporarily halves it. |
-| `weekly_target_hours` | float | `40.0` | Weekly target used by summaries. |
 | `grace_period_seconds` | int | `180` | Trailing grace credited after each input event. |
 | `tick_interval_seconds` | int | `5` | Tracker polling interval. |
 | `autostart_enabled` | bool | `true` | Register the app in the per-user Windows Startup folder. |
@@ -185,7 +183,7 @@ Every persisted setting is listed here. `GET`/defaults live in `config.py` (`DEF
 Internal state that is stored through the `settings` table (not `config.json`): `current_project_id`, `last_update_check_date`, `last_backup_date`, `last_export_date`, plus migration markers used by `_init_db()`.
 
 ### 3. Smart Notifications & Reminders
-- **End-of-Day Summary:** At `work_end` (default, configurable), sends a single summary notification: *"Worked Xh Ym of <daily target> | Overtime: 0h 00m"* using the configured target.
+- **End-of-Day Summary:** Removed. The client has no local work target or end-of-day target summary; official daily figures belong to the TTS Server.
 - **Long Meeting Reminder:** If a meeting exceeds 2 hours (120 min), sends a polite alert to prevent accidental runaway sessions.
 - **Continuous Work Health Reminder:** If an employee types/moves mouse continuously for `stretch_reminder_minutes` (default 2 hours) without pause, sends a friendly reminder to take a stretch.
 
@@ -199,9 +197,9 @@ Internal state that is stored through the `settings` table (not `config.json`): 
 ### 6. Excel Visual Bar Chart
 - Automatic clustered column chart comparing `Worked Hours` vs `Overtime Hours` embedded directly on the `Daily Summary` sheet.
 
-### 7. Pause Tracking & Half-Day Mode
-- **Pause Tracking:** Temporarily pauses tracking for personal PC use (15m, 30m, 1h, or until resumed).
-- **Half-Day Mode:** Halves today's `daily_target_hours` (e.g. 4 h on a default 8 h day) from the tray menu without modifying permanent config.
+### 7. Pause Tracking
+- **Pause Tracking:** Temporarily pauses tracking for personal PC use (15m, 30m, 1h, or until resumed). It is available only while the employee is clocked in, the Server permits recording, and the tracker is actually recording. Resume is available only while the same attendance remains active, and clock-out clears the pause state.
+- **Half-Day Mode:** Retired together with all client-side targets. It no longer has a config key, tray action, or calculation.
 
 ### 8. Auto Backup, Auto Export & Multi-Employee Manager Aggregator
 - Automatic weekly SQLite backup in `%USERPROFILE%\Documents\TimeTracker\Backups` using SQLite's native `sqlite3.Connection.backup()` API for consistent point-in-time snapshots during active WAL mode.
@@ -413,8 +411,8 @@ These six decisions are authoritative for the calculator, `retention`/`daily_sum
 1. **P0-1 Break accounting** implemented as D2; `manual_break_seconds` and `idle_break_seconds` were replaced by one disjoint `break_seconds` in `calculator.py`.
 2. **P0-2 Window validation** in `is_valid_config`, `load_config` and the Settings dialog (message key `err_work_end_before_start`).
 3. **P0-3 Single instance** uses only `Local\TimeTrackerSingleton`, so every Windows user / RDP session runs an instance; the message now says *"already running in the system tray for this Windows user"*.
-4. **P0-4 Half-day** target is `daily_target_hours / 2` through `calculator.half_day_target_hours()`, used by `retention`, `tracker` and the tray label/toast, which show the real number.
-5. **P0-5 i18n** - the missing keys were eliminated by reusing existing ones (`sec_work_hours`, `lbl_work_start`, `lbl_work_end`, `lbl_daily_target`, `lbl_weekly_target`, `sec_work_days`, `custom_export_btn`, `custom_export_cancel`, `custom_export_err_date`). `tests/test_audit_fixes.py` scans every literal `t("...")` call in the package and asserts the key exists in both EN and AR, and that both dictionaries have identical key sets.
+4. **P0-4 Half-day** was a historical local target override (`daily_target_hours / 2`). It has since been retired with all client-side targets.
+5. **P0-5 i18n** - the missing keys were eliminated by reusing existing ones (`sec_work_hours`, `lbl_work_start`, `lbl_work_end`, `sec_work_days`, `custom_export_btn`, `custom_export_cancel`, `custom_export_err_date`); the target labels were later removed entirely. `tests/test_audit_fixes.py` scans every literal `t("...")` call in the package and asserts the key exists in both EN and AR, and that both dictionaries have identical key sets.
 6. **P0-6 Dialog flag** - releasing the flag is a module-level `_release_dialog_flag()` used both by the dialog cleanup and by the `dispatch_to_ui` failure handler, and `_dialog_lock` is an `RLock` because claiming the flag and refreshing the heartbeat both take it (a plain `Lock` deadlocked).
 7. **P0-7 Update path** - `is_plain_filename()` plus `resolve_installer_path()` reject separators, `..`, drives and UNC prefixes, assert that the resolved parent equals the resolved source folder, keep the SHA-256 check, and report `update_rejected` to the user.
 
@@ -716,10 +714,12 @@ three real defects that still broke RTL and heavy layouts:
 ### Decision
 
 The Desktop is a client of the TTS Server, not a second local attendance system.
-Server eligibility gates activity capture in both manual and autostart modes:
-a fresh eligible shift, active attendance/clock-in, or applicable
-pending/approved overtime request is required. Manual launch remains possible,
-but it cannot bypass this gate or trigger a local overtime prompt.
+Server eligibility gates activity capture in both manual and autostart modes,
+but attendance is the mandatory boundary: a fresh active attendance/clock-in is
+required in addition to the Server tracking policy. A shift or an applicable
+pending/approved overtime request never authorizes recording on its own.
+Manual launch, autostart, and recovery cannot bypass this gate, and clock-out
+stops recording and invalidates pause/session state.
 
 Retire from the user-facing application:
 
@@ -789,3 +789,41 @@ also render Latin runs in the wrong visual order.
 4. **Platform limit:** the submenu arrow side in the pystray/native Windows menu is OS-controlled
    and cannot be mirrored from Python; the text itself is right-aligned and correctly ordered.
 5. **Tests** — `tests/test_rtl_widgets.py` (6, pure layout + source wiring). Full suite: **332 passed**.
+
+## 36. Attendance-bound capture, gated Pause, and removal of client targets (2026-11-30)
+
+### Observation
+Capture eligibility was the OR of shift, attendance, and overtime, so a shift or
+an overtime window could keep recording while no attendance session existed.
+Pause could also be triggered without a clock-in, the tray exposed the raw data
+folder, and the client still carried daily/weekly targets, progress and
+remaining-hours calculations that duplicate (and can contradict) the Server.
+
+### Decision
+1. **Attendance is mandatory.** `CapturePolicy.capture_allowed` requires
+   `eligibility.attendance_active` in addition to `trackingEnabled` and
+   `trackerAllowed`. `ActivityTracker.capture_allowed` additionally requires the
+   fresh `_clocked_in` state, so startup, recovery, and background ticks cannot
+   record before clock-in or after clock-out. Shift/overtime remain Server
+   eligibility reasons but never authorize recording alone.
+2. **Pause is attendance- and recording-bound.** `can_pause_tracking` requires
+   clock-in, capture permission, no pause, and an unlocked workstation;
+   `can_resume_tracking` requires the same attendance still active. The tray
+   menu and `toggle_pause()` both enforce these rules. `set_clocked_in(False)`,
+   `set_session_today(False)`, and a day change clear pause state; recovery also
+   closes a persisted pause-flagged break without touching real breaks.
+3. **No client targets.** `daily_target_hours`, `weekly_target_hours`, half-day
+   overrides, target/progress/remaining fields, the settings target UI, and the
+   Excel/CSV/PDF/dashboard target columns and KPI cards are removed. The legacy
+   `daily_summary.target_sec` column is retained for schema compatibility and is
+   written as 0. Targets and official totals are Server-owned; the local Today
+   Total is only the attendance-bound captured duration (0 before clock-in).
+4. **No raw-data-folder UI.** The tray "Open Data Folder" item and its callback
+   are removed. Log-folder and diagnostics access remain, and the database and
+   data directory are neither deleted nor moved.
+5. **Tests** — new `tests/test_attendance_boundaries.py` covers policy-level
+   shift/overtime rejection, no clock-in/no recording, clock-out stopping
+   recording, recovery, pause availability/Resume/clock-out invalidation, zero
+   Today Total, target removal, and data-folder UI removal. Existing calculator,
+   reporter, retention, autostart, tracking-clock, integration, PDF and i18n
+   tests were updated. Full suite: **434 passed**; `compileall` clean.

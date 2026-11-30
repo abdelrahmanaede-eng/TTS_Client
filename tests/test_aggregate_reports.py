@@ -13,7 +13,7 @@ from scripts.aggregate_reports import aggregate_employee_reports
 
 HEADER = [
     "Date", "Day", "First", "Last", "Worked", "Meeting", "Break",
-    "Overtime", "Target", "Remaining",
+    "Overtime",
 ]
 
 
@@ -44,14 +44,14 @@ class TestAggregateEmployeeReports(unittest.TestCase):
             make_report(
                 folder / "TimeReport_alice.xlsx",
                 [
-                    ["2026-11-09", "Mon", "09:00", "17:00", 8.0, 1.0, 0.5, 0.0, 8.0, 0.0],
-                    ["2026-11-10", "Tue", "09:00", "17:00", "not-a-number", 0, 0, 0, 8, 8],
-                    ["2026-11-11", "Wed", "09:00", "17:00", 7.5, 0.0, 0.0, 0.5, 8.0, 0.5],
+                    ["2026-11-09", "Mon", "09:00", "17:00", 8.0, 1.0, 0.5, 0.0],
+                    ["2026-11-10", "Tue", "09:00", "17:00", "not-a-number", 0, 0, 0],
+                    ["2026-11-11", "Wed", "09:00", "17:00", 7.5, 0.0, 0.0, 0.5],
                 ],
             )
             make_report(
                 folder / "TimeReport_bob.xlsx",
-                [["2026-11-09", "Mon", "09:00", "17:00", 6.0, 0.0, 0.0, 0.0, 8.0, 2.0]],
+                [["2026-11-09", "Mon", "09:00", "17:00", 6.0, 0.0, 0.0, 0.0]],
             )
 
             out = aggregate_employee_reports(folder, output_file=folder / "team.xlsx")

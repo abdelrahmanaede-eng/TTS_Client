@@ -159,7 +159,6 @@ class TestMeetingOverlappingBreak(unittest.TestCase):
             target_date=d,
             events=[],
             sessions=sessions,
-            daily_target_hours=8.0,
             grace_seconds=180,
             is_live=False,
         )

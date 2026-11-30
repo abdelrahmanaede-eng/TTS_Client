@@ -25,8 +25,6 @@ LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_LOG_LEVEL = "INFO"
 
 DEFAULT_CONFIG: dict[str, Any] = {
-    "daily_target_hours": 8.0,
-    "weekly_target_hours": 40.0,
     "grace_period_seconds": 180,
     "tick_interval_seconds": 5,
     "autostart_enabled": True,
@@ -108,8 +106,6 @@ def resolve_writable_dir(candidates: list[Path], fallback: Path) -> Path:
 
 @dataclass
 class Config:
-    daily_target_hours: float = 8.0
-    weekly_target_hours: float = 40.0
     grace_period_seconds: int = 180
     tick_interval_seconds: int = 5
     autostart_enabled: bool = True
@@ -145,15 +141,7 @@ def is_valid_config(data: Any) -> bool:
     if not isinstance(data, dict):
         return False
 
-    required_keys = ["daily_target_hours"]
-    for key in required_keys:
-        if key not in data:
-            return False
-
-    # Check numeric bounds
-    if not (isinstance(data["daily_target_hours"], (int, float)) and data["daily_target_hours"] > 0):
-        return False
-
+    # The client has no required numeric settings: work targets are Server-owned.
     return True
 
 
@@ -178,8 +166,6 @@ def load_config(path: Path | None = None) -> Config:
         merged.update(data)
 
         cfg = Config(
-            daily_target_hours=float(merged["daily_target_hours"]),
-            weekly_target_hours=float(merged.get("weekly_target_hours", 40.0)),
             grace_period_seconds=int(merged.get("grace_period_seconds", 180)),
             tick_interval_seconds=int(merged.get("tick_interval_seconds", 5)),
             autostart_enabled=bool(merged.get("autostart_enabled", True)),
@@ -198,8 +184,15 @@ def load_config(path: Path | None = None) -> Config:
             enable_dashboard_server=bool(merged.get("enable_dashboard_server", True)),
             log_level=normalize_log_level(merged.get("log_level", DEFAULT_LOG_LEVEL)),
         )
-        if {"work_start", "work_end", "work_days", "holidays"}.intersection(data):
-            logger.info("Removing obsolete local work schedule from configuration.")
+        if {
+            "work_start",
+            "work_end",
+            "work_days",
+            "holidays",
+            "daily_target_hours",
+            "weekly_target_hours",
+        }.intersection(data):
+            logger.info("Removing obsolete local work schedule and target settings from configuration.")
             cfg.save(config_path)
         return cfg
 

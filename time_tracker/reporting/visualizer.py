@@ -7,7 +7,7 @@ Provides rich visual representations inspired by ActivityWatch:
      - Top Applications horizontal progress bars with durations & percentages
      - Hourly stacked bar chart (hours 0..23: Work vs Meeting vs Break vs Overtime)
      - Donut distribution chart
-     - KPI cards (Worked, Target, Overtime, Meeting, Break)
+     - KPI cards (Worked, Overtime, Meeting, Break)
      - Detailed Sessions Log
 
 Generates a standalone, 100% local, offline-capable HTML dashboard and opens it
@@ -358,7 +358,6 @@ def _get_past_14_days_summary(db: Database, config: Config, target_date: date) -
             "is_target_day": cur_d == target_date,
             "worked_hours": m.worked_hours,
             "overtime_hours": m.overtime_hours,
-            "target_hours": m.target_hours,
             "has_data": (len(evs) > 0 or len(sess) > 0 or summary is not None),
         })
     return days
@@ -585,9 +584,6 @@ def _build_single_day_data(
     for b in app_blocks:
         b["color"] = app_colors.get(b["app"], "#78909c")
 
-    target_h = metrics.target_hours
-    progress_pct = min(100.0, round((metrics.worked_hours / target_h) * 100.0, 1)) if target_h > 0 else 0.0
-
     return {
         "date_str": d.strftime("%Y-%m-%d"),
         "date_display": d.strftime("%A, %B %d, %Y"),
@@ -595,8 +591,6 @@ def _build_single_day_data(
         "has_activity": metrics.has_activity,
         "worked_hours": metrics.worked_hours,
         "worked_formatted": metrics.worked_formatted,
-        "target_hours": metrics.target_hours,
-        "progress_pct": progress_pct,
         "overtime_hours": metrics.overtime_hours,
         "overtime_formatted": metrics.overtime_formatted,
         "meeting_hours": metrics.meeting_hours,
@@ -605,8 +599,6 @@ def _build_single_day_data(
         "unclassified_meeting_formatted": metrics.unclassified_meeting_formatted,
         "break_hours": metrics.break_hours,
         "break_formatted": metrics.break_formatted,
-        "remaining_hours": metrics.remaining_hours,
-        "remaining_formatted": metrics.remaining_formatted,
         "first_activity": metrics.first_activity_formatted,
         "last_activity": metrics.last_activity_formatted,
         "total_events": len(events),
@@ -621,9 +613,6 @@ def _build_single_day_data(
         "activity_log": activity_log,
         "is_summarized": is_summarized,
         "projects": [] if summary_only else project_breakdown(db, config, d, d),
-        "config": {
-            "daily_target": config.daily_target_hours,
-        }
     }
 
 
@@ -1005,8 +994,6 @@ def generate_dashboard_html(
   .kpi-ot::before {{ background: var(--accent-overtime); }}
   .kpi-meeting::before {{ background: var(--accent-meeting); }}
   .kpi-break::before {{ background: var(--accent-break); }}
-  .kpi-late::before {{ background: #ef4444; }}
-  .kpi-rem::before {{ background: #8b5cf6; }}
 
   .kpi-title {{
     font-size: 12px;
@@ -1331,7 +1318,7 @@ def generate_dashboard_html(
   <div class="history-card">
     <div class="history-header">
       <span>14-Day Activity Trend</span>
-      <span id="history-target-sub">Daily Target: {data['target_hours']}h</span>
+      <span id="history-scope-sub">Attendance-bounded local activity</span>
     </div>
     <div class="history-bars" id="history-bars-container"></div>
   </div>
@@ -1341,7 +1328,7 @@ def generate_dashboard_html(
     <div class="kpi-card kpi-worked">
       <div class="kpi-title">Worked Time</div>
       <div class="kpi-val" id="kpi-val-worked">{data['worked_formatted']}</div>
-      <div class="kpi-sub" id="kpi-sub-worked">{data['progress_pct']}% of {data['target_hours']}h target</div>
+      <div class="kpi-sub" id="kpi-sub-worked">Locally captured while clocked in</div>
     </div>
     <div class="kpi-card kpi-ot">
       <div class="kpi-title">Overtime</div>
@@ -1357,11 +1344,6 @@ def generate_dashboard_html(
       <div class="kpi-title">Break / Idle</div>
       <div class="kpi-val" id="kpi-val-break">{data['break_formatted']}</div>
       <div class="kpi-sub">Gaps & recorded breaks</div>
-    </div>
-    <div class="kpi-card kpi-rem">
-      <div class="kpi-title">Remaining to Local Goal</div>
-      <div class="kpi-val" id="kpi-val-rem">{data['remaining_formatted']}</div>
-      <div class="kpi-sub" id="kpi-sub-rem">Daily target: {data['target_hours']}h</div>
     </div>
   </div>
 
@@ -1509,7 +1491,6 @@ function getEmptyDay(dateStr) {{
   const dayNames = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
   const dName = isNaN(dt.getTime()) ? "" : dayNames[dt.getDay()];
   const display = isNaN(dt.getTime()) ? dateStr : dt.toLocaleDateString("en-US", {{ weekday: 'long', year: 'numeric', month: 'long', day: 'numeric' }});
-  const targetH = 0.0;
 
   return {{
     date_str: dateStr,
@@ -1518,16 +1499,12 @@ function getEmptyDay(dateStr) {{
     has_activity: false,
     worked_hours: 0.0,
     worked_formatted: "00h 00m",
-    target_hours: targetH,
-    progress_pct: 0.0,
     overtime_hours: 0.0,
     overtime_formatted: "00h 00m",
     meeting_hours: 0.0,
     meeting_formatted: "00h 00m",
     break_hours: 0.0,
     break_formatted: "00h 00m",
-    remaining_hours: targetH,
-    remaining_formatted: `${{String(Math.floor(targetH)).padStart(2, '0')}}h 00m`,
     first_activity: "—",
     last_activity: "—",
     total_events: 0,
@@ -1925,9 +1902,7 @@ function selectDay(dateStr) {{
   if (dateDisp) dateDisp.innerText = CURRENT_DATA.date_display;
 
   const kWorked = document.getElementById("kpi-val-worked");
-  const kWorkedSub = document.getElementById("kpi-sub-worked");
   if (kWorked) kWorked.innerText = CURRENT_DATA.worked_formatted;
-  if (kWorkedSub) kWorkedSub.innerText = `${{CURRENT_DATA.progress_pct}}% of ${{CURRENT_DATA.target_hours}}h target`;
 
   const kOt = document.getElementById("kpi-val-ot");
   if (kOt) kOt.innerText = CURRENT_DATA.overtime_formatted;
@@ -1937,11 +1912,6 @@ function selectDay(dateStr) {{
 
   const kBreak = document.getElementById("kpi-val-break");
   if (kBreak) kBreak.innerText = CURRENT_DATA.break_formatted;
-
-  const kRem = document.getElementById("kpi-val-rem");
-  const kRemSub = document.getElementById("kpi-sub-rem");
-  if (kRem) kRem.innerText = CURRENT_DATA.remaining_formatted;
-  if (kRemSub) kRemSub.innerText = `Daily target: ${{CURRENT_DATA.target_hours}}h`;
 
   const appsCount = document.getElementById("apps-active-count");
   if (appsCount) appsCount.innerText = `${{(CURRENT_DATA.app_usage || []).length}} apps active`;
