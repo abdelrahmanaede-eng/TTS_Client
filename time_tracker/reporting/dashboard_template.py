@@ -441,6 +441,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .shift-legend b { color: var(--text); font-weight: 600; }
   .official-bars { height: 150px; }
   .official-bars.is-empty-state { display: block; height: auto; min-height: 0; }
+  #official-content.is-refreshing { opacity: 0.5; transition: opacity 0.15s ease; }
   .official-col { cursor: default; }
   .bar-idle {
     width: 100%; max-width: 44px;
@@ -1488,6 +1489,11 @@ let ACTIVE_VIEW = 'summary';
 let ACTIVE_PERIOD = 'week';
 let currentLogFilter = 'all';
 let OFFICIAL_LAST = null;
+let OFFICIAL_DATE = null;
+let OFFICIAL_ERROR = null;
+// Monotonic request id: a slow response for an older date must never overwrite
+// the figures of the date the user is looking at now.
+let OFFICIAL_FETCH_SEQ = 0;
 let PREVIOUS_DATE = null;
 let OFFICIAL_RESULT_VERSION = null;
 
@@ -1653,7 +1659,14 @@ function setLang(lang) {
   withScrollAnchor(renderSelectedDay);
   renderComparison();
   updateServerStatusBanner(ROOT_DATA);
-  if (ACTIVE_VIEW === 'official' && OFFICIAL_LAST) renderOfficial(OFFICIAL_LAST);
+  if (ACTIVE_VIEW === 'official') {
+    if (OFFICIAL_LAST && OFFICIAL_DATE === ACTIVE_DATE) {
+      renderOfficial(OFFICIAL_LAST);
+    } else if (OFFICIAL_ERROR) {
+      // applyStaticI18n() reset the state node to "Loading…"; restore the error.
+      showOfficialError(OFFICIAL_ERROR);
+    }
+  }
 }
 
 /* =====================================================================
@@ -2268,6 +2281,12 @@ function selectDay(dateStr, opts) {
   if (!known && (SERVER_PORT || location.port)) {
     fetchLiveDashboardData(false);
   }
+
+  // The Official tab is scoped to ACTIVE_DATE, so reload it for the new day.
+  // Without this the tab kept showing the previous day's server figures.
+  if (ACTIVE_VIEW === 'official') {
+    fetchOfficialDashboardData(false);
+  }
 }
 
 function onDateInputChange(val) { if (val) selectDay(val); }
@@ -2720,7 +2739,23 @@ function renderOfficial(json) {
   }
 }
 
+function showOfficialError(message) {
+  const state = document.getElementById('official-state');
+  const content = document.getElementById('official-content');
+  OFFICIAL_ERROR = message;
+  if (state) {
+    state.style.display = 'block';
+    state.textContent = t('official.failed', { msg: message });
+  }
+  if (content) {
+    content.classList.remove('is-refreshing');
+    content.style.display = 'none';
+  }
+}
+
 async function fetchOfficialDashboardData(showLoading) {
+  const seq = ++OFFICIAL_FETCH_SEQ;
+  const requestedDate = ACTIVE_DATE;
   const state = document.getElementById('official-state');
   const content = document.getElementById('official-content');
   const refresh = document.getElementById('official-refresh-btn');
@@ -2728,7 +2763,10 @@ async function fetchOfficialDashboardData(showLoading) {
     state.style.display = 'block';
     state.textContent = t('official.loading');
   }
-  if (content) content.style.display = 'none';
+  // A background refresh (date change, auto-poll) keeps the current figures on
+  // screen until the new ones arrive, so stepping through days does not flash.
+  if (showLoading && content) content.style.display = 'none';
+  if (!showLoading && content) content.classList.add('is-refreshing');
   if (refresh) refresh.textContent = t('official.refreshing');
 
   try {
@@ -2742,10 +2780,13 @@ async function fetchOfficialDashboardData(showLoading) {
       { headers: { 'Authorization': 'Bearer ' + token } }
     );
     const json = await resp.json();
+    if (seq !== OFFICIAL_FETCH_SEQ) return;  // a newer request already won
     if (!resp.ok || !json.success) {
       throw new Error(json.message || ('Server HTTP ' + resp.status));
     }
     OFFICIAL_LAST = json;
+    OFFICIAL_DATE = requestedDate;
+    OFFICIAL_ERROR = null;
     OFFICIAL_RESULT_VERSION = json.resultVersion;
     renderOfficial(json);
 
@@ -2788,15 +2829,18 @@ async function fetchOfficialDashboardData(showLoading) {
     }
 
     if (state) state.style.display = 'none';
-    if (content) content.style.display = 'block';
-  } catch (err) {
-    if (state) {
-      state.style.display = 'block';
-      state.textContent = t('official.failed', { msg: err.message });
+    if (content) {
+      content.classList.remove('is-refreshing');
+      content.style.display = 'block';
     }
-    if (content) content.style.display = 'none';
+  } catch (err) {
+    if (seq !== OFFICIAL_FETCH_SEQ) return;
+    // Never leave a payload on screen that belongs to another day.
+    OFFICIAL_LAST = null;
+    OFFICIAL_DATE = null;
+    showOfficialError(err.message);
   } finally {
-    if (refresh) refresh.textContent = t('official.refresh');
+    if (seq === OFFICIAL_FETCH_SEQ && refresh) refresh.textContent = t('official.refresh');
   }
 }
 
