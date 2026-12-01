@@ -412,6 +412,45 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .history-col.active-day .day-label { color: var(--accent); font-weight: 600; }
   .day-num { font-size: 10px; color: var(--text-faint); opacity: 0.7; }
 
+  /* ---------------- Official server tab ---------------- */
+  .official-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
+  .kpi-idle .kpi-mark { background: var(--idle); }
+  .kpi-shift .kpi-mark { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-faint); }
+  .kpi-overtime .kpi-mark { background: var(--overtime); }
+  .shift-bar {
+    display: flex; align-items: stretch;
+    width: 100%; height: 34px;
+    border-radius: 10px; overflow: hidden; gap: 3px;
+    background: var(--track);
+  }
+  .shift-bar > span {
+    height: 100%;
+    display: flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 600; color: #fff;
+    min-width: 3px; overflow: hidden; white-space: nowrap;
+    transition: width 0.4s ease;
+  }
+  .shift-seg-active { background: var(--work); }
+  .shift-seg-idle { background: var(--idle); }
+  .shift-legend {
+    display: flex; flex-wrap: wrap; gap: 8px 20px;
+    margin-top: 12px; font-size: 12px; color: var(--text-dim);
+  }
+  .shift-legend > span { display: inline-flex; align-items: center; gap: 7px; }
+  .shift-legend i { width: 9px; height: 9px; border-radius: 3px; flex: none; }
+  .shift-legend b { color: var(--text); font-weight: 600; }
+  .official-bars { height: 150px; }
+  .official-bars.is-empty-state { display: block; height: auto; min-height: 0; }
+  .official-col { cursor: default; }
+  .bar-idle {
+    width: 100%; max-width: 44px;
+    flex: none;
+    border-radius: 4px;
+    background: var(--idle);
+    transition: height 0.35s ease;
+  }
+  .app-meta { font-size: 12px; color: var(--text-dim); white-space: nowrap; }
+
   /* ---------------- Comparison tiles ---------------- */
   .cmp-grid {
     display: grid;
@@ -943,22 +982,68 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       </div>
       <div id="official-source-label" class="card-sub" data-i18n="official.sub">Server-authoritative figures</div>
       <div id="official-state" class="empty-note" data-i18n="official.loading">Loading official server data…</div>
-      <div id="official-content" style="display:none; margin-top:16px;">
-        <div class="kpi-grid" style="margin-bottom:18px;">
-          <div class="kpi-card"><div class="kpi-title" data-i18n="official.active">Active</div><div class="kpi-val" id="official-active">-</div></div>
-          <div class="kpi-card"><div class="kpi-title" data-i18n="official.idle">Idle</div><div class="kpi-val" id="official-idle">-</div></div>
-          <div class="kpi-card"><div class="kpi-title" data-i18n="official.shift">Shift</div><div class="kpi-val" id="official-shift">-</div></div>
-          <div class="kpi-card"><div class="kpi-title" data-i18n="official.overtime">Overtime</div><div class="kpi-val" id="official-overtime">-</div></div>
+      <div id="official-pills" class="official-pills" style="display:none;"></div>
+    </div>
+
+    <div id="official-content" style="display:none;">
+      <div class="kpi-grid">
+        <div class="kpi-card kpi-worked">
+          <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="official.active">Active</span></div>
+          <div class="kpi-val" id="official-active">-</div>
+          <div class="kpi-sub" id="official-active-sub"></div>
         </div>
-        <div class="content-grid" style="grid-template-columns:minmax(0,2fr) minmax(0,1fr);">
-          <div class="card" style="margin-bottom:0;">
-            <div class="card-title" data-i18n="official.days">Official daily results</div>
-            <div id="official-days" style="font-size:13px;"></div>
+        <div class="kpi-card kpi-idle">
+          <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="official.idle">Idle</span></div>
+          <div class="kpi-val" id="official-idle">-</div>
+          <div class="kpi-sub" id="official-idle-sub"></div>
+        </div>
+        <div class="kpi-card kpi-shift">
+          <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="official.shift">Shift</span></div>
+          <div class="kpi-val" id="official-shift">-</div>
+          <div class="kpi-sub" id="official-shift-sub"></div>
+        </div>
+        <div class="kpi-card kpi-overtime">
+          <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="official.overtime">Overtime</span></div>
+          <div class="kpi-val" id="official-overtime">-</div>
+          <div class="kpi-sub" id="official-overtime-sub"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span data-i18n="official.composition">Shift composition</span>
+          <span class="card-sub" id="official-comp-sub"></span>
+        </div>
+        <div class="shift-bar" id="official-comp-bar"></div>
+        <div class="shift-legend" id="official-comp-legend"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span data-i18n="official.trend">Official daily activity</span>
+          <span class="card-sub" id="official-trend-sub"></span>
+        </div>
+        <div class="history-bars official-bars" id="official-trend"></div>
+        <div class="legend" style="margin-top:10px;">
+          <span><i style="background:var(--work)"></i><span data-i18n="official.legendActive">Active</span></span>
+          <span><i style="background:var(--idle)"></i><span data-i18n="official.legendIdle">Idle</span></span>
+        </div>
+      </div>
+
+      <div class="content-grid">
+        <div class="card">
+          <div class="card-title">
+            <span data-i18n="official.apps">Applications</span>
+            <span class="card-sub" id="official-apps-sub"></span>
           </div>
-          <div class="card" style="margin-bottom:0;">
-            <div class="card-title" data-i18n="official.finality">Finality</div>
-            <div id="official-finality" style="font-size:13px;"></div>
+          <div id="official-apps"></div>
+        </div>
+        <div class="card">
+          <div class="card-title">
+            <span data-i18n="official.projects">Projects</span>
+            <span class="card-sub" id="official-projects-sub"></span>
           </div>
+          <div id="official-projects"></div>
         </div>
       </div>
     </div>
@@ -1072,6 +1157,24 @@ const I18N = {
     "official.noVersion": "Result version not provided",
     "official.version": "Result version: {v}",
     "official.noRows": "No official daily rows returned.",
+    "official.composition": "Shift composition",
+    "official.covered": "Covered {pct} of the shift",
+    "official.ofTracked": "{pct} of tracked time",
+    "official.overtimeSub": "Approved by the TTS Server",
+    "official.uncovered": "Uncovered",
+    "official.meetingBreak": "Meetings {meeting} · Breaks {brk}",
+    "official.noComposition": "The Server returned no shift composition figures.",
+    "official.trend": "Official daily activity",
+    "official.trendSub": "Active and idle per day, from the TTS Server",
+    "official.legendActive": "Active",
+    "official.legendIdle": "Idle",
+    "official.noTrend": "The Server returned no daily series.",
+    "official.apps": "Applications",
+    "official.projects": "Projects",
+    "official.appsEmpty": "No application breakdown for this day.",
+    "official.projectsEmpty": "No project breakdown for this day.",
+    "official.unknownItem": "Unnamed",
+    "official.itemsCount": "{n} entries",
     "official.failed": "Official server dashboard unavailable: {msg}",
     "empty.apps": "No application activity recorded for {date}.",
     "empty.hourly": "No hourly activity for this day.",
@@ -1218,6 +1321,24 @@ const I18N = {
     "official.noVersion": "رقم الإصدار غير متوفر",
     "official.version": "إصدار النتيجة: {v}",
     "official.noRows": "لا توجد نتائج يومية من الخادم.",
+    "official.composition": "تكوين الوردية",
+    "official.covered": "مغطى {pct} من الوردية",
+    "official.ofTracked": "{pct} من الوقت المتتبع",
+    "official.overtimeSub": "معتمد من خادم TTS",
+    "official.uncovered": "غير مغطى",
+    "official.meetingBreak": "اجتماعات {meeting} · استراحات {brk}",
+    "official.noComposition": "الخادم لم يرسل أرقام تكوين الوردية.",
+    "official.trend": "النشاط اليومي الرسمي",
+    "official.trendSub": "النشط والخمول لكل يوم من خادم TTS",
+    "official.legendActive": "نشط",
+    "official.legendIdle": "خمول",
+    "official.noTrend": "الخادم لم يرسل سلسلة يومية.",
+    "official.apps": "التطبيقات",
+    "official.projects": "المشاريع",
+    "official.appsEmpty": "لا يوجد تفصيل تطبيقات لهذا اليوم.",
+    "official.projectsEmpty": "لا يوجد تفصيل مشاريع لهذا اليوم.",
+    "official.unknownItem": "بدون اسم",
+    "official.itemsCount": "{n} عنصر",
     "official.failed": "لوحة الخادم الرسمية غير متاحة: {msg}",
     "empty.apps": "لا يوجد نشاط تطبيقات مسجّل في {date}.",
     "empty.hourly": "لا يوجد نشاط بالساعة لهذا اليوم.",
@@ -2313,38 +2434,286 @@ function formatOfficialMinutes(minutes) {
   return hours + t('unit.hShort') + ' ' + pad2(mins) + t('unit.mShort');
 }
 
+function officialNum(value) {
+  const n = Number(value);
+  return isFinite(n) ? n : 0;
+}
+
+function officialPct(part, whole) {
+  const w = officialNum(whole);
+  if (w <= 0) return null;
+  return Math.max(0, Math.min(100, (officialNum(part) / w) * 100));
+}
+
+function fmtPctValue(value) {
+  if (value === null || value === undefined) return '\u2014';
+  const n = Number(value);
+  if (!isFinite(n)) return '\u2014';
+  const rounded = Math.round(n * 10) / 10;
+  return (rounded % 1 === 0 ? String(rounded) : rounded.toFixed(1)) + '%';
+}
+
+function pickNumber(obj, keys) {
+  if (!obj) return null;
+  for (let i = 0; i < keys.length; i += 1) {
+    const raw = obj[keys[i]];
+    if (raw === null || raw === undefined || raw === '') continue;
+    const n = Number(raw);
+    if (isFinite(n)) return n;
+  }
+  return null;
+}
+
+function pickText(obj, keys) {
+  if (!obj) return '';
+  for (let i = 0; i < keys.length; i += 1) {
+    const raw = obj[keys[i]];
+    if (typeof raw === 'string' && raw.trim()) return raw.trim();
+  }
+  return '';
+}
+
+function setText(id, value) {
+  const el = document.getElementById(id);
+  if (el) el.textContent = value;
+}
+
+function renderOfficialKpis(kpis) {
+  const active = officialNum(kpis.activeMinutes);
+  const idle = officialNum(kpis.idleMinutes);
+  const shift = officialNum(kpis.shiftMinutes);
+  const overtime = officialNum(kpis.overtimeMinutes);
+
+  setText('official-active', formatOfficialMinutes(active));
+  setText('official-idle', formatOfficialMinutes(idle));
+  setText('official-shift', formatOfficialMinutes(shift));
+  setText('official-overtime', formatOfficialMinutes(overtime));
+
+  const tracked = active + idle;
+  const activeRatio = pickNumber(kpis, ['activeRatioPercent']);
+  const covered = pickNumber(kpis, ['shiftCoveredPercent']);
+
+  setText('official-active-sub', tracked > 0
+    ? t('official.ofTracked', {
+        pct: fmtPctValue(activeRatio === null ? officialPct(active, tracked) : activeRatio)
+      })
+    : '');
+  setText('official-idle-sub', tracked > 0
+    ? t('official.ofTracked', { pct: fmtPctValue(officialPct(idle, tracked)) })
+    : '');
+  setText('official-shift-sub', covered === null
+    ? ''
+    : t('official.covered', { pct: fmtPctValue(covered) }));
+  setText('official-overtime-sub', t('official.overtimeSub'));
+}
+
+function renderOfficialComposition(kpis) {
+  const bar = document.getElementById('official-comp-bar');
+  const legend = document.getElementById('official-comp-legend');
+  if (!bar || !legend) return;
+
+  const active = officialNum(kpis.activeMinutes);
+  const idle = officialNum(kpis.idleMinutes);
+  const shift = officialNum(kpis.shiftMinutes);
+  const meeting = officialNum(kpis.meetingMinutes);
+  const brk = officialNum(kpis.breakMinutes);
+  const base = Math.max(shift, active + idle);
+
+  if (base <= 0) {
+    bar.innerHTML = '';
+    bar.style.display = 'none';
+    legend.innerHTML = '<div class="empty-note">' + esc(t('official.noComposition')) + '</div>';
+    return;
+  }
+  bar.style.display = '';
+
+  const activePct = (active / base) * 100;
+  const idlePct = (idle / base) * 100;
+  const uncovered = Math.max(0, base - active - idle);
+
+  let html = '';
+  if (activePct > 0.2) {
+    html += '<span class="shift-seg-active" style="width:' + activePct.toFixed(2) + '%"></span>';
+  }
+  if (idlePct > 0.2) {
+    html += '<span class="shift-seg-idle" style="width:' + idlePct.toFixed(2) + '%"></span>';
+  }
+  bar.innerHTML = html;
+
+  const parts = [
+    '<span><i style="background:var(--work)"></i>' + esc(t('official.active')) +
+      ' <b>' + esc(formatOfficialMinutes(active)) + '</b> \u00b7 <span dir="ltr">' + esc(fmtPctValue(activePct)) + '</span></span>',
+    '<span><i style="background:var(--idle)"></i>' + esc(t('official.idle')) +
+      ' <b>' + esc(formatOfficialMinutes(idle)) + '</b> \u00b7 <span dir="ltr">' + esc(fmtPctValue(idlePct)) + '</span></span>',
+    '<span><i style="background:var(--border)"></i>' + esc(t('official.shift')) +
+      ' <b>' + esc(formatOfficialMinutes(base)) + '</b></span>'
+  ];
+  if (uncovered > 0) {
+    parts.push('<span><i style="background:transparent;box-shadow:inset 0 0 0 1px var(--text-faint)"></i>' + esc(t('official.uncovered')) +
+      ' <b>' + esc(formatOfficialMinutes(uncovered)) + '</b></span>');
+  }
+  if (meeting > 0 || brk > 0) {
+    parts.push('<span>' + esc(t('official.meetingBreak', {
+      meeting: formatOfficialMinutes(meeting),
+      brk: formatOfficialMinutes(brk)
+    })) + '</span>');
+  }
+  legend.innerHTML = parts.join('');
+}
+
+function renderOfficialPills(json) {
+  const box = document.getElementById('official-pills');
+  if (!box) return;
+  const dashboard = json.dashboard || {};
+  const pills = [];
+
+  if (json.isFinal === true) {
+    pills.push('<span class="pill pill-ok">' + esc(json.finalAtUtc
+      ? t('official.finalizedAt', { when: fmtDateTime(json.finalAtUtc) })
+      : t('official.finalized')) + '</span>');
+  } else if (json.isFinal === false) {
+    pills.push('<span class="pill pill-live">' + esc(t('official.notFinal')) + '</span>');
+  } else {
+    pills.push('<span class="pill">' + esc(t('official.noFinality')) + '</span>');
+  }
+
+  if (json.resultVersion !== null && json.resultVersion !== undefined) {
+    pills.push('<span class="pill">' + esc(t('official.version', { v: json.resultVersion })) + '</span>');
+  }
+
+  const employee = pickText(dashboard, ['employeeName']);
+  if (employee) {
+    const code = pickText(dashboard, ['employeeCode']);
+    pills.push('<span class="pill">' + esc(code ? employee + ' \u00b7 ' + code : employee) + '</span>');
+  }
+
+  box.innerHTML = pills.join('');
+  box.style.display = pills.length ? 'flex' : 'none';
+}
+
+function renderOfficialTrend(rows) {
+  const container = document.getElementById('official-trend');
+  const sub = document.getElementById('official-trend-sub');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const list = Array.isArray(rows) ? rows.filter(r => r && r.date) : [];
+  if (!list.length) {
+    container.classList.add('is-empty-state');
+    container.innerHTML = '<div class="empty-note">' + esc(t('official.noTrend')) + '</div>';
+    if (sub) sub.textContent = '';
+    return;
+  }
+  container.classList.remove('is-empty-state');
+  if (sub) sub.textContent = fmtDateShort(list[0].date) + ' \u2013 ' + fmtDateShort(list[list.length - 1].date);
+
+  const max = Math.max(1, ...list.map(r => officialNum(r.active_minutes) + officialNum(r.idle_minutes)));
+
+  list.forEach(row => {
+    const active = officialNum(row.active_minutes);
+    const idle = officialNum(row.idle_minutes);
+    const total = active + idle;
+    const isSelected = row.date === ACTIVE_DATE;
+
+    const col = document.createElement('div');
+    col.className = 'history-col official-col'
+      + (isSelected ? ' active-day' : '')
+      + (total <= 0 ? ' is-empty' : '');
+
+    const track = document.createElement('div');
+    track.className = 'bar-track';
+
+    const activeBar = document.createElement('div');
+    activeBar.className = 'bar-fill';
+    activeBar.style.height = (total <= 0 ? 6 : Math.max(3, (active / max) * 100)) + '%';
+    track.appendChild(activeBar);
+
+    if (idle > 0) {
+      const idleBar = document.createElement('div');
+      idleBar.className = 'bar-idle';
+      idleBar.style.height = Math.max(2, (idle / max) * 100) + '%';
+      track.appendChild(idleBar);
+    }
+
+    const dt = parseDay(row.date);
+    const label = document.createElement('div');
+    label.className = 'day-label';
+    label.textContent = dt ? WEEKDAYS[LANG][dt.getDay()] : '';
+    const num = document.createElement('div');
+    num.className = 'day-num';
+    num.textContent = dt ? String(dt.getDate()) : '';
+
+    col.appendChild(track);
+    col.appendChild(label);
+    col.appendChild(num);
+
+    col.addEventListener('mouseenter', e => {
+      showTooltip(e,
+        '<strong>' + esc(fmtDateLong(row.date)) + '</strong><br>' +
+        esc(t('official.active')) + ': ' + esc(formatOfficialMinutes(active)) + '<br>' +
+        esc(t('official.idle')) + ': ' + esc(formatOfficialMinutes(idle))
+      );
+    });
+    col.addEventListener('mouseleave', hideTooltip);
+    container.appendChild(col);
+  });
+}
+
+function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, color, limit) {
+  const container = document.getElementById(containerId);
+  const sub = document.getElementById(subId);
+  if (!container) return;
+
+  const items = (Array.isArray(rows) ? rows : []).map(row => ({
+    name: pickText(row, nameKeys) || t('official.unknownItem'),
+    minutes: pickNumber(row, ['minutes', 'activeMinutes', 'totalMinutes', 'workedMinutes', 'durationMinutes']),
+    percent: pickNumber(row, ['percent', 'sharePercent', 'percentage'])
+  })).filter(item => item.minutes !== null && item.minutes > 0)
+    .sort((a, b) => b.minutes - a.minutes)
+    .slice(0, limit || 8);
+
+  if (sub) sub.textContent = items.length ? t('official.itemsCount', { n: items.length }) : '';
+
+  if (!items.length) {
+    container.innerHTML = '<div class="empty-note">' + esc(t(emptyKey)) + '</div>';
+    return;
+  }
+
+  const max = Math.max.apply(null, items.map(item => item.minutes));
+  const total = items.reduce((sum, item) => sum + item.minutes, 0);
+
+  container.innerHTML = items.map(item => {
+    const share = item.percent === null ? officialPct(item.minutes, total) : item.percent;
+    const width = Math.max(2, (item.minutes / max) * 100);
+    return '<div class="app-item">' +
+      '<div class="app-header">' +
+        '<span class="app-name" title="' + esc(item.name) + '">' + esc(item.name) + '</span>' +
+        '<span class="app-meta">' + esc(formatOfficialMinutes(item.minutes)) +
+          ' \u00b7 <span dir="ltr">' + esc(fmtPctValue(share)) + '</span></span>' +
+      '</div>' +
+      '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + width.toFixed(1) +
+        '%;background:' + color + '"></div></div>' +
+    '</div>';
+  }).join('');
+}
+
 function renderOfficial(json) {
   const sourceLabel = document.getElementById('official-source-label');
   const dashboard = json.dashboard || {};
   const kpis = dashboard.kpis || {};
 
-  document.getElementById('official-active').textContent = formatOfficialMinutes(kpis.activeMinutes);
-  document.getElementById('official-idle').textContent = formatOfficialMinutes(kpis.idleMinutes);
-  document.getElementById('official-shift').textContent = formatOfficialMinutes(kpis.shiftMinutes);
-  document.getElementById('official-overtime').textContent = formatOfficialMinutes(kpis.overtimeMinutes);
-
-  const days = Array.isArray(dashboard.days) ? dashboard.days : [];
-  document.getElementById('official-days').innerHTML = days.map(day =>
-    '<div style="display:flex;justify-content:space-between;gap:12px;border-top:1px solid var(--border-soft);padding:9px 0;">' +
-      '<strong>' + esc(day.date || '') + '</strong>' +
-      '<span>' + esc(t('official.row', {
-        active: formatOfficialMinutes(day.activeMinutes),
-        idle: formatOfficialMinutes(day.idleMinutes)
-      })) + '</span>' +
-    '</div>'
-  ).join('') || '<div class="empty-note">' + esc(t('official.noRows')) + '</div>';
-
-  const finalText = json.isFinal === true
-    ? (json.finalAtUtc ? t('official.finalizedAt', { when: fmtDateTime(json.finalAtUtc) }) : t('official.finalized'))
-    : json.isFinal === false
-      ? t('official.notFinal')
-      : t('official.noFinality');
-  const versionText = (json.resultVersion === null || json.resultVersion === undefined)
-    ? t('official.noVersion')
-    : t('official.version', { v: json.resultVersion });
-
-  document.getElementById('official-finality').innerHTML =
-    '<div>' + esc(finalText) + '</div><div style="margin-top:6px;color:var(--text-faint)">' + esc(versionText) + '</div>';
+  renderOfficialKpis(kpis);
+  renderOfficialComposition(kpis);
+  renderOfficialPills(json);
+  renderOfficialTrend(json.trend || []);
+  renderOfficialBreakdown(
+    'official-apps', 'official-apps-sub', dashboard.apps,
+    ['app', 'appName', 'name', 'processName', 'title'], 'official.appsEmpty', 'var(--accent)', 8
+  );
+  renderOfficialBreakdown(
+    'official-projects', 'official-projects-sub', dashboard.projects,
+    ['project', 'projectName', 'name', 'title'], 'official.projectsEmpty', 'var(--project)', 8
+  );
 
   if (sourceLabel) {
     sourceLabel.textContent = t('official.lastRefresh', { when: fmtDateTime(json.refreshedAtUtc) });

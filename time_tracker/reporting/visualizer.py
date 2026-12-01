@@ -32,7 +32,7 @@ import urllib.parse
 import webbrowser
 from html import escape as html_escape
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 from typing import TYPE_CHECKING
@@ -122,6 +122,50 @@ def _timeline_window_from_segments(
         "end_label": _fmt_hm(win_end),
         "date": target_date.isoformat(),
     }
+
+
+def _official_daily_trend(
+    api_client: Any,
+    target_date: date,
+    days: int = 14,
+) -> list[dict[str, Any]]:
+    """Return the Server's per-day active/idle series ending at ``target_date``.
+
+    The Official tab asks the employee dashboard for a single day so its KPI
+    cards stay day-scoped (the endpoint aggregates ``kpis`` over the requested
+    range). This second, best-effort call supplies the chart series. Any failure
+    yields an empty list so the tab still renders its single-day figures.
+    """
+    start = target_date - timedelta(days=max(1, days) - 1)
+
+    def _num(value: object) -> float:
+        try:
+            return float(value)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            return 0.0
+
+    try:
+        dashboard = api_client.get_tracker_employee_dashboard(start, target_date)
+    except Exception as exc:  # noqa: BLE001 - the chart is optional
+        logger.debug("Official daily trend unavailable: %s", exc)
+        return []
+
+    rows: list[dict[str, Any]] = []
+    for row in getattr(dashboard, "days", ()) or ():
+        if not isinstance(row, dict):
+            continue
+        day_key = row.get("date")
+        if not isinstance(day_key, str) or not day_key:
+            continue
+        rows.append({
+            "date": day_key,
+            "active_minutes": _num(row.get("activeMinutes")),
+            "idle_minutes": _num(row.get("idleMinutes")),
+            "overtime_minutes": _num(row.get("overtimeMinutes")),
+            "shift_minutes": _num(row.get("shiftMinutes")),
+        })
+    rows.sort(key=lambda item: item["date"])
+    return rows
 
 
 def _build_blocks_from_timeline(
@@ -636,6 +680,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
 
                 dashboard = api_client.get_tracker_employee_dashboard(target_d, target_d)
                 timeline = api_client.get_tracker_timeline(target_d)
+                trend = _official_daily_trend(api_client, target_d)
                 # Build timeline_window from the day's shift data when available.
                 _win = _timeline_window_from_segments(timeline.segments, target_d)
                 _status_blocks, _app_blocks = _build_blocks_from_timeline(
@@ -654,6 +699,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     "status_blocks": _status_blocks,
                     "app_blocks": _app_blocks,
                     "timeline_window": _win,
+                    "trend": trend,
                 }
                 body = json.dumps(official, ensure_ascii=False).encode("utf-8")
                 self.send_response(200)
