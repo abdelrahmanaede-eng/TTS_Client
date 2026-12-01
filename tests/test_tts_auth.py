@@ -261,3 +261,25 @@ def test_startup_prompts_again_when_device_refresh_is_revoked(monkeypatch: pytes
     assert client_urls == ["https://tracker.example.test", "https://tracker.example.test"]
     assert saved_profiles[0].device_token == ""
     assert saved_profiles[-1] == new_profile
+
+
+# ---------------------------------------------------------------------------
+# INT-005: HTTPS-only test-environment override for the API base URL
+# ---------------------------------------------------------------------------
+
+
+def test_base_url_override_env_takes_effect(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TTS_TRACKER_API_BASE_URL", "https://tts-test.example.com/")
+    assert tts_auth._resolve_tracker_api_base_url() == "https://tts-test.example.com"
+
+
+def test_base_url_override_rejects_non_https_and_creds(monkeypatch: pytest.MonkeyPatch) -> None:
+    for unsafe in ("http://tts-test.example.com", "https://user:pass@tts-test.example.com", "not a url"):
+        monkeypatch.setenv("TTS_TRACKER_API_BASE_URL", unsafe)
+        assert tts_auth._resolve_tracker_api_base_url() == tts_auth._DEFAULT_TRACKER_API_BASE_URL
+
+
+def test_base_url_without_env_keeps_production_default(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("TTS_TRACKER_API_BASE_URL", raising=False)
+    assert tts_auth._resolve_tracker_api_base_url() == "https://apiv2.bussma.com"
+    assert tts_auth.TRACKER_API_BASE_URL == "https://apiv2.bussma.com"

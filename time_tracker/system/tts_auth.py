@@ -20,7 +20,35 @@ from time_tracker.core.config import get_app_dir
 
 logger = logging.getLogger(__name__)
 
-TRACKER_API_BASE_URL = "https://apiv2.bussma.com"
+_DEFAULT_TRACKER_API_BASE_URL = "https://apiv2.bussma.com"
+#: Optional override for test environments (INT-005). Set before the app
+#: starts; only absolute HTTPS URLs are accepted, so the production default
+#: stands whenever the variable is missing or unsafe.
+TRACKER_API_BASE_URL_OVERRIDE_ENV = "TTS_TRACKER_API_BASE_URL"
+
+
+def _resolve_tracker_api_base_url() -> str:
+    """Return the API base URL, honouring a safe HTTPS-only env override."""
+    raw = (os.environ.get(TRACKER_API_BASE_URL_OVERRIDE_ENV) or "").strip().rstrip("/")
+    if not raw:
+        return _DEFAULT_TRACKER_API_BASE_URL
+    parts = urlsplit(raw)
+    if parts.scheme != "https" or not parts.netloc or parts.username or parts.password:
+        logger.warning(
+            "Ignoring %s=%r: only an absolute https:// URL without embedded credentials is allowed.",
+            TRACKER_API_BASE_URL_OVERRIDE_ENV,
+            raw,
+        )
+        return _DEFAULT_TRACKER_API_BASE_URL
+    logger.warning(
+        "TTS API base URL overridden to %s via %s (test environment).",
+        raw,
+        TRACKER_API_BASE_URL_OVERRIDE_ENV,
+    )
+    return raw
+
+
+TRACKER_API_BASE_URL = _resolve_tracker_api_base_url()
 TRACKER_AUTH_TIMEOUT_SECONDS = 10
 _CREDENTIALS_FILE = "tracker_device_auth.bin"
 

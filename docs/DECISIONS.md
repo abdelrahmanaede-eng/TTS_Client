@@ -976,7 +976,13 @@ tooltip label.
 - The `visualizer.py` app-block filter moved from `not in ("idle",)` to
   `!= "inactive"`.
 
-### INT-002 — `client-sessions` is never uploaded (not applicable)
+### INT-002 — `client-sessions` is never uploaded (superseded by §40)
+
+> **2026-12-02:** the Server team asked the Desktop to report closed breaks
+> (`type=break`) so they can record them and warn on the break budget, and the
+> user approved. **Implemented — see §40.** The analysis below is kept for
+> history; its "mobile owns the flow" conclusion applied only while that ask
+> was open.
 
 **Deliberately not implemented.** The desktop never calls
 `POST api/Attendance/tracker/client-sessions`; it uploads only
@@ -989,7 +995,8 @@ capture opens `break` sessions with no project.
 Sending local meeting/overtime data through `client-sessions` is therefore a
 **new product capability**, not a defect. Per the user's decision (2026-12-01):
 **mobile owns that flow; the desktop stays out of it.** Revisit only if Product
-asks for desktop-side session upload.
+asks for desktop-side session upload. *(Revisited on 2026-12-02 — the Server
+asked for exactly that capability for breaks; see §40.)*
 
 ### INT-003 — dashboard calls used the 10 s global timeout (fixed)
 
@@ -1026,9 +1033,70 @@ forced flush can spend two calls (segments + events).
 - `stdout.txt`, `stderr.txt`, `test_full.txt`, `_css_old.txt` were verified free
   of tokens, emails and tenant names, backed up outside the repo, then removed;
   `.gitignore` now blocks them.
-- `TRACKER_API_BASE_URL` override **already exists, nothing to add.**
-  `TRACKER_API_BASE_URL` is only a default: `TrackerAuthClient.__init__(base_url=...)`
-  accepts an override, the value is validated as HTTPS with no credentials,
-  query or fragment, and the persisted `TrackerAuthProfile.server_url` is what
-  every subsequent request actually uses. A separate environment override would
-  duplicate a mechanism that is already there.
+- `TRACKER_API_BASE_URL` gained a **deployment-level HTTPS-only override**
+  (`TTS_TRACKER_API_BASE_URL`, read once at import). The constructor-level
+  `TrackerAuthClient(base_url=...)` alone was not enough: every call site passes
+  `profile.server_url` and fresh profiles take the module constant, so no
+  product path could actually point at a test server without editing code. The
+  override changes only the **default** (a persisted profile keeps the URL it
+  logged in with), rejects anything that is not an absolute `https://` URL
+  without embedded credentials, and logs loudly when active. This amends the
+  earlier draft of this bullet which concluded "nothing to add"; the audit asked
+  for a test-environment switch, which a constructor argument cannot provide.
+
+## 40. Closed breaks are reported to the Server via `client-sessions` (2026-12-02)
+
+### Observation
+
+`INT-002` of the Server team's audit: the Desktop recorded meetings, breaks and
+overtime locally but never called `POST api/Attendance/tracker/client-sessions`,
+so the Server dashboard could not see client-side breaks. The Server team was
+asked whether the Desktop should upload breaks (`type=break, isPause=…`) and
+answered: **yes — send them so the Server can record them and warn the employee
+when the total break time exceeds the allowed budget.**
+
+### Decision
+
+Closed break sessions are uploaded through the existing Outbox machinery.
+
+1. **Breaks only.** Overtime already reaches the Server through the HR routes
+   (`overtime-requests`, clock-in/clock-out) and needs no `client-sessions`
+   item; local meetings have no production capture path (`add_past_session` has
+   no callers), so there is nothing to send for them. If a meeting capture path
+   appears, it plugs into the same Outbox.
+2. **`clientSessionId` is the sessions row id as text**, exactly as the protocol
+   doc prescribes ("a resend updates"), not a fresh UUID — deterministic ids are
+   what make retries idempotent without extra state.
+3. **Only closed breaks are enqueued** (`end_ts IS NOT NULL`): a break in
+   progress is reported once it ends, within the next upload cycle.
+4. **Terminal rows are kept, not deleted.** Unlike the Segment/Event outboxes
+   (which delete on success), `remote_client_session_outbox` parks rows in
+   `synced` / `terminal_refused`. Those rows ARE the "already reported" marker
+   for the enqueue scan; deleting them (as the audit text suggested) would make
+   the scan re-enqueue every reported break forever. The rows are tiny
+   (~a few per day) and a re-queue only ever happens when an edited session's
+   rebuilt payload no longer matches the stored bytes — the Server overwrites
+   on resend, so edits propagate as a fresh `saved`.
+5. **The payload bytes are built once and stored.** Retries after timeout/429
+   send identical JSON, which the Server answers with `unchanged`.
+   `startTs`/`endTs` are Unix seconds, `source` is the stored
+   auto/tray/manual value, and there is **no project field** — the Server
+   attributes the break to the attendance session it fell inside (its DTO has
+   no `remoteProjectId`).
+6. **`refused` items are dropped as final** (parked `terminal_refused` for
+   support), matching the audit's "a refused item is dropped"; a refused row
+   with identical bytes is never re-sent.
+7. **The Server budget gate covers the new route.** A flush may now spend three
+   calls (segments + events + client-sessions), so the local budget reserves
+   three per cycle and stays at 15 of the Server's 20/minute.
+
+### Consequences
+
+- Schema `SCHEMA_VERSION` 10 → 11 (new `remote_client_session_outbox` table +
+  state index; no `sessions` change — the outbox row itself is the marker).
+- `upload_pending` returns a third counter, `client_sessions`, and
+  `last_upload_failed` also reflects client-session transport failures, so the
+  tray sync notice covers them.
+- The Server can compute break budgets and "break time exceeded" warnings from
+  real data; until employees update their Desktop, the Server simply sees no
+  client-reported breaks (same as today).

@@ -9,6 +9,8 @@ from time_tracker.core.database import Database
 from time_tracker.core.remote_upload import RemoteUploader
 from time_tracker.system.tts_api import (
     TrackerApiError,
+    TrackerClientSessionBatchResult,
+    TrackerClientSessionResult,
     TrackerEventBatchResult,
     TrackerEventResult,
     TrackerSegmentBatchResult,
@@ -79,14 +81,19 @@ class FakeApi:
         segment_error: Exception | None = None,
         event_results: list[TrackerEventResult] | None = None,
         event_error: Exception | None = None,
+        client_session_results: list[TrackerClientSessionResult] | None = None,
+        client_session_error: Exception | None = None,
     ) -> None:
         self.segment_results = segment_results or []
         self.event_results = event_results or []
+        self.client_session_results = client_session_results or []
         self.session = session
         self.segment_error = segment_error
         self.event_error = event_error
+        self.client_session_error = client_session_error
         self.segment_calls: list[tuple[str, list[dict]]] = []
         self.event_calls: list[tuple[str, list[dict]]] = []
+        self.client_session_calls: list[list[dict]] = []
 
     def upload_activity_segments(self, batch_id: str, segments: list[dict]) -> TrackerSegmentBatchResult:
         self.segment_calls.append((batch_id, segments))
@@ -99,6 +106,12 @@ class FakeApi:
         if self.event_error is not None:
             raise self.event_error
         return TrackerEventBatchResult(batch_id=batch_id, results=tuple(self.event_results))
+
+    def upload_client_sessions(self, sessions: list[dict]) -> TrackerClientSessionBatchResult:
+        self.client_session_calls.append(list(sessions))
+        if self.client_session_error is not None:
+            raise self.client_session_error
+        return TrackerClientSessionBatchResult(results=tuple(self.client_session_results))
 
     def get_current_session(self) -> TrackerWorkSession | None:
         return self.session
@@ -304,12 +317,12 @@ def test_force_retry_bypasses_backoff_and_tracks_last_upload_failed(tmp_path) ->
     api.upload_activity_segments.side_effect = TrackerApiError(503, "unavailable", "Offline")
 
     uploader = _uploader(db, api)
-    assert uploader.upload_pending() == {"segments": 0, "events": 0}
+    assert uploader.upload_pending() == {"segments": 0, "events": 0, "client_sessions": 0}
     assert uploader.last_upload_failed is True
     assert db.has_failed_remote_outbox() is True
 
     # Normal cycle immediately after failure skips the backed-off item.
-    assert uploader.upload_pending() == {"segments": 0, "events": 0}
+    assert uploader.upload_pending() == {"segments": 0, "events": 0, "client_sessions": 0}
     assert api.upload_activity_segments.call_count == 1
 
     # Forced manual retry bypasses backoff and clears failure state on success.
@@ -320,7 +333,7 @@ def test_force_retry_bypasses_backoff_and_tracks_last_upload_failed(tmp_path) ->
         results=[TrackerSegmentResult(segment_id=segment_id, status="saved", attendance_id="900", project_id="25", code=None)],
         session=None,
     )
-    assert uploader.upload_pending(force=True) == {"segments": 1, "events": 0}
+    assert uploader.upload_pending(force=True) == {"segments": 1, "events": 0, "client_sessions": 0}
     assert uploader.last_upload_failed is False
     assert db.has_failed_remote_outbox() is False
 
@@ -453,15 +466,17 @@ def test_forced_flush_stops_at_the_local_rate_budget(tmp_path) -> None:
     api.upload_events.return_value = TrackerEventBatchResult(batch_id="batch-1", results=[])
 
     uploader = _uploader(db, api)
-    # Ten flushes inside one 60s window would be 20 calls; the cap is 15, so
-    # at most seven flushes (14 calls) may pass and the 8th is refused.
+    # Flushes spaced 6s apart stay inside one 60s window (BASE+150k monotonic).
+    # A flush may spend three calls (segments + events + client-sessions), so
+    # the cap of 15 allows five flushes and the sixth is refused.
     for step in range(10):
         with patch("time.monotonic", return_value=1000.0 + step * 6.0):
             uploader.upload_pending(force=True)
 
-    assert api.upload_activity_segments.call_count == 7
-    # Only Segments are queued here, so the event batch short-circuits before
-    # any HTTP call; the budget still reserved two calls per flush.
+    assert api.upload_activity_segments.call_count == 5
+    # Only Segments are queued here, so the event and client-session drains
+    # short-circuit before any HTTP call; the budget still reserves three
+    # calls per flush.
     assert api.upload_events.call_count == 0
 
 
@@ -480,7 +495,7 @@ def test_a_suppressed_forced_flush_keeps_the_rows_queued(tmp_path) -> None:
     uploader.upload_pending(force=True)
     suppressed = uploader.upload_pending(force=True)
 
-    assert suppressed == {"segments": 0, "events": 0}
+    assert suppressed == {"segments": 0, "events": 0, "client_sessions": 0}
     assert db.get_due_remote_segment_outbox(limit=10, now_utc=_iso(BASE + 100), ignore_backoff=True)
 
 
@@ -510,3 +525,185 @@ def test_retry_after_header_extends_the_backoff(tmp_path) -> None:
         limit=10, now_utc=_iso(BASE + 280), ignore_backoff=False
     )
 
+
+
+# ---------------------------------------------------------------------------
+# INT-002: closed breaks are uploaded via POST client-sessions
+# ---------------------------------------------------------------------------
+
+
+def _closed_break(
+    db: Database,
+    *,
+    start: int = BASE,
+    end: int = BASE + 600,
+    source: str = "tray",
+    note: str = "",
+    reason: str = "",
+    is_pause: bool = True,
+) -> int:
+    session_id = db.start_session(
+        session_type="break",
+        source=source,
+        start_ts=start,
+        note=note,
+        reason=reason,
+        is_pause=is_pause,
+    )
+    db.end_session("break", end)
+    return int(session_id)
+
+
+def _saved_client(session_id: int, status: str = "saved", code: str | None = None) -> TrackerClientSessionResult:
+    return TrackerClientSessionResult(
+        client_session_id=str(session_id), status=status, attendance_id=900, code=code
+    )
+
+
+def test_closed_break_is_enqueued_with_the_documented_payload(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    session_id = _closed_break(db, note=" rested ", reason="Fajr", is_pause=True)
+    api = FakeApi()  # no acks: every item is held for retry, but the wire call is captured
+
+    _uploader(db, api).send_client_sessions()
+    assert len(api.client_session_calls) == 1
+    [item] = api.client_session_calls[0]
+    assert item == {
+        "clientSessionId": str(session_id),
+        "type": "break",
+        "source": "tray",
+        "startTs": BASE,
+        "endTs": BASE + 600,
+        "note": "rested",
+        "reason": "Fajr",
+        "isPause": True,
+    }
+
+
+def test_open_break_is_not_enqueued(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.start_session(session_type="break", source="auto", start_ts=BASE)
+    api = FakeApi()
+
+    assert _uploader(db, api).send_client_sessions() == 0
+    assert api.client_session_calls == []
+
+
+def test_closed_break_is_enqueued_only_once(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _closed_break(db)
+    api = FakeApi(client_session_results=[_saved_client(1)])
+    uploader = _uploader(db, api)
+
+    assert uploader.send_client_sessions() == 1
+    assert uploader.send_client_sessions() == 0
+    assert len(api.client_session_calls) == 1
+
+
+def test_saved_parks_the_row_as_synced(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    session_id = _closed_break(db)
+    api = FakeApi(client_session_results=[_saved_client(session_id, "saved")])
+    uploader = _uploader(db, api)
+
+    assert uploader.send_client_sessions() == 1
+    row = db.get_client_session_outbox_row(session_id)
+    assert row is not None and row["state"] == "synced"
+    assert row["server_ack_status"] == "saved"
+    assert db.get_due_client_session_outbox(limit=10, ignore_backoff=True) == []
+
+
+def test_unchanged_parks_the_row_as_synced(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    session_id = _closed_break(db)
+    api = FakeApi(client_session_results=[_saved_client(session_id, "unchanged")])
+    uploader = _uploader(db, api)
+
+    assert uploader.send_client_sessions() == 1
+    assert db.get_client_session_outbox_row(session_id)["state"] == "synced"
+
+
+def test_refused_is_parked_final_and_not_resent(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    session_id = _closed_break(db)
+    api = FakeApi(client_session_results=[_saved_client(session_id, "refused", "event_invalid")])
+    uploader = _uploader(db, api)
+
+    assert uploader.send_client_sessions() == 1
+    row = db.get_client_session_outbox_row(session_id)
+    assert row is not None and row["state"] == "terminal_refused"
+    assert row["last_error_code"] == "event_invalid"
+    # Identical bytes are never sent again.
+    assert uploader.send_client_sessions() == 0
+    assert len(api.client_session_calls) == 1
+
+
+def test_transient_failure_retries_with_identical_bytes(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    session_id = _closed_break(db)
+    api = FakeApi(client_session_error=TrackerApiError(None, "network_error", "The ERP server is unavailable."))
+    uploader = _uploader(db, api)
+
+    assert uploader.send_client_sessions() == 0
+    assert api.client_session_calls and api.client_session_calls[0]
+    assert db.get_due_client_session_outbox(limit=5, ignore_backoff=True)
+
+    api.client_session_error = None
+    api.client_session_results = [_saved_client(session_id)]
+    assert uploader.send_client_sessions(force=True) == 1
+    # The stored payload bytes were resent verbatim (the Server answers
+    # "unchanged" for a duplicate id, never double-counting the break).
+    assert api.client_session_calls[1] == api.client_session_calls[0]
+    assert db.get_client_session_outbox_row(session_id)["state"] == "synced"
+
+
+def test_rate_limited_client_session_honours_retry_after(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _closed_break(db)
+    api = FakeApi(
+        client_session_error=TrackerApiError(429, "rate_limited", "Too many requests.", retry_after_seconds=120)
+    )
+
+    _uploader(db, api).send_client_sessions()
+
+    assert db.get_due_client_session_outbox(limit=5, now_utc=_iso(BASE + 100), ignore_backoff=False) == []
+    # Retry-After (120s from NOW=BASE+150) means due from BASE+270 onward.
+    assert db.get_due_client_session_outbox(limit=5, now_utc=_iso(BASE + 280), ignore_backoff=False)
+
+
+def test_edited_break_is_requeued_with_the_new_payload(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    session_id = _closed_break(db)
+    api = FakeApi(client_session_results=[_saved_client(session_id)])
+    uploader = _uploader(db, api)
+    assert uploader.send_client_sessions() == 1
+
+    db.update_session_note_or_reason(session_id, note="late lunch")
+    assert uploader.send_client_sessions() == 1
+    assert api.client_session_calls[1][0]["note"] == "late lunch"
+
+
+def test_upload_pending_reports_the_client_sessions_counter(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    session_id = _closed_break(db)
+    api = FakeApi(client_session_results=[_saved_client(session_id)])
+
+    counts = _uploader(db, api).upload_pending(force=True)
+    assert counts == {"segments": 0, "events": 0, "client_sessions": 1}
+
+
+def test_orphaned_client_session_rows_are_dropped(tmp_path: Path) -> None:
+    import sqlite3
+
+    db = _db(tmp_path)
+    session_id = _closed_break(db)
+    api = FakeApi(client_session_results=[_saved_client(session_id)])
+    uploader = _uploader(db, api)
+    assert uploader.send_client_sessions() == 1
+    # Simulate the session row disappearing (no production path does this
+    # today): the next scan must drop the transport row instead of resending.
+    with sqlite3.connect(db.db_path) as conn:
+        conn.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
+        conn.commit()
+    assert uploader.send_client_sessions() == 0
+    assert len(api.client_session_calls) == 1

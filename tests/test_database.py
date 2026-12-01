@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -243,3 +244,74 @@ class TestDatabase(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestClientSessionOutbox(unittest.TestCase):
+    """INT-002: the v11 Outbox that uploads closed breaks to client-sessions."""
+
+    def test_schema_v11_creates_the_client_session_outbox(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            row = db._execute_with_retry(
+                lambda conn: conn.execute(
+                    "SELECT version FROM schema_version ORDER BY rowid DESC LIMIT 1"
+                ).fetchone()
+            )
+            self.assertIsNotNone(row)
+            self.assertGreaterEqual(int(row["version"]), 11)
+            tables = {
+                r["name"]
+                for r in db._execute_with_retry(
+                    lambda conn: conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    ).fetchall()
+                )
+            }
+            self.assertIn("remote_client_session_outbox", tables)
+            self.assertIn("idx_remote_client_session_outbox_state", {
+                r["name"]
+                for r in db._execute_with_retry(
+                    lambda conn: conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    ).fetchall()
+                )
+            })
+
+    def test_sync_enqueues_closed_breaks_once_and_skips_open_ones(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            base = 1_764_000_000
+            open_id = db.start_session(session_type="break", source="tray", start_ts=base)
+            # An open break has no end yet: nothing to report.
+            self.assertEqual(db.sync_client_session_outbox(), 0)
+            db.end_session("break", base + 5)
+            self.assertEqual(db.sync_client_session_outbox(), 1)
+            row = db.get_client_session_outbox_row(open_id)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["state"], "pending")
+            self.assertEqual(row["client_session_id"], str(open_id))
+            payload = json.loads(row["payload_json"])
+            self.assertEqual(
+                payload,
+                {
+                    "clientSessionId": str(open_id),
+                    "type": "break",
+                    "source": "tray",
+                    "startTs": base,
+                    "endTs": base + 5,
+                    "note": None,
+                    "reason": None,
+                    "isPause": False,
+                },
+            )
+
+            closed_id = db.start_session(session_type="break", source="auto", start_ts=base + 10, reason="tea")
+            db.end_session("break", base + 700)
+            self.assertNotEqual(closed_id, open_id)
+            # Only the newly closed break is queued; the first is already stored.
+            self.assertEqual(db.sync_client_session_outbox(), 1)
+            payload_two = json.loads(db.get_client_session_outbox_row(closed_id)["payload_json"])
+            self.assertEqual(payload_two["reason"], "tea")
+            self.assertEqual(payload_two["isPause"], False)
+            # Idempotent: a third scan queues nothing new.
+            self.assertEqual(db.sync_client_session_outbox(), 0)

@@ -357,6 +357,27 @@ class TrackerEventBatchResult:
     server_time_utc: str | None = None
 
 
+@dataclass(frozen=True)
+class TrackerClientSessionResult:
+    """Per-item acknowledgement for POST client-sessions (INT-002).
+
+    ``status`` is one of the Server's ``saved`` / ``unchanged`` / ``refused``;
+    ``client_session_id`` is null on the Server only when the sent item had no
+    usable id. ``attendance_id`` is the attendance session the break fell
+    inside (the Server derives it; the desktop never sends a project field).
+    """
+
+    client_session_id: str | None
+    status: str
+    attendance_id: str | None
+    code: str | None
+
+
+@dataclass(frozen=True)
+class TrackerClientSessionBatchResult:
+    results: tuple[TrackerClientSessionResult, ...]
+
+
 def local_time_zone_id() -> str:
     try:
         value = get_localzone_name()
@@ -614,6 +635,23 @@ class TrackerApiClient:
             {"batchId": str(batch_id), "events": list(events)},
         )
         return parse_event_batch_result(payload)
+
+    def upload_client_sessions(self, sessions: list[dict[str, Any]]) -> TrackerClientSessionBatchResult:
+        """Upload the client's own closed break sessions (INT-002).
+
+        Each item carries ``clientSessionId`` (the local sessions row id as
+        text), ``type`` "break", ``source`` auto/tray/manual, Unix-second
+        ``startTs``/``endTs``, and optional ``note``/``reason``/``isPause``.
+        The wire body is ``{"sessions": [...]}`` (no batchId — that field only
+        exists on the segments/events/hub contracts). The Server answers with
+        per-item ``saved`` / ``unchanged`` / ``refused``; a resend updates.
+        """
+        payload = self._authorized_request(
+            "POST",
+            "/api/Attendance/tracker/client-sessions",
+            {"sessions": list(sessions)},
+        )
+        return parse_client_session_batch_result(payload)
 
     def _authorized_request(
         self,
@@ -1257,6 +1295,32 @@ def parse_event_batch_result(payload: Any) -> TrackerEventBatchResult:
         results=tuple(results),
         server_time_utc=_optional_utc(data.get("serverTimeUtc"), "Event batch serverTimeUtc"),
     )
+
+
+def parse_client_session_batch_result(payload: Any) -> TrackerClientSessionBatchResult:
+    """Parse the per-item acknowledgment of POST client-sessions (INT-002).
+
+    ``clientSessionId`` may be absent/null on a refused item that had no usable
+    id, so unlike the segment parser it is optional here; ``status`` stays
+    required. ``attendanceId`` is an integer or null on the wire.
+    """
+    data = _require_object(payload, "Client session batch response")
+    results_value = data.get("results")
+    if not isinstance(results_value, list):
+        raise _invalid_response("Client session batch response results must be a list.")
+    results: list[TrackerClientSessionResult] = []
+    for value in results_value:
+        item = _require_object(value, "Client session result")
+        raw_id = item.get("clientSessionId")
+        results.append(
+            TrackerClientSessionResult(
+                client_session_id=str(raw_id) if isinstance(raw_id, str) and raw_id.strip() else None,
+                status=str(_required_string(item, "status")),
+                attendance_id=_required_id(item, "attendanceId"),
+                code=_required_string(item, "code", nullable=True),
+            )
+        )
+    return TrackerClientSessionBatchResult(results=tuple(results))
 
 
 def _optional_bool(value: Any) -> bool | None:

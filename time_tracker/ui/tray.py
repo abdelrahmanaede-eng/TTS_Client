@@ -968,7 +968,11 @@ class TrayApp:
     def _send_missing_clockin_signal(
         self, shift_id: str, project_id: str | None
     ) -> None:
-        """POST the one-shot signal. A 404 (endpoint not deployed) is non-fatal."""
+        """POST the one-shot Missing Clock-in signal (FR-05.1, deployed).
+
+        409 (already sent for this shift) is a success outcome; any other
+        failure is logged and left to the banner's retry flow.
+        """
         api_client = self.api_client
         if api_client is None:
             return

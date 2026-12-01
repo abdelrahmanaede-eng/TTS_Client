@@ -28,7 +28,7 @@ T = TypeVar("T")
 
 # Schema version written to the schema_version table. Bump it whenever a
 # migration is added; migrations themselves stay idempotent.
-SCHEMA_VERSION = 10  # v10: `projects` is a Server-keyed read-only cache (remote_id + no name UNIQUE)
+SCHEMA_VERSION = 11  # v11: `remote_client_session_outbox` uploads closed breaks to the Server (INT-002)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -136,6 +136,30 @@ CREATE TABLE IF NOT EXISTS remote_event_outbox (
     updated_at_utc TEXT NOT NULL
 );
 
+-- Client-session Outbox (INT-002): transport state for uploading closed break
+-- sessions to POST api/Attendance/tracker/client-sessions. ``client_session_id``
+-- is the sessions row id as text (protocol: "a resend updates"), and the
+-- payload bytes are built once and stored so a retry sends identical data.
+-- Unlike the Segment/Event outboxes, terminal rows are KEPT (state 'synced' /
+-- 'terminal_refused'): they are the durable "already reported" marker for the
+-- enqueue scan, so a reported break is never re-enqueued with the same payload.
+CREATE TABLE IF NOT EXISTS remote_client_session_outbox (
+    outbox_id TEXT PRIMARY KEY,
+    local_session_id INTEGER NOT NULL UNIQUE,
+    client_session_id TEXT NOT NULL,
+    batch_id TEXT,
+    payload_json TEXT NOT NULL,
+    state TEXT NOT NULL CHECK(state IN ('pending', 'uploading', 'synced', 'failed', 'terminal_refused')),
+    attempt_count INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at_utc TEXT,
+    last_attempt_at_utc TEXT,
+    last_error_code TEXT,
+    server_ack_status TEXT,
+    server_ack_at_utc TEXT,
+    created_at_utc TEXT NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS daily_summary (
     date TEXT PRIMARY KEY,
     worked_sec INTEGER NOT NULL DEFAULT 0,
@@ -157,6 +181,7 @@ CREATE INDEX IF NOT EXISTS idx_remote_work_sessions_open ON remote_work_sessions
 CREATE INDEX IF NOT EXISTS idx_remote_segments_attendance ON remote_activity_segments (attendance_id, start_utc);
 CREATE INDEX IF NOT EXISTS idx_remote_outbox_state ON remote_segment_outbox (state, next_attempt_at_utc);
 CREATE INDEX IF NOT EXISTS idx_remote_event_outbox_state ON remote_event_outbox (state, next_attempt_at_utc);
+CREATE INDEX IF NOT EXISTS idx_remote_client_session_outbox_state ON remote_client_session_outbox (state, next_attempt_at_utc);
 -- PERF-06 day indexes are created in _init_db() after the column migrations,
 -- because legacy tables gain the columns later in this same function.
 """
@@ -1258,7 +1283,7 @@ class Database:
         return self._execute_with_retry(op)
 
     def has_failed_remote_outbox(self) -> bool:
-        """Return True if any Segment or Event outbox item is currently in failed state."""
+        """Return True if any Segment, Event or client-session outbox item is currently in failed state."""
         def op(conn: sqlite3.Connection) -> bool:
             seg = conn.execute(
                 "SELECT 1 FROM remote_segment_outbox WHERE state = 'failed' LIMIT 1"
@@ -1268,7 +1293,12 @@ class Database:
             evt = conn.execute(
                 "SELECT 1 FROM remote_event_outbox WHERE state = 'failed' LIMIT 1"
             ).fetchone()
-            return evt is not None
+            if evt is not None:
+                return True
+            sess = conn.execute(
+                "SELECT 1 FROM remote_client_session_outbox WHERE state = 'failed' LIMIT 1"
+            ).fetchone()
+            return sess is not None
 
         return self._execute_with_retry(op)
 
@@ -1334,6 +1364,204 @@ class Database:
 
         self._execute_with_retry(op)
 
+    # ------------------------------------------------------------------
+    # Client-session Outbox (INT-002): closed breaks -> POST client-sessions
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _client_session_wire_payload(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+        """Build the Server item for one closed break (protocol: SendSessions).
+
+        ``clientSessionId`` is the sessions row id as text (the Server treats a
+        resend of the same id as "unchanged", or overwrites when the payload
+        changed), ``startTs``/``endTs`` are Unix seconds and ``source`` is the
+        stored auto/tray/manual value. There is no project field: the Server
+        attributes the break to the attendance session it fell inside.
+        """
+        end_ts = row["end_ts"]
+        note = str(row["note"] or "").strip()
+        reason = str(row["reason"] or "").strip()
+        return {
+            "clientSessionId": str(row["id"]),
+            "type": "break",
+            "source": str(row["source"]),
+            "startTs": int(row["start_ts"]),
+            "endTs": int(end_ts) if end_ts is not None else None,
+            "note": note or None,
+            "reason": reason or None,
+            "isPause": bool(row["is_pause"]),
+        }
+
+    def sync_client_session_outbox(self, limit: int = 500) -> int:
+        """Queue closed break sessions that the Server has not accepted yet.
+
+        A break is enqueued once its ``end_ts`` is set: sessions with no Outbox
+        row become ``pending``, and terminal rows ('synced'/'terminal_refused')
+        are re-queued only when the stored payload no longer matches the
+        session (an edited note/reason/end must be re-reported; the Server
+        overwrites on resend). Rows whose session no longer exists are dropped.
+        Returns the number of rows queued or re-queued.
+        """
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                DELETE FROM remote_client_session_outbox
+                WHERE local_session_id NOT IN (SELECT id FROM sessions)
+                """
+            )
+            orphaned = max(0, cursor.rowcount)
+            if orphaned:
+                logger.info("Dropped %d client-session Outbox rows with no session.", orphaned)
+
+            cursor.execute(
+                """
+                SELECT s.id, s.start_ts, s.end_ts, s.source, s.note, s.reason, s.is_pause,
+                       o.outbox_id, o.payload_json, o.state
+                FROM sessions s
+                LEFT JOIN remote_client_session_outbox o ON o.local_session_id = s.id
+                WHERE s.session_type = 'break'
+                  AND s.end_ts IS NOT NULL
+                  AND (o.local_session_id IS NULL OR o.state IN ('synced', 'terminal_refused'))
+                ORDER BY s.start_ts ASC
+                LIMIT ?
+                """,
+                (int(limit),),
+            )
+            changed = 0
+            for row in cursor.fetchall():
+                payload = json.dumps(
+                    self._client_session_wire_payload(row), separators=(",", ":"), ensure_ascii=False
+                )
+                if row["outbox_id"] is not None:
+                    if str(row["payload_json"]) == payload:
+                        continue  # already reported with identical bytes
+                    cursor.execute(
+                        """
+                        UPDATE remote_client_session_outbox
+                        SET payload_json = ?, state = 'pending', attempt_count = 0,
+                            next_attempt_at_utc = NULL, last_attempt_at_utc = NULL,
+                            last_error_code = NULL, server_ack_status = NULL,
+                            server_ack_at_utc = NULL, batch_id = NULL, updated_at_utc = ?
+                        WHERE outbox_id = ?
+                        """,
+                        (payload, now_utc, row["outbox_id"]),
+                    )
+                    logger.info(
+                        "Re-queued edited break %s for client-sessions upload.", row["id"]
+                    )
+                else:
+                    cursor.execute(
+                        """
+                        INSERT OR IGNORE INTO remote_client_session_outbox
+                            (outbox_id, local_session_id, client_session_id, payload_json,
+                             state, attempt_count, created_at_utc, updated_at_utc)
+                        VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
+                        """,
+                        (str(uuid.uuid4()), int(row["id"]), str(row["id"]), payload, now_utc, now_utc),
+                    )
+                changed += 1
+            return changed
+
+        return self._execute_with_retry(op)
+
+    def update_client_session_outbox_state(
+        self,
+        *,
+        outbox_id: str,
+        state: str,
+        error_code: str | None = None,
+        retry_after_utc: str | None = None,
+        server_ack_status: str | None = None,
+        batch_id: str | None = None,
+    ) -> None:
+        allowed = {"pending", "uploading", "synced", "failed", "terminal_refused"}
+        if state not in allowed:
+            raise ValueError(f"Invalid client-session Outbox state: {state}")
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> None:
+            conn.execute(
+                """
+                UPDATE remote_client_session_outbox
+                SET state = ?,
+                    attempt_count = CASE WHEN ? IN ('uploading', 'failed')
+                                         THEN attempt_count + 1 ELSE attempt_count END,
+                    next_attempt_at_utc = COALESCE(
+                        ?,
+                        CASE WHEN ? = 'failed' THEN next_attempt_at_utc ELSE NULL END
+                    ),
+                    last_attempt_at_utc = ?,
+                    last_error_code = COALESCE(?, last_error_code),
+                    server_ack_status = COALESCE(?, server_ack_status),
+                    server_ack_at_utc = CASE WHEN ? IN ('synced', 'terminal_refused')
+                                             THEN ? ELSE server_ack_at_utc END,
+                    batch_id = COALESCE(?, batch_id),
+                    updated_at_utc = ?
+                WHERE outbox_id = ?
+                """,
+                (
+                    state,
+                    state,
+                    retry_after_utc,
+                    state,
+                    now_utc,
+                    error_code,
+                    server_ack_status,
+                    state,
+                    now_utc,
+                    batch_id,
+                    now_utc,
+                    str(outbox_id),
+                ),
+            )
+
+        self._execute_with_retry(op)
+
+    def get_due_client_session_outbox(
+        self, limit: int = 200, now_utc: str | None = None, *, ignore_backoff: bool = False
+    ) -> list[dict[str, Any]]:
+        """Return pending/failed client-session rows whose retry time has arrived."""
+        due_at = now_utc or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            backoff_clause = "" if ignore_backoff else "AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?)"
+            params: list[Any] = [] if ignore_backoff else [due_at]
+            params.append(int(limit))
+            rows = conn.execute(
+                f"""
+                SELECT o.*, s.end_ts IS NOT NULL AS session_closed
+                FROM remote_client_session_outbox o
+                LEFT JOIN sessions s ON s.id = o.local_session_id
+                WHERE o.state IN ('pending', 'failed') {backoff_clause}
+                ORDER BY o.created_at_utc ASC
+                LIMIT ?
+                """,
+                params,
+            ).fetchall()
+            return [dict(row) for row in rows]
+
+        return self._execute_with_retry(op)
+
+    def get_client_session_outbox_row(self, local_session_id: int) -> dict[str, Any] | None:
+        """Return one client-session Outbox row in any state (support/telemetry)."""
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            row = conn.execute(
+                """
+                SELECT outbox_id, local_session_id, client_session_id, batch_id, payload_json,
+                       state, attempt_count, next_attempt_at_utc, last_error_code,
+                       server_ack_status, server_ack_at_utc
+                FROM remote_client_session_outbox WHERE local_session_id = ?
+                """,
+                (int(local_session_id),),
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+        return self._execute_with_retry(op)
+
     def reset_stale_remote_uploads(self) -> int:
         """Return crash-interrupted uploads to a retryable state (same IDs/bytes)."""
         now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -1349,7 +1577,12 @@ class Database:
                 "UPDATE remote_event_outbox SET state = 'failed', updated_at_utc = ? WHERE state = 'uploading'",
                 (now_utc,),
             )
-            return segments + max(0, cursor.rowcount)
+            events = max(0, cursor.rowcount)
+            cursor.execute(
+                "UPDATE remote_client_session_outbox SET state = 'failed', updated_at_utc = ? WHERE state = 'uploading'",
+                (now_utc,),
+            )
+            return segments + events + max(0, cursor.rowcount)
 
         return self._execute_with_retry(op)
 

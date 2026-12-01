@@ -768,3 +768,67 @@ def test_retry_after_helper_ignores_the_http_date_form() -> None:
 
     headers["Retry-After"] = "-5"
     assert tts_api._parse_retry_after(headers) is None
+
+
+# ---------------------------------------------------------------------------
+# INT-002: POST client-sessions wire shape and per-item acknowledgements
+# ---------------------------------------------------------------------------
+
+
+def test_upload_client_sessions_sends_the_documented_wire_shape(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["url"] = request.full_url  # type: ignore[attr-defined]
+        captured["body"] = json.loads(request.data.decode("utf-8"))  # type: ignore[attr-defined]
+        return _Response(
+            {"results": [{"clientSessionId": "12", "status": "saved", "attendanceId": 900, "code": None}]}
+        )
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    item = {
+        "clientSessionId": "12",
+        "type": "break",
+        "source": "tray",
+        "startTs": 1_764_000_000,
+        "endTs": 1_764_000_600,
+        "note": None,
+        "reason": None,
+        "isPause": True,
+    }
+    result = tts_api.TrackerApiClient(_session()).upload_client_sessions([item])
+
+    assert str(captured["url"]).endswith("/api/Attendance/tracker/client-sessions")
+    body = captured["body"]
+    assert isinstance(body, dict)
+    assert set(body.keys()) == {"sessions"}
+    assert body["sessions"] == [item]
+    assert result.results[0].client_session_id == "12"
+    assert result.results[0].status == "saved"
+    assert result.results[0].attendance_id == "900"
+    assert result.results[0].code is None
+
+
+def test_client_session_result_parses_null_id_and_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        tts_api,
+        "urlopen",
+        lambda request, timeout: _Response(
+            {"results": [{"clientSessionId": None, "status": "refused", "attendanceId": None, "code": "event_invalid"}]}
+        ),
+    )
+    result = tts_api.TrackerApiClient(_session()).upload_client_sessions([])
+
+    assert result.results[0].client_session_id is None
+    assert result.results[0].status == "refused"
+    assert result.results[0].attendance_id is None
+    assert result.results[0].code == "event_invalid"
+
+
+def test_client_session_batch_response_without_results_is_invalid(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tts_api, "urlopen", lambda request, timeout: _Response({"unexpected": True}))
+
+    with pytest.raises(tts_api.TrackerApiError) as caught:
+        tts_api.TrackerApiClient(_session()).upload_client_sessions([])
+
+    assert caught.value.code == "invalid_response"

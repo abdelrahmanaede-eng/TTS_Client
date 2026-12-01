@@ -456,7 +456,10 @@ class TestV9ToV10Migration(unittest.TestCase):
             db = Database(self.path)
             db.close()
 
-        backups = sorted(backup_dir.glob("pre_migration_v9_to_v10_*.db"))
+        # The backup name carries the *current* schema version, so the glob
+        # must follow SCHEMA_VERSION instead of hard-coding v10 (v11 exists
+        # since the client-session Outbox, INT-002).
+        backups = sorted(backup_dir.glob(f"pre_migration_v9_to_v{db_mod.SCHEMA_VERSION}_*.db"))
         self.assertEqual(len(backups), 1, f"expected one backup, found {backups}")
 
         # The backup is a faithful copy of the *pre*-migration schema.

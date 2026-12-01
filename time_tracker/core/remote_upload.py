@@ -49,14 +49,25 @@ MAX_RETRY_DELAY_SECONDS = 300
 PERMANENT_HOLD_SECONDS = 86400
 
 #: The Server rate-limits every tracker write route under the
-#: ``attendance-punch`` policy (20 calls/minute per user). A forced flush sends
-#: up to two batches (segments + events), so several forced flushes in one
-#: minute can exhaust the budget. Nothing is lost when that happens — 429 is
-#: treated as temporary — but uploads stall, so forced flushes are debounced
-#: and the local call count is capped below the server limit (INT-004).
+#: ``attendance-punch`` policy (20 calls/minute per user). A flush sends up to
+#: three batches (segments + events + client-sessions), so several flushes in
+#: one minute can exhaust the budget. Nothing is lost when that happens — 429
+#: is treated as temporary — but uploads stall, so flushes are gated: forced
+#: ones are debounced and every cycle reserves its calls from a local budget
+#: kept below the server limit (INT-004).
 FORCED_UPLOAD_MIN_INTERVAL_SECONDS = 5
 RATE_LIMIT_WINDOW_SECONDS = 60.0
 RATE_LIMIT_MAX_CALLS_PER_WINDOW = 15
+#: Budget slots one flush may consume: at most one Segment batch, one event
+#: batch and one client-session batch. Reserving the full three even when a
+#: queue is empty is deliberately conservative (a suppressed cycle is a no-op).
+RATE_LIMIT_CALLS_PER_FLUSH = 3
+
+#: Server contract cap for POST client-sessions (`MaxClientSessionsPerBatch`).
+CLIENT_SESSION_BATCH_LIMIT = 200
+#: How many closed breaks the enqueue scan may queue per cycle (history
+#: backfill is drained a batch at a time by the normal upload cycle).
+CLIENT_SESSION_SCAN_LIMIT = 500
 
 
 def _format_epoch(epoch: int) -> str:
@@ -98,15 +109,18 @@ class RemoteUploader:
         *,
         segment_batch_size: int = SEGMENT_BATCH_LIMIT,
         event_batch_size: int = EVENT_BATCH_LIMIT,
+        client_session_batch_size: int = CLIENT_SESSION_BATCH_LIMIT,
         now_fn: Callable[[], datetime] | None = None,
     ) -> None:
         self.db = db
         self.api_client = api_client
         self.segment_batch_size = max(1, min(int(segment_batch_size), SEGMENT_BATCH_LIMIT))
         self.event_batch_size = max(1, min(int(event_batch_size), EVENT_BATCH_LIMIT))
+        self.client_session_batch_size = max(1, min(int(client_session_batch_size), CLIENT_SESSION_BATCH_LIMIT))
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._last_segments_failed = False
         self._last_events_failed = False
+        self._last_client_sessions_failed = False
         # Rate-limit bookkeeping (monotonic seconds).
         self._rate_lock = threading.Lock()
         self._last_forced_flush_monotonic: float | None = None
@@ -114,8 +128,8 @@ class RemoteUploader:
 
     @property
     def last_upload_failed(self) -> bool:
-        """Return True if the most recent Segment or Event batch encountered a failure."""
-        return self._last_segments_failed or self._last_events_failed
+        """Return True if the most recent Segment, Event or client-session batch encountered a failure."""
+        return self._last_segments_failed or self._last_events_failed or self._last_client_sessions_failed
 
     # ------------------------------------------------------------------
     # Recovery and the per-cycle entry point
@@ -129,43 +143,52 @@ class RemoteUploader:
             return 0
 
     def upload_pending(self, *, force: bool = False) -> dict[str, int]:
-        """Send at most one Segment batch and one event batch.
+        """Send at most one Segment, event and client-session batch.
 
-        ``force=True`` bypasses the per-item backoff, but it is debounced and
-        rate-limited so repeated forced flushes cannot exhaust the Server's
-        ``attendance-punch`` budget (20 calls/minute per user). A suppressed
-        call is a no-op: the rows stay in the Outbox and the next scheduled
-        cycle picks them up, so nothing is lost.
+        ``force=True`` bypasses the per-item backoff, but every flush is gated:
+        forced ones are debounced, and all cycles reserve their calls from a
+        local budget under the Server's ``attendance-punch`` limit (20
+        calls/minute per user; INT-004). A suppressed call is a no-op: the rows
+        stay in the Outboxes and the next scheduled cycle picks them up, so
+        nothing is lost.
         """
-        if force and not self._forced_flush_allowed():
-            logger.debug("Skipping a forced upload: rate budget or debounce window.")
-            return {"segments": 0, "events": 0}
-        counts = {"segments": 0, "events": 0}
+        counts = {"segments": 0, "events": 0, "client_sessions": 0}
+        if not self._flush_gate(forced=force):
+            logger.debug("Skipping the upload cycle: rate budget or debounce window.")
+            return counts
         counts["segments"] = self.send_segments(force=force)
         counts["events"] = self.send_events(force=force)
+        counts["client_sessions"] = self.send_client_sessions(force=force)
         return counts
 
     # ------------------------------------------------------------------
     # Rate-limit gate
     # ------------------------------------------------------------------
-    def _forced_flush_allowed(self) -> bool:
-        """Return True if a forced flush may run right now, and record it."""
+    def _flush_gate(self, *, forced: bool) -> bool:
+        """Return True if an upload cycle may run now, reserving its calls.
+
+        Reserves ``RATE_LIMIT_CALLS_PER_FLUSH`` slots from the rolling
+        per-minute budget under the lock, so concurrent cycles cannot race past
+        the cap. Forced flushes are additionally debounced; scheduled cycles
+        only respect the budget. The reservation is deliberately optimistic
+        (queues may be empty), which errs on the safe side of the Server limit.
+        """
         now = time.monotonic()
         with self._rate_lock:
-            if self._last_forced_flush_monotonic is not None:
-                elapsed = now - self._last_forced_flush_monotonic
-                if elapsed < FORCED_UPLOAD_MIN_INTERVAL_SECONDS:
-                    return False
+            if forced:
+                if self._last_forced_flush_monotonic is not None:
+                    elapsed = now - self._last_forced_flush_monotonic
+                    if elapsed < FORCED_UPLOAD_MIN_INTERVAL_SECONDS:
+                        return False
+                self._last_forced_flush_monotonic = now
             # Drop calls that left the rolling window.
             window_start = now - RATE_LIMIT_WINDOW_SECONDS
             self._recent_call_monotonic = [
                 ts for ts in self._recent_call_monotonic if ts > window_start
             ]
-            # Reserve two calls: one Segment batch and one event batch.
-            if len(self._recent_call_monotonic) + 2 > RATE_LIMIT_MAX_CALLS_PER_WINDOW:
+            if len(self._recent_call_monotonic) + RATE_LIMIT_CALLS_PER_FLUSH > RATE_LIMIT_MAX_CALLS_PER_WINDOW:
                 return False
-            self._recent_call_monotonic.extend((now, now))
-            self._last_forced_flush_monotonic = now
+            self._recent_call_monotonic.extend([now] * RATE_LIMIT_CALLS_PER_FLUSH)
             return True
 
     # ------------------------------------------------------------------
@@ -489,6 +512,147 @@ class RemoteUploader:
             )
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("Could not record an event upload failure: %s", exc)
+
+    # ------------------------------------------------------------------
+    # Client sessions (INT-002): closed breaks -> POST client-sessions
+    # ------------------------------------------------------------------
+    def send_client_sessions(self, *, force: bool = False) -> int:
+        """Upload closed break sessions; information-only for the Server.
+
+        The enqueue scan first queues every closed break the Server has not
+        accepted yet (new sessions, plus terminal rows whose stored payload no
+        longer matches an edited session). The drain then sends the stored
+        payload bytes — a retry after a timeout sends identical data, which the
+        Server answers with ``unchanged``. ``saved``/``unchanged`` park the row
+        as ``synced`` (the durable already-reported marker), ``refused`` parks
+        it as ``terminal_refused`` for support, and transport errors back off.
+        """
+        self._last_client_sessions_failed = False
+        try:
+            queued = self.db.sync_client_session_outbox(limit=CLIENT_SESSION_SCAN_LIMIT)
+            if queued:
+                logger.info("Queued %d closed break session(s) for the client-sessions upload.", queued)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Could not queue closed breaks for upload: %s", exc)
+            self._last_client_sessions_failed = True
+            return 0
+
+        rows = self.db.get_due_client_session_outbox(
+            limit=self.client_session_batch_size,
+            now_utc=self._now_iso(),
+            ignore_backoff=force,
+        )
+        # A row whose session row vanished must not reach the Server; the scan
+        # drops orphans, so this only guards a race inside this cycle.
+        rows = [row for row in rows if row.get("session_closed")]
+        if not rows:
+            return 0
+
+        batch_id = str(uuid.uuid4())
+        payloads: list[dict[str, Any]] = []
+        valid_rows: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                payloads.append(json.loads(row["payload_json"]))
+            except (TypeError, ValueError):
+                logger.error(
+                    "Holding an unreadable client-session payload: %s", row.get("client_session_id")
+                )
+                self.db.update_client_session_outbox_state(
+                    outbox_id=str(row["outbox_id"]),
+                    state="failed",
+                    error_code="local_payload_invalid",
+                    retry_after_utc=self._hold_after(),
+                )
+                continue
+            valid_rows.append(row)
+        if not payloads:
+            return 0
+
+        rows = valid_rows
+        for row in rows:
+            self.db.update_client_session_outbox_state(
+                outbox_id=str(row["outbox_id"]),
+                state="uploading",
+                batch_id=batch_id,
+            )
+
+        try:
+            result = self.api_client.upload_client_sessions(payloads)
+        except TrackerApiError as exc:
+            # 401 is a temporary state: retain and retry after sign-in.
+            transient = exc.is_temporary or exc.status_code == 401
+            for row in rows:
+                self._fail_client_session(row, exc.code, transient, exc.retry_after_seconds)
+            return 0
+        except Exception as exc:  # pragma: no cover - defensive
+            for row in rows:
+                self._fail_client_session(row, "upload_error", True)
+            logger.warning("Client-session upload failed: %s", exc)
+            return 0
+
+        results = {
+            str(item.client_session_id): item
+            for item in result.results
+            if item.client_session_id
+        }
+        handled = 0
+        for row in rows:
+            item = results.get(str(row["client_session_id"]))
+            if item is None:
+                self._fail_client_session(row, "missing_ack", True)
+                continue
+            status = str(item.status or "").casefold()
+            if status in {"saved", "unchanged"}:
+                self.db.update_client_session_outbox_state(
+                    outbox_id=str(row["outbox_id"]),
+                    state="synced",
+                    server_ack_status=status,
+                )
+                handled += 1
+            elif status == "refused":
+                logger.info(
+                    "Server refused client session %s (%s); parking it as final for support.",
+                    row["client_session_id"],
+                    item.code or "no code",
+                )
+                self.db.update_client_session_outbox_state(
+                    outbox_id=str(row["outbox_id"]),
+                    state="terminal_refused",
+                    error_code=item.code,
+                    server_ack_status=status,
+                )
+                handled += 1
+            else:
+                self._fail_client_session(row, item.code or "unknown_status", True)
+        return handled
+
+    def _fail_client_session(
+        self,
+        row: dict[str, Any],
+        code: str | None,
+        temporary: bool,
+        hint_seconds: int | None = None,
+    ) -> None:
+        self._last_client_sessions_failed = True
+        try:
+            outbox_id = str(row["outbox_id"])
+        except (KeyError, TypeError, ValueError):
+            return
+        retry_after = (
+            self._retry_after(row.get("attempt_count"), hint_seconds)
+            if temporary
+            else self._hold_after()
+        )
+        try:
+            self.db.update_client_session_outbox_state(
+                outbox_id=outbox_id,
+                state="failed",
+                error_code=code,
+                retry_after_utc=retry_after,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Could not record a client-session upload failure: %s", exc)
 
     # ------------------------------------------------------------------
     # Helpers
