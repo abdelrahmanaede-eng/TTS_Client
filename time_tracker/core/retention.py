@@ -26,6 +26,7 @@ from time_tracker.core.calculator import (
     format_duration_hm,
     get_day_boundaries,
     presence_credit_intervals,
+    project_usage_key,
 )
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
@@ -210,7 +211,14 @@ def project_usage_dict(
     scale_to_worked: bool = True,
     ignore_summary: bool = False,
 ) -> dict[str, int]:
-    """Per-project active seconds for ``d`` as ``{"<project_id>|unassigned": sec}``."""
+    """Per-project active seconds for ``d`` as ``{"<r:|l:><id>|unassigned": sec}``.
+
+    Keys are the ones produced by :func:`project_usage_key` — ``r:<server id>``
+    when the event carries a Server project id, ``l:<local id>`` for historical
+    rows. Rows aggregated before v10 (``daily_summary.project_secs``) used a
+    bare numeric key; those are still read and returned unchanged so no old
+    report changes its totals.
+    """
     summary = db.get_daily_summary(d)
     if summary is not None and not ignore_summary and not day_has_raw_data(db, d):
         raw = summary.get("project_secs") or {}
@@ -227,14 +235,14 @@ def project_usage_dict(
     result: dict[str, int] = {}
     if not scale_to_worked or total_active <= 0:
         for item in items:
-            key = UNASSIGNED_KEY if item.project_id is None else str(item.project_id)
+            key = project_usage_key(item.remote_project_id, item.project_id) or UNASSIGNED_KEY
             result[key] = result.get(key, 0) + item.active_seconds
         return result
 
     metrics = get_day_metrics(db, config, d, ignore_summary=ignore_summary)
     factor = (metrics.worked_seconds / total_active) if total_active > 0 else 0.0
     for item in items:
-        key = UNASSIGNED_KEY if item.project_id is None else str(item.project_id)
+        key = project_usage_key(item.remote_project_id, item.project_id) or UNASSIGNED_KEY
         result[key] = result.get(key, 0) + int(round(item.active_seconds * factor))
     return result
 
@@ -602,6 +610,35 @@ def build_comparison(
 # Project breakdown
 # ---------------------------------------------------------------------------
 
+def _session_usage_key(
+    project_id: Any,
+    projects: dict[int, dict[str, Any]],
+) -> str:
+    """Grouping key for a session row, which only stores the legacy local id.
+
+    Sessions (meeting / overtime) are written with ``project_id`` only, while
+    Remote Work events carry the canonical ``remote_project_id``. Attributing
+    sessions straight to ``l:<local id>`` would therefore split one logical
+    project into two report rows: one with worked time under ``r:`` and one
+    with meeting/overtime under ``l:``. Resolve the local id through the
+    projects cache first so both land in the same bucket. Rows that are truly
+    local-only (never synced, or archived off the Server) keep the ``l:`` key.
+    """
+    if project_id is None:
+        return UNASSIGNED_KEY
+    try:
+        local_id = int(project_id)
+    except (TypeError, ValueError):
+        return UNASSIGNED_KEY
+    info = projects.get(local_id)
+    remote_id = info.get("remote_id") if info is not None else None
+    if remote_id is not None:
+        clean = str(remote_id).strip()
+        if clean:
+            return f"r:{clean}"
+    return f"l:{local_id}"
+
+
 def project_breakdown(
     db: Database,
     config: Config,
@@ -609,7 +646,14 @@ def project_breakdown(
     end: date,
 ) -> list[dict[str, Any]]:
     """Worked / meeting / overtime per project for a date range."""
-    projects = {int(p["id"]): p for p in db.list_projects(include_archived=True)}
+    all_projects = db.list_projects(include_archived=True)
+    projects = {int(p["id"]): p for p in all_projects}
+    # Server id -> cache row. `remote_id` is TEXT; keys are normalised the same
+    # way the event attribution stores them so a lookup can never miss.
+    projects_by_remote = {
+        str(p["remote_id"]).strip(): p for p in all_projects if p.get("remote_id") is not None
+    }
+
     worked: dict[str, int] = {}
     meeting: dict[str, int] = {}
     overtime: dict[str, int] = {}
@@ -659,11 +703,11 @@ def project_breakdown(
             if total_active > 0:
                 factor = metrics.worked_seconds / total_active
                 for item in items:
-                    key = UNASSIGNED_KEY if item.project_id is None else str(item.project_id)
+                    key = project_usage_key(item.remote_project_id, item.project_id) or UNASSIGNED_KEY
                     worked[key] = worked.get(key, 0) + int(round(item.active_seconds * factor))
             else:
                 for item in items:
-                    key = UNASSIGNED_KEY if item.project_id is None else str(item.project_id)
+                    key = project_usage_key(item.remote_project_id, item.project_id) or UNASSIGNED_KEY
                     worked[key] = worked.get(key, 0) + item.active_seconds
 
         for s in all_sessions:
@@ -672,7 +716,12 @@ def project_breakdown(
             et = int(s["end_ts"]) if s.get("end_ts") is not None else st
             if not (st < day_end_ts and (s.get("end_ts") is None or int(s["end_ts"]) >= day_start_ts)):
                 continue
-            key = UNASSIGNED_KEY if pid is None else str(pid)
+            # Sessions only carry the legacy local id. Resolve it through the
+            # cache so a project that exists on the Server reports as ONE row
+            # (its `r:` bucket) instead of splitting meeting/overtime into a
+            # second `l:` row with no worked time. Only genuinely legacy rows
+            # (no cached Server id) stay in the `l:` namespace.
+            key = _session_usage_key(pid, projects)
             dur = max(0, min(et, day_end_ts) - max(st, day_start_ts))
             session_type = s.get("session_type")
             if session_type == "meeting":
@@ -684,20 +733,49 @@ def project_breakdown(
 
     rows: list[dict[str, Any]] = []
     for key in set(worked) | set(meeting) | set(overtime):
+        remote_id: str | None = None
+        project_id: int | None = None
+
         if key == UNASSIGNED_KEY or key.strip() == "":
-            project_id = None
             name = "Unassigned"
+        elif key.startswith("r:"):
+            # Server-attributed bucket: the server id is canonical.
+            remote_id = key[2:].strip() or None
+            info = projects_by_remote.get(remote_id) if remote_id else None
+            if info is not None:
+                project_id = int(info["id"])
+                name = str(info["name"])
+            else:
+                # Cached row was pruned/never synced. Keep the server id visible
+                # so the report is still traceable instead of collapsing to
+                # "Unassigned".
+                name = f"Project #{remote_id}"
+        elif key.startswith("l:"):
+            # Legacy local-only bucket from pre-migration events.
+            try:
+                project_id = int(key[2:])
+            except ValueError:
+                project_id = None
+            info = projects.get(project_id) if project_id is not None else None
+            name = str(info["name"]) if info else (
+                f"Project #{project_id}" if project_id is not None else "Unassigned"
+            )
         else:
+            # Bare numeric keys still present in `daily_summary.project_secs`
+            # blobs written before schema v10.
             try:
                 project_id = int(key)
             except ValueError:
                 project_id = None
             info = projects.get(project_id) if project_id is not None else None
-            name = str(info["name"]) if info else (f"Project #{project_id}" if project_id is not None else "Unassigned")
+            name = str(info["name"]) if info else (
+                f"Project #{project_id}" if project_id is not None else "Unassigned"
+            )
 
         rows.append(
             {
                 "project_id": project_id,
+                "remote_project_id": remote_id,
                 "name": name,
                 "worked_sec": worked.get(key, 0),
                 "meeting_sec": meeting.get(key, 0),

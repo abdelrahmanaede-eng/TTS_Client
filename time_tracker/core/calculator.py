@@ -153,15 +153,20 @@ def presence_credit_intervals(
 
 def normalize_event_records(
     records: Sequence[Sequence[Any]],
-) -> list[tuple[int, str, str, int | None]]:
-    """Normalize event records to ``(ts, app, source, project_id)`` sorted by time.
+) -> list[tuple[int, str, str, int | None, str | None]]:
+    """Normalize event records to ``(ts, app, source, project_id, remote_project_id)``.
 
-    Accepts bare timestamps, ``(ts, app)``, ``(ts, app, source)`` or
-    ``(ts, app, source, project_id)`` records.
+    Accepts bare timestamps, ``(ts, app)``, ``(ts, app, source)``,
+    ``(ts, app, source, project_id)`` or
+    ``(ts, app, source, project_id, remote_project_id)`` records. The trailing
+    Server project id is optional so every older caller keeps working; it is
+    what the reports use to name a project (BRD FR-16.10: the Server owns
+    project identity).
     """
-    normalized: list[tuple[int, str, str, int | None]] = []
+    normalized: list[tuple[int, str, str, int | None, str | None]] = []
     for rec in records:
         project_id: int | None = None
+        remote_project_id: str | None = None
         if isinstance(rec, (tuple, list)):
             if not rec:
                 continue
@@ -176,6 +181,9 @@ def normalize_event_records(
                     project_id = int(rec[3])
                 except (TypeError, ValueError):
                     project_id = None
+            if len(rec) > 4 and rec[4] is not None:
+                text = str(rec[4]).strip()
+                remote_project_id = text or None
         else:
             try:
                 ts = int(rec)
@@ -183,7 +191,7 @@ def normalize_event_records(
                 continue
             app = "Unknown"
             source = "input"
-        normalized.append((ts, app, source, project_id))
+        normalized.append((ts, app, source, project_id, remote_project_id))
 
     normalized.sort(key=lambda item: item[0])
     return normalized
@@ -194,8 +202,8 @@ def event_contributions_with_credits(
     grace_seconds: int = 180,
     is_live: bool = False,
     active_check_interval_sec: int = 0,
-) -> list[tuple[int, str, int | None, str]]:
-    """Return ``(seconds, app, project_id, source)`` contributions per event.
+) -> list[tuple[int, str, int | None, str, str | None]]:
+    """Return ``(seconds, app, project_id, source, remote_project_id)`` per event.
 
     Confirmed presence checks additionally credit the idle gap that precedes them
     (capped at ``active_check_interval_sec``); the credited span is attributed to
@@ -207,6 +215,9 @@ def event_contributions_with_credits(
     are not already attributed.  Per-application totals therefore never exceed
     the day's worked time, which is what the dashboard and Excel percentages
     assume.
+
+    The trailing ``remote_project_id`` is the Server's project id when the
+    event was recorded during a Remote Work session, else ``None``.
     """
     norm = normalize_event_records(records)
     n = len(norm)
@@ -217,7 +228,7 @@ def event_contributions_with_credits(
 
     # Regular trailing-grace spans (disjoint by construction).
     regular_spans: list[tuple[int, int, int]] = []
-    for k, (ts, app, source, project_id) in enumerate(norm):
+    for k, (ts, _app, _source, _project_id, _remote_id) in enumerate(norm):
         if k < n - 1:
             end = ts + max(0, min(grace_seconds, norm[k + 1][0] - ts))
         else:
@@ -230,7 +241,7 @@ def event_contributions_with_credits(
     credit_spans: list[tuple[int, int, int]] = []
     credit_cap = min(int(active_check_interval_sec), MAX_CONFIRM_CREDIT_SECONDS)
     if credit_cap > 0:
-        for k, (ts, app, source, project_id) in enumerate(norm):
+        for k, (ts, _app, source, _project_id, _remote_id) in enumerate(norm):
             if source != "confirm":
                 continue
             anchor: int | None = None
@@ -259,9 +270,9 @@ def event_contributions_with_credits(
             results[k] += free_end - free_start
         covered_credits = merge_intervals(covered_credits + [(start, end)])
 
-    out: list[tuple[int, str, int | None, str]] = []
-    for k, (ts, app, source, project_id) in enumerate(norm):
-        out.append((results[k], app, project_id, source))
+    out: list[tuple[int, str, int | None, str, str | None]] = []
+    for k, (_ts, app, source, project_id, remote_project_id) in enumerate(norm):
+        out.append((results[k], app, project_id, source, remote_project_id))
     return out
 
 
@@ -433,7 +444,7 @@ def calculate_app_usage(
         return []
 
     app_seconds: dict[str, int] = {}
-    for contrib, app_name, _project_id, _source in event_contributions_with_credits(
+    for contrib, app_name, _project_id, _source, _remote_id in event_contributions_with_credits(
         events_with_apps,
         grace_seconds=grace_seconds,
         is_live=is_live,
@@ -468,6 +479,24 @@ class ProjectUsageItem:
     active_hours: float
     formatted: str
     percentage: float
+    remote_project_id: str | None = None
+
+
+def project_usage_key(remote_project_id: str | None, project_id: int | None) -> str:
+    """Stable grouping key for project attribution (Server id first).
+
+    ``r:<server id>`` for Remote Work events (the canonical project identity,
+    BRD FR-16.10) and ``l:<local id>`` for historical rows written before the
+    Server attribution existed. The prefixes keep the two id spaces from ever
+    colliding. Records with neither are unassigned.
+    """
+    if remote_project_id is not None:
+        clean = str(remote_project_id).strip()
+        if clean:
+            return f"r:{clean}"
+    if project_id is not None:
+        return f"l:{int(project_id)}"
+    return ""
 
 
 def calculate_project_usage(
@@ -476,38 +505,48 @@ def calculate_project_usage(
     is_live: bool = False,
     active_check_interval_sec: int = 0,
 ) -> list[ProjectUsageItem]:
-    """Calculate active duration attributed to each project (``project_id``).
+    """Calculate active duration attributed to each project.
 
-    Records are ``(ts, app, source, project_id)`` sequences; records without a
-    project are grouped under ``None`` (unassigned time).
+    Records are ``(ts, app, source, project_id)`` or
+    ``(ts, app, source, project_id, remote_project_id)`` sequences. The Server
+    project id wins when present; records without either id are grouped under
+    ``None`` (unassigned time).
     """
     if not records:
         return []
 
-    project_seconds: dict[int | None, int] = {}
-    for contrib, _app, project_id, _source in event_contributions_with_credits(
+    groups: dict[tuple[str | None, int | None], int] = {}
+    for contrib, _app, project_id, _source, remote_project_id in event_contributions_with_credits(
         records,
         grace_seconds=grace_seconds,
         is_live=is_live,
         active_check_interval_sec=active_check_interval_sec,
     ):
-        project_seconds[project_id] = project_seconds.get(project_id, 0) + contrib
+        key = project_usage_key(remote_project_id, project_id)
+        if not key:
+            bucket: tuple[str | None, int | None] = (None, None)
+        elif key.startswith("r:"):
+            bucket = (key, None)
+        else:
+            bucket = (None, int(project_id) if project_id is not None else None)
+        groups[bucket] = groups.get(bucket, 0) + contrib
 
-    total_active = sum(project_seconds.values())
+    total_active = sum(groups.values())
     results: list[ProjectUsageItem] = []
-    for project_id, sec in sorted(
-        project_seconds.items(), key=lambda item: item[1], reverse=True
+    for (remote_key, local_id), sec in sorted(
+        groups.items(), key=lambda item: item[1], reverse=True
     ):
         if sec <= 0:
             continue
         pct = round((sec / total_active) * 100.0, 1) if total_active > 0 else 0.0
         results.append(
             ProjectUsageItem(
-                project_id=project_id,
+                project_id=local_id,
                 active_seconds=sec,
                 active_hours=round(sec / 3600.0, 2),
                 formatted=format_duration_hm(sec),
                 percentage=pct,
+                remote_project_id=remote_key[2:] if remote_key else None,
             )
         )
 

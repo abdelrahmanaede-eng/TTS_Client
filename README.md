@@ -71,9 +71,9 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 - `docs/test_checklist.md` — manual/benchmark checklist and historical measurements.
 
 ### Current status
-- Version **1.4.5**.
+- Version **1.4.8**.
 - The Desktop scope now follows the reduced TTS Server-controlled client described above.
-- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**434 passed**), and `python scripts/smoke_test.py` (**21/21 checks passed**).
+- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**521 passed**), `python scripts/smoke_test.py` (**18/18 checks passed**) and `python scripts/benchmark.py` (see *Measurements* below).
 - The installer has not been rebuilt, and the tests do not validate against a live/deployed TTS Server.
 - Previously published test counts and installer artifacts describe earlier revisions only; they do not verify the current source.
 
@@ -268,6 +268,25 @@ python scripts/aggregate_reports.py
 Presents a folder picker to select the directory containing employee `TimeReport_*.xlsx` files, then generates `Team_Consolidated_Report_<date>.xlsx` with team totals, daily breakdowns, and top applications across all team members.
 
 The `What's changed` sections below are **historical release notes**: their test counts and build sizes describe those specific releases, not the current state (see *Current status* above).
+
+## What's changed in 1.4.8
+
+- **The Server now owns the presence-check cadence.** `presenceCheckMinutes` was parsed from
+  `GET /api/tracker/settings/{employeeId}` but never applied: the "Are you still working?" prompt
+  was driven by the local, user-editable `active_check_interval_min`. Because the Server credits at
+  most `presenceCheckMinutes × 60` seconds per confirmation, any mismatch silently discarded
+  employee time. `Tracker._evaluate_active_check` now derives its interval from
+  `tracker.presence_check_minutes`, and a Server value of `0` disables the prompt entirely.
+  The Settings dialog shows the interval read-only with a "managed by your organization" hint
+  instead of an editable spinbox that no longer does anything, and saving no longer rewrites
+  `active_check_interval_min` while the Server owns the value.
+- **Idle threshold aligned with the Server.** `DEFAULT_GRACE_PERIOD_SECONDS` changed from 300 to
+  180 to match `TrackerUserSettings.DefaultIdleThresholdSeconds`. A `grace_period_seconds` of 300
+  already stored in `config.json` (the retired default, never exposed in the Settings UI) is
+  normalised to 180 on load.
+- Tests: 5 new cases covering Server override, `0` = disabled, clamping/clearing and the
+  hello→`SettingsChanged`→`None` round trip; the 3 suites asserting the old 300 default were
+  updated.
 
 ## What's changed in 1.3.5
 

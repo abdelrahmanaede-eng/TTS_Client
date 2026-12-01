@@ -6,12 +6,11 @@ ensuring 100% thread safety without random Tcl crashes or freezing.
 
 Provides:
 - Transparency & Privacy Consent Dialog (first run)
-- Settings Dialog (working hours, work days, holidays, reminders, auto-backup/export, app tracking)
+- Settings Dialog (language, app tracking, support actions)
 - Retroactive Past Meeting Dialog (add missed meetings)
 - Meeting End Note Dialog (optional note for meetings)
 - Overtime Prompt with Reason Selection (Project, Emergency, Compensation, General)
 - Pause Tracking Dialog (temporary personal use)
-- Custom Date Range Export Dialog
 - About Dialog (Bussma branding)
 """
 
@@ -27,7 +26,7 @@ import time
 import uuid
 import tkinter as tk
 from tkinter import messagebox, ttk
-from datetime import date, datetime, timedelta
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Callable
 
@@ -1629,32 +1628,6 @@ def show_past_meeting_dialog_async(
     )
 
 
-def show_directory_picker_async(
-    on_submit: Callable[[Path], None],
-    lang: str = "en",
-    title: str | None = None,
-) -> None:
-    """Ask for a folder in the UI thread (used by 'Export CSV to folder...')."""
-    def _show() -> None:
-        try:
-            from tkinter import filedialog
-
-            ensure_ui_thread()
-            selected = filedialog.askdirectory(title=title or t("action_export_to_folder", lang))
-            if selected:
-                on_submit(Path(selected))
-        except Exception as exc:
-            logger.error("Error in directory picker: %s", exc)
-
-    dispatch_to_ui(
-        _show,
-        fallback=lambda: (
-            _unavailable_notice("Dialog unavailable — export cancelled."),
-            on_submit(None),
-        ),
-    )
-
-
 # =====================================================================
 # 4. Pause Tracking Dialog
 # =====================================================================
@@ -1783,15 +1756,38 @@ def show_pause_dialog_async(
 # 5. Full Settings Dialog
 # =====================================================================
 
+def _short_error(exc: BaseException) -> str:
+    """One-line, user-safe rendering of an exception for a status label.
+
+    Server messages can be long or contain URLs; the status line only has room
+    for a hint, so the cap keeps the dialog layout intact.
+    """
+    text = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
+    return text if len(text) <= 120 else text[:117] + "…"
+
+
 def show_settings_dialog_async(
     config: Config,
     on_save: Callable[[Config], None],
     db: Any | None = None,
+    server_presence_check_minutes: int | None = None,
+    api_client: Any | None = None,
 ) -> None:
     """Full visual settings window for local preferences and maintenance.
 
     ``db`` is optional and only used by the Projects section and the CSV export button.
     All settings are presented in a single scrollable tab for easy access.
+
+    ``api_client`` is the authenticated TTS client. The Projects section uses it
+    to pull the Server project list; when it is ``None`` (offline / not signed
+    in) the section falls back to the last cached list and says so, rather than
+    offering any way to create a project locally.
+
+    ``server_presence_check_minutes`` is the Server-owned presence cadence. When
+    present it is displayed read-only, because the Server also caps how much
+    time it credits per confirmation: letting the employee pick a different
+    interval locally would only make them lose time. It stays editable as a
+    fallback for the window before the first Server snapshot arrives.
     """
     def _show() -> None:
         try:
@@ -1879,6 +1875,31 @@ def show_settings_dialog_async(
                 lang=lang, font=("Segoe UI", 9), command=lambda: _switch_language("ar"),
             ).pack(side="left")
 
+            # ── SECTION 1b: Dashboard appearance ─────────────────────
+            # The palette is stored in config so the web dashboard (served by
+            # DashboardServer) can render in the user's chosen theme.
+            theme_var = tk.StringVar(value=getattr(config, "dashboard_theme", "light"))
+            theme_sec = _section(tab_inner, t("sec_dashboard", lang), "🎨")
+            for theme_key, label_key in (
+                ("light", "theme_light"),
+                ("dark", "theme_dark"),
+                ("warm", "theme_warm"),
+            ):
+                make_selection_widget(
+                    theme_sec, "Radiobutton", text=t(label_key, lang),
+                    variable=theme_var, value=theme_key, lang=lang,
+                    font=("Segoe UI", 9),
+                ).pack(side="left", padx=(0, 18))
+            theme_hint_row = tk.Frame(tab_inner, bg="#ffffff")
+            theme_hint_row.pack(fill="x", padx=10, pady=(0, 10))
+            tk.Label(
+                theme_hint_row,
+                text=t("theme_hint", lang),
+                font=("Segoe UI", 8),
+                bg="#ffffff",
+                fg="#64748b",
+            ).pack(anchor="w")
+
             # ── SECTION 2: Features & Reminders ──────────────────────
             feats_sec = _section(tab_inner, t("tab_features", lang), "🔧")
 
@@ -1904,12 +1925,19 @@ def show_settings_dialog_async(
                     font=("Segoe UI", 9),
                 ).pack(anchor="w", pady=2)
 
-            # Active check interval
+            # Active check interval. The Server owns this cadence once a
+            # snapshot arrives (it also caps the credit per confirmation), so
+            # the widget is shown read-only instead of silently ignoring edits.
+            server_owns_interval = server_presence_check_minutes is not None
             interval_row = tk.Frame(feats_sec, bg="#ffffff")
             interval_row.pack(fill="x", pady=(6, 0))
             tk.Label(
                 interval_row,
-                text=t("lbl_active_check_interval", lang),
+                text=t(
+                    "lbl_active_check_interval_server" if server_owns_interval
+                    else "lbl_active_check_interval",
+                    lang,
+                ),
                 font=("Segoe UI", 8),
                 bg="#ffffff",
                 fg="#4b5563",
@@ -1917,9 +1945,15 @@ def show_settings_dialog_async(
             interval_spin = tk.Spinbox(
                 interval_row, from_=1, to=60, width=4, font=("Segoe UI", 9),
                 relief="solid", bd=1,
+                state="disabled" if server_owns_interval else "normal",
+                disabledbackground="#f3f4f6",
+                disabledforeground="#374151",
             )
             interval_spin.delete(0, tk.END)
-            interval_spin.insert(0, str(getattr(config, "active_check_interval_min", 3)))
+            if server_owns_interval:
+                interval_spin.insert(0, str(int(server_presence_check_minutes)))
+            else:
+                interval_spin.insert(0, str(getattr(config, "active_check_interval_min", 3)))
             interval_spin.pack(side="left", padx=6)
             tk.Label(
                 interval_row,
@@ -1928,6 +1962,18 @@ def show_settings_dialog_async(
                 bg="#ffffff",
                 fg="#4b5563",
             ).pack(side="left")
+
+            if server_owns_interval:
+                tk.Label(
+                    feats_sec,
+                    text=t("hint_active_check_server", lang),
+                    font=("Segoe UI", 8, "italic"),
+                    bg="#ffffff",
+                    fg="#6b7280",
+                    anchor="w",
+                    justify="left",
+                    wraplength=460,
+                ).pack(fill="x", pady=(2, 0))
 
             # ── SECTION 3: Data & Retention ───────────────────────────
             data_sec = _section(tab_inner, t("lbl_retention_days", lang), "🗄")
@@ -1998,18 +2044,26 @@ def show_settings_dialog_async(
                 justify="left",
             ).pack(anchor="w")
 
-            # ── SECTION 5: Projects ────────────────────────────────────
+            # ── SECTION 5: Projects (READ-ONLY, Server-owned) ──────────
+            #
+            # BRD FR-16.10 / FR-03.5: the Server is the single source of truth
+            # for projects. The Desktop *shows* them and *caches* them, but it
+            # never creates, renames, archives or restores one. The list below
+            # is the local cache of `GET /api/projects/by-employee/{me}`; it is
+            # refreshed from the Server when the dialog opens and whenever the
+            # employee presses Refresh.
             proj_sec = _section(tab_inner, t("tab_projects", lang), "📁")
 
-            tk.Label(
+            proj_desc_lbl = tk.Label(
                 proj_sec,
-                text=t("projects_desc", lang),
+                text=t("projects_readonly_desc", lang),
                 font=("Segoe UI", 8),
                 bg="#ffffff",
                 fg="#6c757d",
                 wraplength=540,
                 justify="left",
-            ).pack(anchor="w", pady=(0, 6))
+            )
+            proj_desc_lbl.pack(anchor="w", pady=(0, 6))
 
             projects_state: list[dict[str, Any]] = []
             show_archived_var = tk.BooleanVar(value=True)
@@ -2019,208 +2073,177 @@ def show_settings_dialog_async(
             )
             project_listbox.pack(fill="x", pady=(0, 4))
 
-            def selected_project() -> dict[str, Any] | None:
-                selection = project_listbox.curselection()
-                if not selection or selection[0] >= len(projects_state):
-                    return None
-                return projects_state[selection[0]]
-
-            def fill_entry_from_project(item: dict[str, Any] | None) -> None:
-                project_entry.delete(0, tk.END)
-                if item is None:
-                    return
-                project_entry.insert(0, str(item["name"]))
-                project_entry.icursor(tk.END)
-
-            def update_project_buttons() -> None:
-                item = selected_project()
-                is_archived = item is not None and int(item.get("archived") or 0) == 1
-                rename_btn.config(state="normal" if item is not None else "disabled")
-                archive_btn.config(state="normal" if item is not None and not is_archived else "disabled")
-                restore_btn.config(state="normal" if is_archived else "disabled")
-
-            def refresh_projects_list(select_id: int | None = None) -> None:
-                nonlocal projects_state
-                project_listbox.delete(0, tk.END)
-                projects_state = []
-                if db is None:
-                    project_listbox.insert(tk.END, t("projects_empty", lang))
-                    update_project_buttons()
-                    return
-                try:
-                    projects_state = db.list_projects(include_archived=bool(show_archived_var.get()))
-                except Exception as exc:
-                    logger.error("Could not load projects: %s", exc)
-                    projects_state = []
-                if not projects_state:
-                    project_listbox.insert(tk.END, t("projects_empty", lang))
-                    update_project_buttons()
-                    return
-                target_index: int | None = None
-                for index, item in enumerate(projects_state):
-                    label = str(item["name"])
-                    if int(item.get("archived") or 0) == 1:
-                        label += " " + t("project_archived_tag", lang)
-                    project_listbox.insert(tk.END, label)
-                    if int(item.get("archived") or 0) == 1:
-                        project_listbox.itemconfig(index, foreground="#9ca3af")
-                    if select_id is not None and int(item["id"]) == int(select_id):
-                        target_index = index
-                if target_index is not None:
-                    project_listbox.selection_set(target_index)
-                    project_listbox.see(target_index)
-                    fill_entry_from_project(projects_state[target_index])
-                update_project_buttons()
-
-            def on_project_selected(event: Any = None) -> None:
-                fill_entry_from_project(selected_project())
-                update_project_buttons()
-
-            project_listbox.bind("<<ListboxSelect>>", on_project_selected)
-
-            proj_input_row = tk.Frame(proj_sec, bg="#ffffff")
-            proj_input_row.pack(fill="x", pady=(0, 4))
-            tk.Label(
-                proj_input_row,
-                text=t("project_new_label", lang),
-                font=("Segoe UI", 8),
+            # Status line: loading / offline / error / last-refreshed.
+            proj_status_lbl = tk.Label(
+                proj_sec,
+                text="",
+                font=("Segoe UI", 7),
                 bg="#ffffff",
-            ).pack(side="left")
-            project_entry = tk.Entry(proj_input_row, font=("Segoe UI", 9), relief="solid", bd=1)
-            project_entry.pack(side="left", padx=6, fill="x", expand=True)
-
-            def add_project() -> None:
-                if db is None:
-                    return
-                name = project_entry.get().strip()
-                if not name:
-                    messagebox.showerror("Error", t("project_err_name", lang), parent=root)
-                    return
-                try:
-                    new_id = db.add_project(name)
-                except ValueError:
-                    messagebox.showerror("Error", t("project_err_exists", lang), parent=root)
-                    return
-                project_entry.delete(0, tk.END)
-                refresh_projects_list(select_id=new_id)
-
-            def rename_project() -> None:
-                if db is None:
-                    return
-                item = selected_project()
-                if item is None:
-                    return
-                new_name = project_entry.get().strip()
-                if not new_name:
-                    messagebox.showerror("Error", t("project_err_name", lang), parent=root)
-                    return
-                try:
-                    db.rename_project(int(item["id"]), new_name)
-                except ValueError:
-                    messagebox.showerror("Error", t("project_err_exists", lang), parent=root)
-                    return
-                refresh_projects_list(select_id=int(item["id"]))
-
-            def archive_project() -> None:
-                if db is None:
-                    return
-                item = selected_project()
-                if item is None:
-                    return
-                db.set_project_archived(int(item["id"]), archived=True)
-                current = db.get_setting("current_project_id")
-                if current and current == str(item["id"]):
-                    db.set_setting("current_project_id", "")
-                refresh_projects_list(select_id=int(item["id"]) if show_archived_var.get() else None)
-                messagebox.showinfo(
-                    t("tab_projects", lang),
-                    t("project_archived_msg", lang, name=str(item["name"])),
-                    parent=root,
-                )
-
-            def restore_project() -> None:
-                if db is None:
-                    return
-                item = selected_project()
-                if item is None or int(item.get("archived") or 0) == 0:
-                    return
-                db.set_project_archived(int(item["id"]), archived=False)
-                refresh_projects_list(select_id=int(item["id"]))
-                messagebox.showinfo(
-                    t("tab_projects", lang),
-                    t("project_restored_msg", lang, name=str(item["name"])),
-                    parent=root,
-                )
-
-            def on_entry_return(event: Any = None) -> str:
-                if selected_project() is not None:
-                    rename_project()
-                else:
-                    add_project()
-                return "break"
-
-            project_entry.bind("<Return>", on_entry_return)
-
-            proj_btn_row = tk.Frame(proj_sec, bg="#ffffff")
-            proj_btn_row.pack(fill="x", pady=(0, 4))
-
-            tk.Button(
-                proj_btn_row, text=t("btn_add_project", lang),
-                command=add_project, font=("Segoe UI", 8),
-                bg="#d1fae5", fg="#065f46", relief="flat", padx=8, pady=3,
-            ).pack(side="left", padx=(0, 4))
-            rename_btn = tk.Button(
-                proj_btn_row, text=t("btn_rename_project", lang),
-                command=rename_project, font=("Segoe UI", 8),
-                bg="#e9ecef", fg="#212529", relief="flat", padx=8, pady=3,
+                fg="#6b7280",
+                wraplength=540,
+                justify="left",
             )
-            rename_btn.pack(side="left", padx=4)
+            proj_status_lbl.pack(anchor="w", pady=(0, 4))
 
-            proj_archive_row = tk.Frame(proj_sec, bg="#ffffff")
-            proj_archive_row.pack(fill="x", pady=(0, 4))
+            def _set_proj_status(text: str, color: str = "#6b7280") -> None:
+                try:
+                    proj_status_lbl.config(text=text, fg=color)
+                except Exception:
+                    pass
+
+            def _render_projects() -> None:
+                """Repaint the listbox from `projects_state` (pure, no I/O)."""
+                project_listbox.delete(0, tk.END)
+                visible = [
+                    item for item in projects_state
+                    if show_archived_var.get() or int(item.get("archived") or 0) == 0
+                ]
+                if not visible:
+                    project_listbox.insert(tk.END, t("projects_empty", lang))
+                    return
+                for item in visible:
+                    label = str(item["name"])
+                    tags: list[str] = []
+                    if item.get("remote_id") is None:
+                        tags.append(t("project_legacy_tag", lang))
+                    elif int(item.get("archived") or 0) == 1:
+                        tags.append(t("project_archived_tag", lang))
+                    if tags:
+                        label += "  " + " ".join(tags)
+                    project_listbox.insert(tk.END, label)
+                    # Grey out anything the employee can no longer clock into.
+                    if int(item.get("archived") or 0) == 1 or item.get("remote_id") is None:
+                        project_listbox.itemconfig(tk.END, foreground="#9ca3af")
+
+            def load_projects_from_cache() -> None:
+                nonlocal projects_state
+                if db is None:
+                    projects_state = []
+                else:
+                    try:
+                        # include_legacy=True: historical rows stay visible so
+                        # an employee can recognise old report entries, but they
+                        # are tagged and cannot be edited.
+                        projects_state = db.list_projects(
+                            include_archived=True, include_legacy=True
+                        )
+                    except Exception as exc:
+                        logger.error("Could not read the project cache: %s", exc)
+                        projects_state = []
+                _render_projects()
+
+            def refresh_from_server() -> None:
+                """Pull the Server project list and rewrite the local cache."""
+                if db is None:
+                    return
+                if api_client is None:
+                    _set_proj_status(t("projects_offline", lang), "#b45309")
+                    load_projects_from_cache()
+                    return
+
+                _set_proj_status(t("projects_refreshing", lang))
+
+            def refresh_from_server() -> None:
+                """Pull the Server project list and rewrite the local cache."""
+                if db is None:
+                    return
+                if api_client is None:
+                    _set_proj_status(t("projects_offline", lang), "#b45309")
+                    load_projects_from_cache()
+                    return
+
+                _set_proj_status(t("projects_refreshing", lang))
+                try:
+                    refresh_btn.config(state="disabled")
+                except Exception:
+                    pass
+
+                def finish(result: tuple[bool, str | None]) -> None:
+                    ok, error = result
+                    load_projects_from_cache()
+                    try:
+                        refresh_btn.config(state="normal")
+                    except Exception:
+                        pass
+                    if not ok:
+                        _set_proj_status(
+                            t("projects_offline", lang) + (f" ({error})" if error else ""),
+                            "#b45309",
+                        )
+                        return
+                    cached = sum(1 for p in projects_state if p.get("remote_id") is not None)
+                    _set_proj_status(
+                        t("projects_synced", lang, count=cached), "#047857"
+                    )
+
+                def worker() -> None:
+                    try:
+                        remote = api_client.get_my_projects()
+                        # replace_projects_cache is transactional: a partial
+                        # Server response can never leave a half-written cache.
+                        db.replace_projects_cache(remote)
+                        outcome: tuple[bool, str | None] = (True, None)
+                    except Exception as exc:  # network, auth, parse, DB
+                        logger.warning("Project refresh failed: %s", exc)
+                        outcome = (False, _short_error(exc))
+                    try:
+                        root.after(0, finish, outcome)
+                    except Exception:
+                        pass  # dialog was closed mid-flight
+
+                threading.Thread(target=worker, name="ProjectRefresh", daemon=True).start()
+
+            # The cache is painted immediately so the section is never blank
+            # while the network call is in flight (or if it never returns).
+            load_projects_from_cache()
+
+            proj_controls_row = tk.Frame(proj_sec, bg="#ffffff")
+            proj_controls_row.pack(fill="x", pady=(0, 2))
 
             make_selection_widget(
-                proj_archive_row, "Checkbutton",
+                proj_controls_row, "Checkbutton",
                 text=t("chk_show_archived", lang),
                 variable=show_archived_var,
                 lang=lang,
                 font=("Segoe UI", 8),
-                command=lambda: refresh_projects_list(),
+                command=_render_projects,
             ).pack(side="left")
 
-            archive_btn = tk.Button(
-                proj_archive_row, text=t("btn_archive_selected", lang),
-                command=archive_project, font=("Segoe UI", 8),
-                bg="#fde68a", fg="#78350f", relief="flat", padx=8, pady=3,
+            refresh_btn = tk.Button(
+                proj_controls_row, text=t("btn_refresh_projects", lang),
+                command=refresh_from_server, font=("Segoe UI", 8),
+                bg="#e9ecef", fg="#212529", relief="flat", padx=8, pady=3,
             )
-            archive_btn.pack(side="left", padx=4)
-            restore_btn = tk.Button(
-                proj_archive_row, text=t("btn_restore_selected", lang),
-                command=restore_project, font=("Segoe UI", 8),
-                bg="#bfdbfe", fg="#1e3a8a", relief="flat", padx=8, pady=3,
-            )
-            restore_btn.pack(side="left", padx=4)
+            refresh_btn.pack(side="right")
 
             tk.Label(
                 proj_sec,
-                text=t("project_select_hint", lang),
+                text=t("projects_source_hint", lang),
                 font=("Segoe UI", 7),
                 bg="#ffffff",
                 fg="#6b7280",
-            ).pack(anchor="w", pady=(2, 0))
+                wraplength=540,
+                justify="left",
+            ).pack(anchor="w", pady=(4, 0))
 
-            # Populate projects now that all widgets exist
-            refresh_projects_list()
+            # Pick up the Server list as soon as the dialog is on screen.
+            root.after(50, refresh_from_server)
 
             # ── Save & Cancel ──────────────────────────────────────────
             bottom_frame = tk.Frame(root, bg="#e8eaed", padx=20, pady=12)
             bottom_frame.pack(fill="x", side="bottom")
 
             def save_all() -> None:
-                try:
-                    act_int = max(1, min(60, int(interval_spin.get().strip())))
-                except ValueError:
-                    act_int = 3
+                if server_owns_interval:
+                    # The Server owns the cadence; keep the local fallback as-is
+                    # instead of persisting a read-only display value (which may
+                    # legitimately be 0 = "prompt disabled").
+                    act_int = int(getattr(config, "active_check_interval_min", 3))
+                else:
+                    try:
+                        act_int = max(1, min(60, int(interval_spin.get().strip())))
+                    except ValueError:
+                        act_int = 3
                 try:
                     retention_val = max(0, int(retention_spin.get().strip()))
                 except ValueError:
@@ -2247,6 +2270,8 @@ def show_settings_dialog_async(
                     backup_keep_count=backup_keep_val,
                     enable_dashboard_server=getattr(config, "enable_dashboard_server", True),
                     log_level=getattr(config, "log_level", "INFO"),
+                    required_update_publisher=getattr(config, "required_update_publisher", ""),
+                    dashboard_theme=theme_var.get(),
                 )
                 updated_cfg.save()
                 root.destroy()
@@ -2740,167 +2765,7 @@ def show_about_dialog_async(version: str = "1.2.0", lang: str = "en") -> None:
 
 
 # =====================================================================
-# 7. Custom Date Range Picker Dialog
-# =====================================================================
-
-def show_date_range_picker_dialog_async(
-    on_submit: Callable[[date, date], None],
-    lang: str = "en",
-    default_start: date | None = None,
-    default_end: date | None = None,
-    title: str | None = None,
-    button_text: str | None = None,
-    icon: str = "📊",
-) -> None:
-    """Non-blocking dialog to select a custom date range for report export."""
-    def _show() -> None:
-        try:
-            master = ensure_ui_thread()
-            if not _tk_available or master is None:
-                raise RuntimeError("Tkinter unavailable")
-            root = tk.Toplevel(master)
-            dlg_title = title or t("custom_export_title", lang)
-            root.title(dlg_title)
-            root.resizable(False, False)
-            root.attributes("-topmost", True)
-
-            fit_dialog(root, 500, 390)
-            root.configure(bg="#f8fafc")
-
-            header_frame = tk.Frame(root, bg="#0f2b48", padx=20, pady=14)
-            header_frame.pack(fill="x")
-
-            title_lbl = tk.Label(
-                header_frame,
-                text=f"{icon} {dlg_title}",
-                font=("Segoe UI", 12, "bold"),
-                bg="#0f2b48",
-                fg="#ffffff",
-            )
-            title_lbl.pack(anchor="w")
-
-            card = tk.Frame(root, bg="#ffffff", padx=20, pady=15, relief="groove", bd=1)
-            card.pack(fill="both", expand=True, padx=20, pady=15)
-
-            today = date.today()
-            def_start = default_start or (today - timedelta(days=6))
-            def_end = default_end or today
-
-            tk.Label(card, text=t("custom_export_start", lang), font=("Segoe UI", 9, "bold"), bg="#ffffff").grid(row=0, column=0, sticky="w", pady=6)
-            start_entry = tk.Entry(card, font=("Segoe UI", 10), width=18, relief="solid", bd=1)
-            start_entry.insert(0, def_start.isoformat())
-            start_entry.grid(row=0, column=1, sticky="w", pady=6, padx=10)
-
-            tk.Label(card, text=t("custom_export_end", lang), font=("Segoe UI", 9, "bold"), bg="#ffffff").grid(row=1, column=0, sticky="w", pady=6)
-            end_entry = tk.Entry(card, font=("Segoe UI", 10), width=18, relief="solid", bd=1)
-            end_entry.insert(0, def_end.isoformat())
-            end_entry.grid(row=1, column=1, sticky="w", pady=6, padx=10)
-
-            # Quick presets row
-            preset_frame = tk.Frame(card, bg="#ffffff")
-            preset_frame.grid(row=2, column=0, columnspan=2, sticky="w", pady=(8, 4))
-
-            tk.Label(preset_frame, text=t("custom_export_presets", lang), font=("Segoe UI", 8, "bold"), bg="#ffffff", fg="#475569").pack(side="left", padx=(0, 6))
-
-            err_lbl = tk.Label(card, text="", font=("Segoe UI", 8), bg="#ffffff", fg="#dc2626")
-            err_lbl.grid(row=3, column=0, columnspan=2, sticky="w", pady=4)
-
-            def _set_range(s: date, e: date) -> None:
-                start_entry.delete(0, tk.END)
-                start_entry.insert(0, s.isoformat())
-                end_entry.delete(0, tk.END)
-                end_entry.insert(0, e.isoformat())
-                err_lbl.config(text="")
-
-            first_this_month = today.replace(day=1)
-            last_day_prev_month = first_this_month - timedelta(days=1)
-            first_day_prev_month = last_day_prev_month.replace(day=1)
-
-            presets = [
-                (t("export_today", lang), today, today),
-                (t("export_7days", lang), today - timedelta(days=6), today),
-                (t("export_month", lang), first_this_month, today),
-                (t("export_last_month", lang), first_day_prev_month, last_day_prev_month),
-            ]
-
-            for p_name, p_start, p_end in presets:
-                p_btn = tk.Button(
-                    preset_frame,
-                    text=p_name,
-                    font=("Segoe UI", 8),
-                    bg="#f1f5f9",
-                    fg="#1e293b",
-                    relief="solid",
-                    bd=1,
-                    cursor="hand2",
-                    padx=6,
-                    pady=2,
-                    command=lambda s=p_start, e=p_end: _set_range(s, e),
-                )
-                p_btn.pack(side="left", padx=2)
-
-            def on_confirm() -> None:
-                s_str = start_entry.get().strip()
-                e_str = end_entry.get().strip()
-                try:
-                    sd = datetime.strptime(s_str, "%Y-%m-%d").date()
-                    ed = datetime.strptime(e_str, "%Y-%m-%d").date()
-                    if sd > ed:
-                        err_lbl.config(text=t("custom_export_err_date", lang))
-                        return
-                    root.destroy()
-                    on_submit(sd, ed)
-                except ValueError:
-                    err_lbl.config(text=t("custom_export_err_date", lang))
-
-            btn_frame = tk.Frame(root, bg="#f8fafc", padx=20, pady=10)
-            btn_frame.pack(fill="x", side="bottom")
-
-            submit_btn = tk.Button(
-                btn_frame,
-                text=button_text or t("custom_export_btn", lang),
-                font=("Segoe UI", 9, "bold"),
-                bg="#16a34a",
-                fg="#ffffff",
-                relief="flat",
-                cursor="hand2",
-                padx=16,
-                pady=5,
-                command=on_confirm,
-            )
-            submit_btn.pack(side="left")
-
-            cancel_btn = tk.Button(
-                btn_frame,
-                text=t("custom_export_cancel", lang),
-                font=("Segoe UI", 9),
-                bg="#e2e8f0",
-                fg="#334155",
-                relief="flat",
-                cursor="hand2",
-                padx=12,
-                pady=5,
-                command=root.destroy,
-            )
-            cancel_btn.pack(side="right")
-
-            apply_rtl(root, lang)
-            root.lift()
-
-        except Exception as exc:
-            logger.error("Error showing custom export dialog: %s", exc)
-
-    dispatch_to_ui(
-        _show,
-        fallback=lambda: (
-            _unavailable_notice("Dialog unavailable — custom export cancelled."),
-            on_submit(None, None),
-        ),
-    )
-
-
-# =====================================================================
-# 8. First-Run Transparency & Privacy Consent Dialog
+# 7. First-Run Transparency & Privacy Consent Dialog
 # =====================================================================
 
 def show_consent_dialog_async(

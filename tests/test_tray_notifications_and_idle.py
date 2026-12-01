@@ -74,6 +74,48 @@ def test_server_idle_threshold_wired_to_tracker_and_collector(tmp_path: Path) ->
     assert tray._remote_collector.grace_seconds == 420
 
 
+def test_server_presence_check_minutes_wired_to_tracker(tmp_path: Path) -> None:
+    """``presenceCheckMinutes`` must drive the client presence cadence.
+
+    It used to be parsed from the Server payload and then dropped, leaving the
+    user-editable local ``active_check_interval_min`` in charge.
+    """
+    tray, tracker, _ = _make_tray(tmp_path)
+    # No Server snapshot yet -> local config fallback (3 min).
+    assert tracker.presence_check_minutes == 3
+
+    tray._on_signalr_hello(
+        TrackerHelloData(
+            session=None,
+            settings=TrackerServerSettings(
+                tracking_enabled=True,
+                app_tracking=True,
+                idle_threshold_seconds=180,
+                presence_check_minutes=10,
+            ),
+            shift=None,
+            holidays=(),
+            server_time_utc=None,
+        )
+    )
+    assert tracker.presence_check_minutes == 10
+
+    # SettingsChanged applies the new cadence without a restart.
+    tray._on_signalr_settings_changed(
+        TrackerServerSettings(
+            tracking_enabled=True,
+            app_tracking=True,
+            idle_threshold_seconds=180,
+            presence_check_minutes=0,
+        )
+    )
+    assert tracker.presence_check_minutes == 0
+
+    # Losing the Server snapshot restores the local fallback.
+    tray._apply_server_settings(None)
+    assert tracker.presence_check_minutes == 3
+
+
 def test_tray_emits_remote_active_and_clockout_fallback_notifications(tmp_path: Path) -> None:
     tray, tracker, notifications = _make_tray(tmp_path)
     session = TrackerWorkSession(

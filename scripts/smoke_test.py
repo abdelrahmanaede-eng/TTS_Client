@@ -1,9 +1,9 @@
-"""End-to-end smoke test for TimeTracker v1.3.2 (item 9).
+"""End-to-end smoke test for TimeTracker (item 9).
 
 Uses a temporary data folder and a fake clock to simulate one working week
 (typing, lunch gap, pause, presence confirmation), then a crash + restart, a
-migration from the v1.3.0 schema, retention + aggregation, legacy report-helper
-checks and a dashboard build.
+migration from the v1.3.0 schema, retention + aggregation and a dashboard
+build.
 
 It prints a PASS/FAIL table of the four invariants and exits non-zero when any
 invariant fails. No GUI is created and nothing is written outside the temporary
@@ -29,7 +29,7 @@ sys.path.insert(0, str(ROOT))
 
 import time_tracker.core.database as database_module  # noqa: E402
 from time_tracker.core.calculator import get_day_boundaries  # noqa: E402
-from time_tracker.core.config import Config  # noqa: E402
+from time_tracker.core.config import APP_VERSION, Config  # noqa: E402
 from time_tracker.core.database import SCHEMA_VERSION, Database  # noqa: E402
 from openpyxl import load_workbook  # noqa: E402
 from time_tracker.core.retention import (  # noqa: E402
@@ -292,19 +292,38 @@ def step_aggregate_and_retention(db: Database, config: Config, tmp: Path) -> dic
 
 
 def step_exports_and_dashboard(db: Database, config: Config, tmp: Path) -> None:
-    data = build_dashboard_data(db, config, date(2026, 11, 13))
-    empty_days = []
-    for iso, payload in data["days"].items():
-        day = date.fromisoformat(iso)
-        start, end = get_day_boundaries(day)
-        if not db.get_input_events_between(start, end):
-            continue
-        totals = (payload.get("worked_hours") or 0) + (payload.get("meeting_hours") or 0) \
-            + (payload.get("overtime_hours") or 0)
-        if totals <= 0:
-            empty_days.append(iso)
-    check("dashboard: no day with activity is empty", not empty_days, str(empty_days[:3]))
-    check("dashboard: days payload present", len(data["days"]) >= 5, f"{len(data['days'])} days")
+    """The dashboard is Server-authoritative and must never rebuild locally.
+
+    With no ``api_client`` the service returns an explicit non-ok payload
+    (``status="unauthenticated"``, ``source="none"``) instead of silently
+    reconstructing metrics from the local SQLite database. The checks below
+    assert that contract: the payload carries an explicit error state, exactly
+    one placeholder day (the requested target date), and it invents no hours.
+    """
+    target = date(2026, 11, 13)
+    data = build_dashboard_data(db, config, target)
+
+    check(
+        "dashboard: explicit non-ok state without a Server session",
+        data.get("source") == "none"
+        and data.get("status") in {"unauthenticated", "unavailable"}
+        and bool(data.get("error_code")),
+        f"status={data.get('status')!r} source={data.get('source')!r} error={data.get('error_code')!r}",
+    )
+    check(
+        "dashboard: no local SQLite fallback",
+        set(data["days"]) == {target.isoformat()},
+        f"{sorted(data['days'])}",
+    )
+    invented = [
+        iso
+        for iso, payload in data["days"].items()
+        if (payload.get("worked_hours") or 0)
+        + (payload.get("meeting_hours") or 0)
+        + (payload.get("overtime_hours") or 0)
+        > 0
+    ]
+    check("dashboard: no hours invented locally", not invented, str(invented[:3]))
 
 
 def step_invariants(db: Database, config: Config) -> None:
@@ -346,7 +365,7 @@ def main() -> int:
 
     width = max(len(name) for name, _, _ in RESULTS)
     print("")
-    print("TimeTracker v1.3.2 smoke test")
+    print(f"TimeTracker v{APP_VERSION} smoke test")
     print("=" * (width + 12))
     failed = 0
     for name, ok, detail in RESULTS:

@@ -13,7 +13,7 @@ python -m compileall -q time_tracker tests scripts
 python -m pytest tests -q
 ```
 
-Latest verified result: **434 passed** (2026-11-30).
+Latest verified result: **521 passed** (2026-12-01).
 
 ---
 
@@ -29,9 +29,9 @@ Latest verified result: **434 passed** (2026-11-30).
 | **6** | Clock-out clears Pause/Resume and closes only the pause session | `test_audit_fixes.py::TestPauseFlag::test_clock_out_invalidates_pause_state` | **PASS** |
 | **7** | Startup/recovery cannot bypass attendance or revive a persisted pause | `test_attendance_boundaries.py::test_recovery_cannot_revive_pause_or_capture_without_attendance` | **PASS** |
 | **8** | Tray Today Total is 0 before clock-in and reflects only attendance-bound capture afterwards | `test_tracking_clock.py::test_no_clock_in_keeps_the_today_total_at_zero`, `test_clock_in_shows_the_authoritative_today_total`, `test_tray_summary_reads_the_gated_total` | **PASS** |
-| **9** | No client daily/weekly/monthly target, progress, or remaining-hours calculation | `test_attendance_boundaries.py::test_no_client_work_targets_or_calculations`, `test_tracking_clock.py::test_client_does_not_duplicate_server_daily_and_weekly_summaries`; calculator/reporter/retention tests updated | **PASS** |
+| **9** | No client daily/weekly/monthly target, progress, or remaining-hours calculation | `test_attendance_boundaries.py::test_no_client_work_targets_or_calculations`, `test_tracking_clock.py::test_client_does_not_duplicate_server_daily_and_weekly_summaries`; calculator/retention tests updated | **PASS** |
 | **10** | "Open Data Folder" and its callback are absent; diagnostics/log access and the database remain | `test_attendance_boundaries.py::test_open_data_folder_is_not_exposed_in_the_ui` | **PASS** |
-| **11** | Excel/CSV/PDF reports contain no Target or Remaining columns/KPIs | `test_reporter.py`, `test_export_formatting.py`, `test_improvements.py`, `test_security_hardening.py` | **PASS** |
+| **11** | No client-side Excel/CSV/PDF report generation, and no Target/Progress/Remaining KPI in the tray, the dashboard or any output | `test_attendance_boundaries.py::test_no_client_work_targets_or_calculations`, `test_retired_features.py::test_retired_local_workflow_methods_are_not_exposed`, `test_improvements.py::TestProposal2DashboardServerAndApi` | **PASS** |
 | **12** | Live Server and official target figures are not invented locally | `test_tracking_clock.py` clock gating; `test_autostart_gate.py` policy tests | **PASS** |
 
 ---
@@ -66,9 +66,25 @@ Latest verified result: **434 passed** (2026-11-30).
 1. Open Settings and confirm there is no Daily/Weekly/Monthly target field.
 2. Open the tray menu and confirm there is no `Open Data Folder` item.
 3. Confirm `Open Log Folder` and `Create Diagnostics Bundle...` still work.
-4. Confirm no Excel/CSV/PDF output, tray summary, or dashboard card shows Target, Progress, or Remaining.
+4. Confirm the tray summary and the dashboard show no Target, Progress, or Remaining figure.
+5. Confirm the client produces no Excel/CSV/PDF report of its own — official exports come from the Server.
 
-### F. Second instance
+### F. Active-presence cadence (Server-owned)
+1. Sign in and clock in. Confirm the "Are you still working?" prompt appears after
+   `presenceCheckMinutes` minutes of continuous activity — **not** after the local
+   `active_check_interval_min` value.
+2. Ask the Server admin to change `presenceCheckMinutes` for this employee, then change *any*
+   setting so a `SettingsChanged` event arrives. Confirm the next prompt follows the new interval
+   without restarting the client.
+3. Set `presenceCheckMinutes` to `0` and trigger `SettingsChanged`. Confirm no prompt appears for
+   the rest of the session.
+4. While the Server supplies a value, open **Settings** and confirm the check interval is shown
+   read-only with a "managed by your organization" hint, and that saving the dialog does not
+   reset it.
+5. Disconnect from the Server so no settings arrive, restart the client and confirm the local
+   fallback (`active_check_interval_min`, default 3) drives the prompt again.
+
+### G. Second instance
 1. While TimeTracker is running, start `TimeTracker.exe` again.
 2. Confirm the second instance shows the single-instance message and exits without affecting the first.
 

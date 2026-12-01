@@ -169,9 +169,9 @@ def test_config_defaults_do_not_change_for_collection() -> None:
     # Guard: the collector uses the existing local grace period only as a
     # boundary heuristic; it never rewrites local settings.
     config = Config()
-    # BRD FR-06.2: the local default is 300s; the collector only uses it as a
-    # boundary heuristic and must never rewrite it.
-    assert config.grace_period_seconds == 300
+    # The local fallback mirrors the Server default (180 s); the collector only
+    # uses it as a boundary heuristic and must never rewrite it.
+    assert config.grace_period_seconds == 180
 
 
 def test_temporary_directory_is_isolated() -> None:

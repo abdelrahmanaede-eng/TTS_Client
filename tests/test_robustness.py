@@ -255,12 +255,18 @@ class TestMigrationFromPreviousSchema(unittest.TestCase):
             self.assertTrue({"project_id", "note", "reason"} <= session_columns)
             self.assertTrue({"projects", "daily_summary"} <= tables)
 
-            pid = db.add_project("Migration project")
+            # Projects are a Server-keyed cache; the migrated schema accepts a
+            # Server project and attributes an event to it via remote_id.
+            db.replace_projects_cache([{"remote_id": "501", "name": "Migration project"}])
+            pid = int(db.get_project_by_remote_id("501")["id"])
             self.assertGreater(pid, 0)
-            db.record_input_event(2000, app_name="word.exe", project_id=pid, source="confirm")
+            db.record_input_event(
+                2000, app_name="word.exe", project_id=pid, remote_project_id="501", source="confirm"
+            )
             details = db.get_input_events_with_details(1900, 2100)
             self.assertEqual(details[0][2], "confirm")
             self.assertEqual(details[0][3], pid)
+            self.assertEqual(details[0][4], "501")
 
             # The upgraded schema accepts break sessions and both sources.
             db.add_past_session("break", 2100, 2400, source="manual", note="Lunch")

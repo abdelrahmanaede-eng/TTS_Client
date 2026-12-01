@@ -234,6 +234,52 @@ class TestTrackerActiveCheck(unittest.TestCase):
         self.tracker._tick()
         self.assertEqual(len(self.popup_calls), 1)
 
+    def test_presence_check_minutes_defaults_to_local_config(self) -> None:
+        """With no Server snapshot the local config interval is used."""
+        self.assertEqual(self.tracker.presence_check_minutes, 3)
+        self.tracker.set_server_presence_check_minutes(None)
+        self.assertEqual(self.tracker.presence_check_minutes, 3)
+
+    def test_server_presence_check_minutes_overrides_local_interval(self) -> None:
+        """The Server cadence wins over the local (user-editable) config value.
+
+        The Server credits at most ``presenceCheckMinutes * 60`` seconds per
+        confirmation, so prompting on a shorter local interval silently loses
+        the employee time between the last confirmation and the Server cap.
+        """
+        self.tracker.set_server_presence_check_minutes(5)
+        self.assertEqual(self.tracker.presence_check_minutes, 5)
+
+        self.tracker._tick()
+        # 4 minutes: past the local 3-minute interval, short of the Server 5.
+        self.env.advance(240.0, generate_input=False)
+        self.tracker._tick()
+        self.assertEqual(len(self.popup_calls), 0)
+
+        # 5 minutes reached -> the popup is requested.
+        self.env.advance(60.0, generate_input=False)
+        self.tracker._tick()
+        self.assertEqual(len(self.popup_calls), 1)
+
+    def test_server_presence_check_minutes_zero_disables_popup(self) -> None:
+        """``0`` is the Server's "disable the presence prompt" signal."""
+        self.tracker.set_server_presence_check_minutes(0)
+        self.assertEqual(self.tracker.presence_check_minutes, 0)
+
+        self.tracker._tick()
+        self.env.advance(1800.0, generate_input=False)
+        self.tracker._tick()
+        self.assertEqual(len(self.popup_calls), 0)
+
+    def test_server_presence_check_minutes_clamped_and_cleared(self) -> None:
+        """Out-of-range and non-numeric values never crash the tracker."""
+        self.tracker.set_server_presence_check_minutes(999)
+        self.assertEqual(self.tracker.presence_check_minutes, 60)
+        self.tracker.set_server_presence_check_minutes(-5)
+        self.assertEqual(self.tracker.presence_check_minutes, 0)
+        self.tracker.set_server_presence_check_minutes("abc")  # type: ignore[arg-type]
+        self.assertEqual(self.tracker.presence_check_minutes, 3)
+
     def test_database_source_column_migration_and_upsert(self) -> None:
         """Test DB migration for source column and upsert behavior."""
         with tempfile.TemporaryDirectory() as tmp:

@@ -18,9 +18,14 @@ if str(ROOT_DIR) not in sys.path:
 from time_tracker.core.config import Config, load_config
 from time_tracker.core.database import Database, get_default_db_path
 from time_tracker.core.retention import aggregate_day, aggregate_missing_days
+from time_tracker.system.tts_api import TrackerProject
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger("seed_data")
+
+# Local shape of the working week used only to make seeded data look realistic.
+# It is NOT configuration: official shifts/holidays belong to the TTS Server.
+SEED_WORK_DAYS = ("Sun", "Mon", "Tue", "Wed", "Thu")
 
 APPS_BY_PROJECT = {
     "Bussma Mobile App": [
@@ -76,7 +81,14 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
     config = load_config()
     db = Database(db_path)
 
-    # 1. Ensure projects
+    # 1. Seed the project cache
+    #
+    # Projects are Server-owned since schema v10: the Desktop only *caches* them
+    # and attributes events by `remote_project_id`. The seed script therefore
+    # writes cache rows through `replace_projects_cache()` with fake server ids
+    # and stamps every generated event with the matching `remote_project_id`,
+    # so seeded data exercises exactly the same code path as real data. It never
+    # uses the deprecated local `add_project()`.
     project_defs = [
         ("Bussma Mobile App", "#2563EB"),
         ("ERP Backend Integration", "#10B981"),
@@ -84,18 +96,37 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
         ("Customer Support & Bugs", "#EC4899"),
         ("DevOps & Cloud Infra", "#8B5CF6"),
     ]
+    # Fake Server ids, deliberately in a high range so they can never be confused
+    # with a real Server project id on a developer machine.
+    SEED_ID_BASE = 900001
 
-    project_map: dict[str, int] = {}
-    existing_projects = {p["name"].lower(): p["id"] for p in db.list_projects()}
+    existing_by_remote = {
+        str(p["remote_id"]): p for p in db.list_projects() if p.get("remote_id") is not None
+    }
 
-    for name, color in project_defs:
-        if name.lower() in existing_projects:
-            project_map[name] = existing_projects[name.lower()]
-            logger.info("Project '%s' already exists (ID: %d)", name, project_map[name])
+    seeded_projects = []
+    project_map: dict[str, int] = {}       # name -> legacy local id (for sessions)
+    project_remote: dict[str, str] = {}    # name -> Server id (for events)
+
+    for offset, (name, color) in enumerate(project_defs):
+        remote_id = str(SEED_ID_BASE + offset)
+        if remote_id in existing_by_remote:
+            logger.info("Seeded project '%s' already cached (remote_id=%s)", name, remote_id)
         else:
-            pid = db.add_project(name=name, color=color)
-            project_map[name] = pid
-            logger.info("Created project '%s' (ID: %d, Color: %s)", name, pid, color)
+            logger.info("Caching seeded project '%s' (remote_id=%s, color=%s)", name, remote_id, color)
+        seeded_projects.append(
+            TrackerProject(project_id=remote_id, name=name, active=True, status="InProgress")
+        )
+        project_remote[name] = remote_id
+
+    db.replace_projects_cache(seeded_projects)
+
+    # Sessions still store the legacy local id, so resolve it from the cache row.
+    for name in project_remote:
+        row = db.get_project_by_remote_id(project_remote[name])
+        if row is None:
+            raise RuntimeError(f"Seeded project '{name}' is missing from the cache after sync.")
+        project_map[name] = int(row["id"])
 
     project_names = list(project_map.keys())
 
@@ -111,7 +142,10 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
     while curr <= today:
         is_today = (curr == today)
         weekday_name = curr.strftime("%a")  # Sun, Mon, etc.
-        is_work_day = weekday_name in config.work_days
+        # `Config.work_days` no longer exists: official shifts are Server-owned.
+        # The seed script only needs a plausible local week shape, so it uses a
+        # fixed Sun-Thu week (matching the company calendar) instead of config.
+        is_work_day = weekday_name in SEED_WORK_DAYS
 
         # Base datetime for the day
         day_base = datetime.datetime.combine(curr, datetime.time(0, 0, 0))
@@ -135,10 +169,11 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
                 total_sessions_created += 1
 
                 # Events during overtime
+                ot_remote = project_remote["DevOps & Cloud Infra"]
                 ev_list = []
                 for ts in range(ot_start, ot_end, 30):
                     app = pick_app_for_project("DevOps & Cloud Infra")
-                    ev_list.append((ts, app, "input", ot_pid))
+                    ev_list.append((ts, app, "input", ot_pid, ot_remote))
                 db.record_input_events_batch(ev_list)
                 total_events_created += len(ev_list)
                 aggregate_day(db, config, curr, recompute=True)
@@ -242,7 +277,7 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
             for ts in range(ot_start, ot_end, random.choice([25, 35])):
                 proj_name = [k for k, v in project_map.items() if v == ot_proj][0]
                 app = pick_app_for_project(proj_name)
-                ot_events.append((ts, app, "input", ot_proj))
+                ot_events.append((ts, app, "input", ot_proj, project_remote[proj_name]))
             db.record_input_events_batch(ot_events)
             total_events_created += len(ot_events)
 
@@ -275,11 +310,15 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
         day_events = []
         for start_ts, end_ts, proj_name in working_chunks:
             pid = project_map[proj_name]
+            remote_pid = project_remote[proj_name]
             curr_ts = start_ts
             while curr_ts < end_ts:
                 # Event every 20-45 seconds
                 app = pick_app_for_project(proj_name)
-                day_events.append((curr_ts, app, "input", pid))
+                # (ts, app, source, local_project_id, remote_project_id) — the
+                # 5-tuple is what schema v10 expects. Both ids are written, the
+                # local one only so legacy session code keeps resolving.
+                day_events.append((curr_ts, app, "input", pid, remote_pid))
                 step = random.randint(20, 45)
                 # occasional micro-pause
                 if random.random() < 0.05:

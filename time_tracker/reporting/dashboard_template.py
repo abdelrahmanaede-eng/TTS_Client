@@ -1,0 +1,2556 @@
+"""Self-contained HTML template for the BUSSMA_TTS dashboard.
+
+The template is a plain (non f-string) string so that CSS/JS braces and JS
+template literals can be written naturally. ``generate_dashboard_html`` fills in
+the ``__TT_*__`` placeholders with the JSON payload, the loopback server port
+and the loopback bearer token.
+
+Design notes
+------------
+* Fully bilingual (English / Arabic) with runtime RTL switching.
+* All dates are formatted with explicit, locale-independent helpers so the page
+  never inherits the OS/browser Arabic AM-PM markers (which used to produce
+  mangled strings such as ``ص 1: 2026/12/``).
+* The 14-day trend strip shows which days are empty *before* the user clicks
+  them, and every day change raises an undoable toast so an accidental click
+  can never look like "my data disappeared".
+"""
+
+DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="en" dir="ltr" data-theme="__TT_THEME__">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta http-equiv="Referrer-Policy" content="no-referrer">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; script-src-elem 'unsafe-inline'; script-src-attr 'none'; style-src 'unsafe-inline'; img-src data:; connect-src http://127.0.0.1:* http://localhost:*; font-src data:">
+<title>BUSSMA_TTS — Time Tracking System | Bussma</title>
+<style>
+  /* Three selectable palettes. `data-theme` on <html> switches every token. */
+  html[data-theme="light"] {
+    --bg: #f4f5f7;
+    --surface: #ffffff;
+    --surface-2: #fbfcfd;
+    --surface-3: #f1f3f5;
+    --border: #e4e7eb;
+    --border-soft: #eef0f3;
+    --text: #1b1f24;
+    --text-dim: #5a6472;
+    --text-faint: #8b949e;
+    --accent: #1f6feb;
+    --accent-deep: #1a5fcc;
+    --accent-soft: rgba(31, 111, 235, 0.10);
+    --work: #4e9a73;
+    --work-2: #c0dd97;
+    --meeting: #d85a30;
+    --overtime: #378add;
+    --break: #ba7517;
+    --idle: #9aa1a9;
+    --project: #7f77dd;
+    --ok: #3b6d11;
+    --warn: #854f0b;
+    --danger: #a32d2d;
+    --shadow: 0 1px 2px rgba(16, 24, 40, 0.05);
+    --track: rgba(27, 31, 36, 0.06);
+  }
+  html[data-theme="dark"] {
+    --bg: #0e1116;
+    --surface: #151a21;
+    --surface-2: #171d25;
+    --surface-3: #1b222c;
+    --border: #232a33;
+    --border-soft: #1d242d;
+    --text: #e6eaf0;
+    --text-dim: #9ba5b4;
+    --text-faint: #6f7a8a;
+    --accent: #2f81f7;
+    --accent-deep: #1f6feb;
+    --accent-soft: rgba(47, 129, 247, 0.14);
+    --work: #4e9a73;
+    --work-2: #2e5a44;
+    --meeting: #e0704a;
+    --overtime: #5b9be8;
+    --break: #fbbf24;
+    --idle: #5a6572;
+    --project: #9a93e8;
+    --ok: #7bc47f;
+    --warn: #fbbf24;
+    --danger: #e5706b;
+    --shadow: none;
+    --track: rgba(230, 234, 240, 0.08);
+  }
+  html[data-theme="warm"] {
+    --bg: #f8f3ea;
+    --surface: #fffdfa;
+    --surface-2: #fdf9f2;
+    --surface-3: #f2eade;
+    --border: #e8dfd2;
+    --border-soft: #f0e9de;
+    --text: #2b2622;
+    --text-dim: #6e6357;
+    --text-faint: #94887a;
+    --accent: #0f6e56;
+    --accent-deep: #0b5a46;
+    --accent-soft: rgba(15, 110, 86, 0.10);
+    --work: #4e9a73;
+    --work-2: #c0dd97;
+    --meeting: #b4532a;
+    --overtime: #2f6f9e;
+    --break: #a6702a;
+    --idle: #a29786;
+    --project: #7a6ba8;
+    --ok: #3b6d11;
+    --warn: #854f0b;
+    --danger: #a32d2d;
+    --shadow: 0 1px 2px rgba(64, 48, 24, 0.05);
+    --track: rgba(43, 38, 34, 0.06);
+  }
+
+  :root {
+    --radius-lg: 16px;
+    --radius: 12px;
+    --radius-sm: 9px;
+    --font: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --font-ar: "Segoe UI", Tahoma, "Noto Sans Arabic", "Cairo", "Dubai", Arial, sans-serif;
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  body {
+    min-height: 100vh;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--font);
+    font-size: 14px;
+    line-height: 1.6;
+    padding: 26px 26px 64px;
+    -webkit-font-smoothing: antialiased;
+  }
+  html[dir="rtl"] body { font-family: var(--font-ar); }
+
+  .container { max-width: 1280px; margin: 0 auto; }
+
+  /* ---------------- Top bar (flat, no card) ---------------- */
+  .topbar {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 20px; flex-wrap: wrap;
+    padding: 0 2px 18px;
+    border-bottom: 1px solid var(--border);
+    margin-bottom: 18px;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; min-width: 0; }
+  .brand-badge {
+    width: 38px; height: 38px; flex: none;
+    border-radius: 11px;
+    background: var(--accent);
+    display: flex; align-items: center; justify-content: center;
+    font-size: 19px;
+    color: #fff;
+  }
+  .brand h1 { font-size: 17px; font-weight: 600; letter-spacing: -0.2px; }
+  .brand p { font-size: 12.5px; color: var(--text-faint); margin-top: 1px; }
+  .brand p a { color: var(--accent); text-decoration: none; }
+  .brand p a:hover { text-decoration: underline; }
+
+  .topbar-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+
+  .seg-switch {
+    display: inline-flex; padding: 2px; gap: 2px;
+    background: var(--surface-3);
+    border-radius: 999px;
+  }
+  .seg-btn {
+    border: 0; background: transparent; color: var(--text-dim);
+    font-family: inherit; font-size: 12px; font-weight: 500;
+    padding: 5px 11px; border-radius: 999px; cursor: pointer;
+    transition: background 0.16s, color 0.16s;
+  }
+  .seg-btn:hover { color: var(--text); }
+  .seg-btn.active { background: var(--surface); color: var(--text); box-shadow: var(--shadow); }
+  .seg-btn .dot {
+    display: inline-block; width: 9px; height: 9px; border-radius: 50%;
+    margin-inline-end: 5px; vertical-align: middle;
+  }
+  .theme-seg .seg-btn { padding: 7px 9px; line-height: 0; }
+  .theme-seg .seg-btn .dot { margin: 0; }
+
+  .btn {
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--surface);
+    color: var(--text);
+    border: 1px solid var(--border);
+    padding: 8px 14px;
+    border-radius: var(--radius-sm);
+    font-family: inherit;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.16s, border-color 0.16s;
+    white-space: nowrap;
+  }
+  .btn:hover { border-color: var(--text-faint); }
+  .btn-primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn-primary:hover { background: var(--accent-deep); border-color: var(--accent-deep); }
+  .btn-ghost { background: transparent; color: var(--accent); border-color: var(--border); }
+  .btn-ghost:hover { background: var(--accent-soft); }
+  .btn-sm { padding: 5px 10px; font-size: 12.5px; }
+
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    font-size: 11.5px; font-weight: 500;
+    padding: 5px 11px; border-radius: 999px;
+    background: var(--surface-3);
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
+  .pill-ok { background: var(--accent-soft); color: var(--accent); }
+  .pill-warn { background: rgba(186, 117, 23, 0.14); color: var(--warn); }
+  .pill-down { background: rgba(163, 45, 45, 0.12); color: var(--danger); }
+  .pill-live { background: var(--accent-soft); color: var(--accent); }
+
+  /* ---------------- Sticky day bar ---------------- */
+  .daybar {
+    position: sticky; top: 8px; z-index: 40;
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 14px; flex-wrap: wrap;
+    margin-bottom: 18px;
+    padding: 10px 14px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+  }
+  .day-filter-bar { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+  .day-filter-label {
+    font-size: 12px; font-weight: 500; color: var(--text-faint);
+    margin-inline-end: 2px;
+  }
+  .filter-arrow-btn {
+    width: 32px; height: 32px;
+    display: inline-flex; align-items: center; justify-content: center;
+    background: var(--surface); color: var(--text-dim);
+    border: 1px solid var(--border); border-radius: var(--radius-sm);
+    cursor: pointer; font-size: 11px; line-height: 1;
+    transition: background 0.16s, color 0.16s;
+  }
+  .filter-arrow-btn:hover { background: var(--accent-soft); color: var(--accent); }
+
+  .date-picker-input, .date-dropdown {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text);
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    font-size: 13px;
+    font-family: inherit;
+    outline: none;
+    cursor: pointer;
+  }
+  .date-picker-input:focus, .date-dropdown:focus { border-color: var(--accent); }
+  .date-dropdown { max-width: 250px; }
+  .btn-today { background: transparent; color: var(--accent); }
+  .btn-today:hover { background: var(--accent-soft); border-color: var(--accent); }
+
+  .active-day-chip {
+    display: inline-flex; align-items: center; gap: 9px;
+    padding: 6px 13px;
+    border-radius: 999px;
+    background: var(--accent-soft);
+    font-size: 13px;
+    max-width: 100%;
+  }
+  .active-day-chip .chip-label {
+    font-size: 11px; color: var(--accent); font-weight: 500;
+  }
+  .active-day-chip .chip-date { font-weight: 600; }
+  .active-day-chip .chip-hours {
+    font-weight: 600; color: var(--accent);
+    padding-inline-start: 9px; border-inline-start: 1px solid var(--border);
+  }
+
+  /* ---------------- Tabs ---------------- */
+  .view-tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 18px; }
+  .tab-btn {
+    display: inline-flex; align-items: center; gap: 7px;
+    background: transparent;
+    border: 1px solid transparent;
+    color: var(--text-dim);
+    padding: 8px 15px;
+    border-radius: var(--radius-sm);
+    font-family: inherit;
+    font-size: 13.5px;
+    font-weight: 500;
+    cursor: pointer;
+    transition: background 0.16s, color 0.16s;
+  }
+  .tab-btn:hover { background: var(--surface-3); color: var(--text); }
+  .tab-btn.active { background: var(--surface); color: var(--text); border-color: var(--border); box-shadow: var(--shadow); }
+
+  /* ---------------- Banners ---------------- */
+  .banner {
+    display: none;
+    align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap;
+    padding: 12px 16px;
+    border-radius: var(--radius);
+    font-size: 13px;
+    margin-bottom: 16px;
+  }
+  .banner.show { display: flex; }
+  .banner-warn { background: rgba(186, 117, 23, 0.10); color: var(--warn); }
+  .banner-danger { background: rgba(163, 45, 45, 0.10); color: var(--danger); }
+  .banner-info { background: var(--surface-3); color: var(--text-dim); }
+  .banner-text { display: flex; align-items: center; gap: 9px; }
+
+  /* ---------------- KPI tiles ---------------- */
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px;
+    margin-bottom: 16px;
+  }
+  .kpi-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px 15px;
+    box-shadow: var(--shadow);
+    transition: border-color 0.16s;
+  }
+  .kpi-card:hover { border-color: var(--text-faint); }
+  .kpi-title {
+    display: flex; align-items: center; gap: 7px;
+    font-size: 12px; font-weight: 500; color: var(--text-dim);
+  }
+  .kpi-title .kpi-mark { width: 7px; height: 7px; border-radius: 50%; flex: none; }
+  .kpi-worked .kpi-mark { background: var(--work); }
+  .kpi-ot .kpi-mark { background: var(--overtime); }
+  .kpi-meeting .kpi-mark { background: var(--meeting); }
+  .kpi-break .kpi-mark { background: var(--break); }
+  .kpi-val {
+    font-size: 27px; font-weight: 600; letter-spacing: -0.6px;
+    margin: 6px 0 2px;
+    font-variant-numeric: tabular-nums;
+  }
+  .kpi-sub { font-size: 12px; color: var(--text-faint); }
+  .kpi-progress {
+    height: 3px; border-radius: 999px;
+    background: var(--track);
+    margin-top: 11px; overflow: hidden;
+  }
+  .kpi-progress > i {
+    display: block; height: 100%;
+    background: var(--work);
+    border-radius: 999px;
+    transition: width 0.4s ease;
+  }
+
+  /* ---------------- Cards ---------------- */
+  .card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 18px 20px;
+    margin-bottom: 16px;
+    box-shadow: var(--shadow);
+  }
+  .card-title {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 12px; flex-wrap: wrap;
+    font-size: 14px; font-weight: 600;
+    margin-bottom: 14px;
+  }
+  .card-sub { font-size: 12px; font-weight: 400; color: var(--text-faint); }
+  .card-hint { font-size: 12px; font-weight: 400; color: var(--text-faint); }
+
+  .legend { display: flex; align-items: center; gap: 12px; font-size: 11.5px; color: var(--text-dim); font-weight: 400; }
+  .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; margin-inline-end: 4px; }
+
+  /* ---------------- Trend strip ---------------- */
+  .history-bars {
+    display: flex; align-items: stretch; gap: 6px;
+    height: 142px;
+    direction: ltr;
+    overflow-x: auto;
+  }
+  .history-col {
+    flex: 1 1 0;
+    min-width: 38px;
+    display: flex; flex-direction: column; justify-content: flex-end; align-items: center;
+    gap: 6px;
+    padding: 6px 3px 4px;
+    border-radius: var(--radius-sm);
+    cursor: pointer;
+    transition: background 0.16s;
+    user-select: none;
+  }
+  .history-col:hover { background: var(--surface-3); }
+  .history-col.active-day { background: var(--accent-soft); }
+  .bar-track {
+    flex: none;
+    width: 100%;
+    height: 92px;
+    display: flex; flex-direction: column-reverse; align-items: center;
+    justify-content: flex-start;
+    gap: 2px;
+  }
+  .bar-fill, .bar-ot {
+    width: 100%; max-width: 44px;
+    flex: none;
+    border-radius: 4px;
+    background: var(--work);
+    transition: height 0.35s ease;
+  }
+  .bar-ot { background: var(--overtime); }
+  .history-col.is-empty .bar-fill {
+    background: var(--track);
+  }
+  .history-col.is-unknown .bar-fill {
+    background: transparent;
+    box-shadow: inset 0 0 0 1px var(--border);
+  }
+  .history-col.is-unknown .day-label,
+  .history-col.is-unknown .day-num { opacity: 0.45; }
+  .day-label { font-size: 11px; color: var(--text-faint); white-space: nowrap; }
+  .history-col.active-day .day-label { color: var(--accent); font-weight: 600; }
+  .day-num { font-size: 10px; color: var(--text-faint); opacity: 0.7; }
+
+  /* ---------------- Comparison tiles ---------------- */
+  .cmp-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+    gap: 10px;
+  }
+  .cmp-tile {
+    background: var(--surface-3);
+    border-radius: var(--radius-sm);
+    padding: 12px 14px;
+  }
+  .cmp-label { font-size: 11.5px; color: var(--text-dim); }
+  .cmp-value {
+    font-size: 20px; font-weight: 600; letter-spacing: -0.3px;
+    margin: 3px 0 2px; font-variant-numeric: tabular-nums;
+  }
+  .cmp-foot { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--text-faint); }
+  .cmp-note { margin-top: 10px; font-size: 12px; color: var(--text-faint); }
+  .delta-up { color: var(--ok); font-weight: 600; }
+  .delta-down { color: var(--danger); font-weight: 600; }
+  .delta-flat { color: var(--text-faint); font-weight: 600; }
+
+  /* ---------------- Grids ---------------- */
+  .content-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+  }
+  .content-grid > .card { margin-bottom: 0; height: 100%; }
+
+  .app-item { margin-bottom: 14px; }
+  .app-item:last-child { margin-bottom: 0; }
+  .app-header {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; font-size: 13px; margin-bottom: 6px;
+  }
+  .app-name {
+    display: inline-flex; align-items: center; gap: 7px;
+    font-weight: 500; min-width: 0;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .app-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
+  .app-bar-bg {
+    height: 6px; border-radius: 999px;
+    background: var(--track);
+    overflow: hidden;
+  }
+  .app-bar-fill { height: 100%; border-radius: 999px; transition: width 0.4s ease; }
+
+  .hourly-chart-container {
+    display: flex; align-items: flex-end; justify-content: space-between;
+    gap: 2px; height: 150px;
+    direction: ltr;
+    border-bottom: 1px solid var(--border-soft);
+    padding-bottom: 2px;
+  }
+  .hour-col {
+    flex: 1 1 0; min-width: 0;
+    height: 100%;
+    display: flex; flex-direction: column; justify-content: flex-end; align-items: center;
+    gap: 5px;
+  }
+  .hour-stack {
+    width: 100%; max-width: 18px;
+    display: flex; flex-direction: column-reverse;
+    border-radius: 3px;
+    overflow: hidden;
+    min-height: 2px;
+  }
+  .segment-work { background: var(--work); }
+  .segment-meeting { background: var(--meeting); }
+  .segment-ot { background: var(--overtime); }
+  .segment-break { background: var(--break); }
+  .hour-label { font-size: 9.5px; color: var(--text-faint); height: 11px; }
+
+  /* ---------------- Tables ---------------- */
+  .log-filters { display: flex; gap: 5px; flex-wrap: wrap; }
+  .log-filter-btn {
+    background: transparent;
+    border: 1px solid var(--border);
+    color: var(--text-dim);
+    padding: 4px 10px;
+    border-radius: 999px;
+    font-family: inherit; font-size: 12px; font-weight: 500;
+    cursor: pointer;
+    transition: all 0.16s;
+  }
+  .log-filter-btn:hover { color: var(--text); }
+  .log-filter-btn.active { background: var(--accent-soft); border-color: transparent; color: var(--accent); }
+
+  .table-wrap {
+    overflow: auto;
+    max-height: 520px;
+    min-height: 200px;
+    border-top: 1px solid var(--border-soft);
+  }
+  .sessions-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  .sessions-table th {
+    position: sticky; top: 0; z-index: 1;
+    background: var(--surface);
+    text-align: start;
+    font-size: 11.5px; font-weight: 500;
+    color: var(--text-faint);
+    padding: 11px 12px;
+    border-bottom: 1px solid var(--border-soft);
+    white-space: nowrap;
+  }
+  .sessions-table td {
+    padding: 10px 12px;
+    border-bottom: 1px solid var(--border-soft);
+    color: var(--text-dim);
+    vertical-align: middle;
+  }
+  .sessions-table tbody tr:hover td { background: var(--surface-3); color: var(--text); }
+  .sessions-table tbody tr:last-child td { border-bottom: 0; }
+  .sessions-table td strong { color: var(--text); font-weight: 500; }
+
+  .badge {
+    display: inline-block;
+    font-size: 11px; font-weight: 500;
+    padding: 2px 9px; border-radius: 999px;
+    background: var(--track);
+    color: var(--text-dim);
+    white-space: nowrap;
+  }
+  .badge-work { background: rgba(78, 154, 115, 0.14); color: var(--work); }
+  .badge-meeting { background: rgba(216, 90, 48, 0.13); color: var(--meeting); }
+  .badge-break { background: rgba(186, 117, 23, 0.14); color: var(--break); }
+  .badge-overtime { background: rgba(55, 138, 221, 0.14); color: var(--overtime); }
+  .badge-inactive { background: var(--track); color: var(--text-faint); }
+
+  .empty-note {
+    padding: 22px 10px;
+    text-align: center;
+    color: var(--text-faint);
+    font-size: 13px;
+  }
+
+  /* Collapsible log header */
+  .collapse-head {
+    display: inline-flex; align-items: center; gap: 8px;
+    background: transparent; border: 0; padding: 0;
+    font-family: inherit; font-size: 14px; font-weight: 600;
+    color: var(--text); cursor: pointer;
+  }
+  .collapse-head .chev {
+    display: inline-block;
+    transition: transform 0.18s ease;
+    color: var(--text-faint);
+    font-size: 11px;
+  }
+  .collapse-head[aria-expanded="true"] .chev { transform: rotate(90deg); }
+
+  /* ---------------- Timeline ---------------- */
+  .timeline-container { padding: 2px 0 0; }
+  .timeline-ruler {
+    position: relative;
+    height: 24px;
+    border-bottom: 1px solid var(--border-soft);
+    margin-bottom: 16px;
+    direction: ltr;
+  }
+  .timeline-ruler-hour {
+    position: absolute; top: 0;
+    font-size: 10.5px; color: var(--text-faint);
+    transform: translateX(-50%);
+    font-variant-numeric: tabular-nums;
+  }
+  .timeline-track-title {
+    font-size: 11.5px; font-weight: 500; color: var(--text-faint);
+    margin: 14px 0 7px;
+  }
+  .timeline-track {
+    position: relative;
+    height: 30px;
+    background: var(--surface-3);
+    border-radius: var(--radius-sm);
+    overflow: hidden;
+    direction: ltr;
+  }
+  .timeline-block {
+    position: absolute; top: 0; bottom: 0;
+    display: flex; align-items: center;
+    padding: 0 5px;
+    font-size: 10.5px; font-weight: 500;
+    color: #fff;
+    overflow: hidden; white-space: nowrap;
+    cursor: default;
+    transition: filter 0.15s;
+  }
+  .timeline-block:hover { filter: brightness(1.06); }
+  .block-work { background: var(--work); }
+  .block-meeting { background: var(--meeting); }
+  .block-overtime { background: var(--overtime); }
+  .block-break { background: var(--break); }
+  .block-inactive { background: var(--idle); }
+
+  /* ---------------- Tooltip ---------------- */
+  #timeline-tooltip {
+    display: none;
+    position: fixed;
+    z-index: 999;
+    max-width: 320px;
+    padding: 9px 12px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 8px 24px rgba(16, 24, 40, 0.14);
+    font-size: 12px;
+    line-height: 1.55;
+    color: var(--text);
+    pointer-events: none;
+  }
+
+  /* ---------------- Toasts ---------------- */
+  .toast-wrap {
+    position: fixed;
+    inset-inline-end: 22px; bottom: 22px;
+    z-index: 900;
+    display: flex; flex-direction: column; gap: 8px;
+    align-items: flex-end;
+  }
+  .toast {
+    display: flex; align-items: center; gap: 14px;
+    padding: 11px 15px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-inline-start: 3px solid var(--accent);
+    border-radius: var(--radius-sm);
+    box-shadow: 0 10px 28px rgba(16, 24, 40, 0.16);
+    font-size: 13px;
+    animation: toast-in 0.2s ease;
+  }
+  .toast button {
+    background: transparent; border: 0; cursor: pointer;
+    color: var(--accent); font-family: inherit;
+    font-size: 13px; font-weight: 600;
+    padding: 2px 3px;
+  }
+  .toast button:hover { text-decoration: underline; }
+  @keyframes toast-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: translateY(0); }
+  }
+
+  /* ---------------- Responsive ---------------- */
+  @media (max-width: 900px) {
+    body { padding: 16px 14px 52px; }
+    .brand h1 { font-size: 15.5px; }
+    .kpi-val { font-size: 23px; }
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .daybar { position: static; }
+    #view-official .content-grid { grid-template-columns: minmax(0, 1fr) !important; }
+  }
+  @media (max-width: 560px) {
+    .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+    .brand h1 { font-size: 14.5px; }
+  }
+</style>
+</head>
+<body>
+<script>
+// SEC-07: keep the token out of browser history / Referer, but retain it in
+// sessionStorage so an F5 / manual reload can re-authenticate the loopback page.
+(function () {
+  // Apply the palette before first paint so there is no colour flash. The
+  // Settings value is the source of truth: a dashboard-side override survives
+  // reloads but is dropped as soon as the Settings value changes.
+  try {
+    var serverTheme = document.documentElement.getAttribute('data-theme') || 'light';
+    var baseTheme = localStorage.getItem('tt_theme_base');
+    var savedTheme = localStorage.getItem('tt_theme');
+    if (baseTheme !== serverTheme) {
+      try { localStorage.removeItem('tt_theme'); } catch (e2) {}
+      savedTheme = null;
+    }
+    localStorage.setItem('tt_theme_base', serverTheme);
+    if (savedTheme === 'light' || savedTheme === 'dark' || savedTheme === 'warm') {
+      document.documentElement.setAttribute('data-theme', savedTheme);
+    }
+  } catch (e) {}
+  // Apply the saved language before first paint to avoid a direction flash.
+  try {
+    var saved = localStorage.getItem('tt_lang');
+    var auto = (navigator.language || 'en').toLowerCase().indexOf('ar') === 0 ? 'ar' : 'en';
+    var lang = saved === 'ar' || saved === 'en' ? saved : auto;
+    document.documentElement.setAttribute('lang', lang);
+    document.documentElement.setAttribute('dir', lang === 'ar' ? 'rtl' : 'ltr');
+  } catch (e) {}
+  var params = new URLSearchParams(location.search);
+  var qToken = params.get('token');
+  if (qToken) {
+    try { sessionStorage.setItem('tt_dash_token', qToken); } catch (e) {}
+    // The navigation reload sends cookies but cannot send an Authorization
+    // header, so keep a loopback-only, Strict cookie for page reloads.
+    try { document.cookie = 'tt_dash_token=' + encodeURIComponent(qToken) + '; Path=/; SameSite=Strict'; } catch (e) {}
+  }
+  if (location.search && location.search.indexOf('token=') !== -1) {
+    try { history.replaceState(null, '', location.pathname); } catch (e) {}
+  }
+})();
+</script>
+
+<div id="timeline-tooltip"></div>
+<div class="toast-wrap" id="toast-wrap"></div>
+
+<div class="container">
+  <!-- Top Navigation Header -->
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-badge" aria-hidden="true">
+        <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+          <circle cx="12" cy="12" r="9"></circle>
+          <path d="M12 7v5l3 2"></path>
+        </svg>
+      </div>
+      <div>
+        <h1>BUSSMA_TTS — Time Tracking System</h1>
+        <p>
+          by Bussma •
+          <a href="https://www.bussma.com" target="_blank" rel="noreferrer">www.bussma.com</a> •
+          <span data-i18n="app.subtitle">Official TTS Server Dashboard (Authoritative)</span>
+        </p>
+      </div>
+    </div>
+
+    <div class="topbar-actions">
+      <div class="seg-switch theme-seg" role="group" aria-label="Theme">
+        <button class="seg-btn" type="button" data-theme-btn="light" data-i18n-title="theme.light" aria-label="Light"><span class="dot" style="background:#eceef1;box-shadow:inset 0 0 0 1px #cfd4da"></span></button>
+        <button class="seg-btn" type="button" data-theme-btn="dark" data-i18n-title="theme.dark" aria-label="Dark"><span class="dot" style="background:#1b222c;box-shadow:inset 0 0 0 1px #39424e"></span></button>
+        <button class="seg-btn" type="button" data-theme-btn="warm" data-i18n-title="theme.warm" aria-label="Warm"><span class="dot" style="background:#f0e5d4;box-shadow:inset 0 0 0 1px #d9c9b3"></span></button>
+      </div>
+      <div class="seg-switch" role="group" aria-label="Language">
+        <button class="seg-btn" type="button" data-lang-btn="en">EN</button>
+        <button class="seg-btn" type="button" data-lang-btn="ar">ع</button>
+      </div>
+      <button id="live-refresh-btn" class="btn btn-primary" type="button" data-i18n-title="action.refresh.title">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+          <path d="M20 11a8 8 0 1 0-2.3 5.7"></path><path d="M20 4v7h-7"></path>
+        </svg>
+        <span data-i18n="action.refresh">Refresh</span>
+      </button>
+      <span id="live-status-badge" class="pill">● TTS Server</span>
+      <span id="result-finality-badge" class="pill" style="display:none;"></span>
+    </div>
+  </header>
+
+  <!-- Sticky day selector -->
+  <div class="daybar">
+    <div class="day-filter-bar">
+      <span class="day-filter-label" data-i18n="day.filter">Day</span>
+      <button class="filter-arrow-btn" type="button" data-step="-1" data-i18n-title="day.prev">◀</button>
+      <input type="date" id="date-picker-input" class="date-picker-input" data-i18n-title="day.pick">
+      <select id="date-dropdown" class="date-dropdown" data-i18n-title="day.pick"></select>
+      <button class="filter-arrow-btn" type="button" data-step="1" data-i18n-title="day.next">▶</button>
+      <button class="btn btn-today btn-sm" id="today-btn" type="button" data-i18n="day.today">Today</button>
+    </div>
+    <div class="active-day-chip">
+      <span class="chip-label" data-i18n="day.showing">Showing</span>
+      <span class="chip-date" id="date-display">__TT_DATE_DISPLAY__</span>
+      <span class="chip-hours" id="date-display-hours">0h 00m</span>
+    </div>
+  </div>
+
+  <!-- View Switcher Tabs -->
+  <div class="view-tabs">
+    <button class="tab-btn active" id="tab-summary-btn" type="button" data-view="summary">
+      <span>📊</span><span data-i18n="tab.summary">Summary Dashboard</span>
+    </button>
+    <button class="tab-btn" id="tab-timeline-btn" type="button" data-view="timeline">
+      <span>⏱</span><span data-i18n="tab.timeline">Work-Window Timeline</span>
+    </button>
+    <button class="tab-btn" id="tab-official-btn" type="button" data-view="official">
+      <span>🏛</span><span data-i18n="tab.official">Official TTS Server</span>
+    </button>
+  </div>
+
+  <div id="server-status-banner" class="banner banner-warn"></div>
+
+  <!-- Empty-day explanation: prevents an accidental day switch from looking
+       like the data was lost. -->
+  <div id="empty-day-banner" class="banner banner-info">
+    <div class="banner-text"><span>🗓</span><span id="empty-day-text"></span></div>
+    <button class="btn btn-ghost btn-sm" id="empty-day-jump" type="button" style="display:none;"></button>
+  </div>
+
+  <!-- Metric KPI Cards -->
+  <div class="kpi-grid" id="kpi-section">
+    <div class="kpi-card kpi-worked">
+      <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="kpi.worked">Worked Time</span></div>
+      <div class="kpi-val" id="kpi-val-worked">__TT_WORKED__</div>
+      <div class="kpi-sub" id="kpi-sub-worked" data-i18n="kpi.worked.sub">Authoritative TTS Server total</div>
+      <div class="kpi-progress"><i id="kpi-worked-progress" style="width:0%"></i></div>
+    </div>
+    <div class="kpi-card kpi-ot">
+      <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="kpi.overtime">Overtime</span></div>
+      <div class="kpi-val" id="kpi-val-ot">__TT_OVERTIME__</div>
+      <div class="kpi-sub" data-i18n="kpi.overtime.sub">Approved by TTS Server</div>
+    </div>
+    <div class="kpi-card kpi-meeting">
+      <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="kpi.meeting">Meetings (in Worked)</span></div>
+      <div class="kpi-val" id="kpi-val-meeting">__TT_MEETING__</div>
+      <div class="kpi-sub" data-i18n="kpi.meeting.sub">Confirmed meetings (included in Worked)</div>
+    </div>
+    <div class="kpi-card kpi-break">
+      <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="kpi.break">Break / Idle</span></div>
+      <div class="kpi-val" id="kpi-val-break">__TT_BREAK__</div>
+      <div class="kpi-sub" data-i18n="kpi.break.sub">Server-calculated breaks &amp; gaps</div>
+    </div>
+  </div>
+
+  <!-- 14-Day History Volume Bar -->
+  <div class="card" id="trend-card">
+    <div class="card-title">
+      <span><span data-i18n="trend.title">14-Day Activity Trend</span> <span class="card-sub" id="trend-range"></span></span>
+      <span class="legend">
+        <span><i style="background:#10b981"></i><span data-i18n="legend.worked">Worked</span></span>
+        <span><i style="background:#3b82f6"></i><span data-i18n="legend.overtime">Overtime</span></span>
+        <span class="card-hint" id="history-scope-sub" data-i18n="trend.sub">Authoritative TTS Server totals</span>
+      </span>
+    </div>
+    <div class="history-bars" id="history-bars-container"></div>
+  </div>
+
+  <!-- VIEW 1: SUMMARY DASHBOARD -->
+  <div id="view-summary">
+    <div class="card">
+      <div class="card-title">
+        <span><span data-i18n="card.comparison">Period Comparison</span> <span class="card-sub" id="cmp-range"></span></span>
+        <div class="log-filters">
+          <button class="log-filter-btn active" type="button" data-period="week" data-i18n="period.week">Week</button>
+          <button class="log-filter-btn" type="button" data-period="month" data-i18n="period.month">Month</button>
+          <button class="log-filter-btn" type="button" data-period="year" data-i18n="period.year">Year</button>
+        </div>
+      </div>
+      <div id="comparison-container"></div>
+    </div>
+
+    <div class="content-grid">
+      <div class="card">
+        <div class="card-title">
+          <span data-i18n="card.apps">Top Applications</span>
+          <span class="card-sub" id="apps-active-count">0</span>
+        </div>
+        <div id="apps-container"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span data-i18n="card.hourly">Hourly Activity Breakdown</span>
+          <span class="card-sub" data-i18n="card.hourly.sub">Minutes per hour</span>
+        </div>
+        <div class="hourly-chart-container" id="hourly-container"></div>
+      </div>
+
+      <div class="card">
+        <div class="card-title">
+          <span data-i18n="card.projects">Projects</span>
+          <span class="card-sub" data-i18n="card.projects.sub">Worked time per project</span>
+        </div>
+        <div id="projects-container"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="card-title">
+        <button class="collapse-head" id="log-toggle" type="button" aria-expanded="false">
+          <span class="chev" aria-hidden="true">▶</span>
+          <span data-i18n="card.sessions">Recorded Sessions Log &amp; Activity Timeline</span>
+          <span class="card-sub" id="log-count"></span>
+        </button>
+        <div class="log-filters">
+          <button class="log-filter-btn active" type="button" data-filter="all" data-i18n="filter.all">All</button>
+          <button class="log-filter-btn" type="button" data-filter="work" data-i18n="filter.work">💻 Work</button>
+          <button class="log-filter-btn" type="button" data-filter="meeting" data-i18n="filter.meeting">👥 Meetings</button>
+          <button class="log-filter-btn" type="button" data-filter="break" data-i18n="filter.break">☕ Breaks</button>
+          <button class="log-filter-btn" type="button" data-filter="overtime" data-i18n="filter.overtime">⚡ Overtime</button>
+          <button class="log-filter-btn" type="button" data-filter="inactive" data-i18n="filter.inactive">💤 Inactive</button>
+        </div>
+      </div>
+      <div class="table-wrap" id="log-body" style="display:none;">
+        <table class="sessions-table">
+          <thead>
+            <tr>
+              <th data-i18n="th.type">Type</th>
+              <th data-i18n="th.source">Source / App</th>
+              <th data-i18n="th.start">Start</th>
+              <th data-i18n="th.end">End</th>
+              <th data-i18n="th.duration">Duration</th>
+              <th data-i18n="th.note">Note / Details</th>
+              <th data-i18n="th.category">Category / Status</th>
+            </tr>
+          </thead>
+          <tbody id="sessions-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIEW 2: TIMELINE VIEW -->
+  <div id="view-timeline" style="display: none;">
+    <div class="card">
+      <div class="card-title">
+        <span id="timeline-title">Interactive Activity Timeline</span>
+        <span class="card-hint" data-i18n="timeline.hint">Hover any segment to inspect it</span>
+      </div>
+      <div class="timeline-container">
+        <div class="timeline-ruler" id="ruler-container"></div>
+
+        <div class="timeline-track-title" data-i18n="track.status">Activity Status (Worked / Meeting / Overtime / Break)</div>
+        <div class="timeline-track" id="track-status"></div>
+
+        <div class="timeline-track-title" id="track-meetings-title" style="display:none;" data-i18n="track.meetings">Meetings (from TTS Server)</div>
+        <div class="timeline-track" id="track-meetings" style="display:none;"></div>
+
+        <div class="timeline-track-title" data-i18n="track.apps">Active Applications Stream</div>
+        <div class="timeline-track" id="track-apps"></div>
+      </div>
+    </div>
+  </div>
+
+  <!-- VIEW 3: OFFICIAL SERVER DASHBOARD -->
+  <div id="view-official" style="display: none;">
+    <div class="card">
+      <div class="card-title">
+        <span data-i18n="official.title">Official TTS Server Dashboard</span>
+        <button id="official-refresh-btn" class="btn btn-primary btn-sm" type="button" data-i18n="official.refresh">Refresh from Server</button>
+      </div>
+      <div id="official-source-label" class="card-sub" data-i18n="official.sub">Server-authoritative figures</div>
+      <div id="official-state" class="empty-note" data-i18n="official.loading">Loading official server data…</div>
+      <div id="official-content" style="display:none; margin-top:16px;">
+        <div class="kpi-grid" style="margin-bottom:18px;">
+          <div class="kpi-card"><div class="kpi-title" data-i18n="official.active">Active</div><div class="kpi-val" id="official-active">-</div></div>
+          <div class="kpi-card"><div class="kpi-title" data-i18n="official.idle">Idle</div><div class="kpi-val" id="official-idle">-</div></div>
+          <div class="kpi-card"><div class="kpi-title" data-i18n="official.shift">Shift</div><div class="kpi-val" id="official-shift">-</div></div>
+          <div class="kpi-card"><div class="kpi-title" data-i18n="official.overtime">Overtime</div><div class="kpi-val" id="official-overtime">-</div></div>
+        </div>
+        <div class="content-grid" style="grid-template-columns:minmax(0,2fr) minmax(0,1fr);">
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-title" data-i18n="official.days">Official daily results</div>
+            <div id="official-days" style="font-size:13px;"></div>
+          </div>
+          <div class="card" style="margin-bottom:0;">
+            <div class="card-title" data-i18n="official.finality">Finality</div>
+            <div id="official-finality" style="font-size:13px;"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script>
+const ROOT_DATA = __TT_DATA_JSON__;
+const SERVER_PORT = __TT_SERVER_PORT__;
+const SERVER_TOKEN = __TT_SERVER_TOKEN__;
+
+/* =====================================================================
+   1. Localisation
+   ===================================================================== */
+const I18N = {
+  en: {
+    "app.subtitle": "Official TTS Server Dashboard (Authoritative)",
+    "action.refresh": "Refresh",
+    "action.refresh.title": "Refresh from the TTS Server",
+    "action.syncing": "Syncing…",
+    "action.undo": "Undo",
+    "theme.light": "Light",
+    "theme.dark": "Dark",
+    "theme.warm": "Warm",
+    "day.filter": "Day",
+    "day.prev": "Previous day",
+    "day.next": "Next day",
+    "day.pick": "Pick a day",
+    "day.today": "Today",
+    "day.showing": "Showing",
+    "tab.summary": "Summary Dashboard",
+    "tab.timeline": "Work-Window Timeline",
+    "tab.official": "Official TTS Server",
+    "kpi.worked": "Worked Time",
+    "kpi.worked.sub": "Authoritative TTS Server total",
+    "kpi.overtime": "Overtime",
+    "kpi.overtime.sub": "Approved by TTS Server",
+    "kpi.meeting": "Meetings (in Worked)",
+    "kpi.meeting.sub": "Confirmed meetings (included in Worked)",
+    "kpi.break": "Break / Idle",
+    "kpi.break.sub": "Server-calculated breaks & gaps",
+    "kpi.target": "Target: {target}h • {pct}% • Remaining: {remaining}",
+    "trend.title": "14-Day Activity Trend",
+    "trend.sub": "Authoritative TTS Server totals",
+    "trend.unknown": "No data loaded for this day",
+    "legend.worked": "Worked",
+    "legend.overtime": "Overtime",
+    "card.comparison": "Period Comparison",
+    "card.apps": "Top Applications",
+    "card.apps.count": "{n} apps active",
+    "card.hourly": "Hourly Activity Breakdown",
+    "card.hourly.sub": "Minutes per hour",
+    "card.projects": "Projects",
+    "card.projects.sub": "Worked time per project",
+    "card.sessions": "Recorded Sessions Log & Activity Timeline",
+    "card.sessions.count": "{n} entries",
+    "period.week": "Week",
+    "period.month": "Month",
+    "period.year": "Year",
+    "filter.all": "All",
+    "filter.work": "💻 Work",
+    "filter.meeting": "👥 Meetings",
+    "filter.break": "☕ Breaks",
+    "filter.overtime": "⚡ Overtime",
+    "filter.inactive": "💤 Inactive",
+    "th.type": "Type",
+    "th.source": "Source / App",
+    "th.start": "Start",
+    "th.end": "End",
+    "th.duration": "Duration",
+    "th.note": "Note / Details",
+    "th.category": "Category / Status",
+    "badge.work": "Work",
+    "badge.meeting": "Meeting",
+    "badge.break": "Break",
+    "badge.overtime": "Overtime",
+    "badge.inactive": "Inactive",
+    "th.metric": "Metric",
+    "th.current": "Current",
+    "th.previous": "Previous",
+    "th.change": "Change",
+    "metric.worked": "Worked",
+    "metric.overtime": "Overtime",
+    "metric.meeting": "Meetings (in Worked)",
+    "metric.break": "Break",
+    "metric.topApp": "Top app",
+    "cmp.range": "{start} → {end}",
+    "timeline.title": "Interactive Activity Timeline",
+    "timeline.range": "Interactive Activity Timeline — {start} to {end}",
+    "timeline.hint": "Hover any segment to inspect it",
+    "track.status": "Activity Status (Worked / Meeting / Overtime / Break)",
+    "track.meetings": "Meetings (from TTS Server)",
+    "track.apps": "Active Applications Stream",
+    "official.title": "Official TTS Server Dashboard",
+    "official.sub": "Server-authoritative figures",
+    "official.loading": "Loading official server data…",
+    "official.refresh": "Refresh from Server",
+    "official.refreshing": "Refreshing…",
+    "official.active": "Active",
+    "official.idle": "Idle",
+    "official.shift": "Shift",
+    "official.overtime": "Overtime",
+    "official.days": "Official daily results",
+    "official.finality": "Finality",
+    "official.row": "Active {active} | Idle {idle}",
+    "official.lastRefresh": "Server-authoritative data • Last refresh: {when}",
+    "official.finalizedAt": "Finalized at {when}",
+    "official.finalized": "Finalized",
+    "official.notFinal": "Not finalized",
+    "official.noFinality": "Finality not provided",
+    "official.noVersion": "Result version not provided",
+    "official.version": "Result version: {v}",
+    "official.noRows": "No official daily rows returned.",
+    "official.failed": "Official server dashboard unavailable: {msg}",
+    "empty.apps": "No application activity recorded for {date}.",
+    "empty.hourly": "No hourly activity for this day.",
+    "empty.projects": "No project-tagged activity for this day.",
+    "empty.sessions": "No recorded activity matching this filter for {date}.",
+    "empty.timeline": "No activity blocks recorded for this day.",
+    "empty.appsTimeline": "No application activity for this day.",
+    "empty.comparison": "No comparison data available.",
+    "empty.noDayData": "No time was recorded on {date}. This is an empty day — it is not a data loss.",
+    "empty.lastWithData": "Last day with data: {date}",
+    "empty.open": "Open {date}",
+    "toast.switched": "Now showing {date}",
+    "toast.noData": "{date} has no recorded data",
+    "status.ok": "● TTS Server ({when})",
+    "status.okNoTime": "● TTS Server",
+    "status.stale": "⚠ Stale cache ({when})",
+    "status.staleNoTime": "⚠ Stale cache",
+    "status.down": "○ Server unavailable",
+    "status.staleBanner": "⚠ Showing cached (stale) TTS Server data{when}. Server refresh failed: {err}",
+    "status.downBanner": "✕ Official TTS Server data unavailable: {err}",
+    "status.from": " from {when}",
+    "status.signIn": "Sign in or retry when connected.",
+    "status.serverUnavailable": "Server unavailable",
+    "status.syncUnavailable": "○ Live sync unavailable — reopen the dashboard from the tray",
+    "status.sessionExpired": "○ Session expired — reopen the dashboard from the tray",
+    "final.final": "✔ Final",
+    "final.live": "⟳ Live",
+    "final.stale": "⚠ {state} (stale)",
+    "final.titleFinal": "Result finalized by TTS Server",
+    "final.titleLive": "Result not yet finalized — server may revise figures",
+    "final.titleStale": "Finality status is from cached data — server may have newer results",
+    "tip.clickDay": "Click to view {date}",
+    "tip.worked": "Worked",
+    "tip.overtime": "Overtime",
+    "tip.hour": "Hour",
+    "tip.meeting": "Meeting",
+    "tip.break": "Break",
+    "tip.inactive": "Idle",
+    "empty.marker": "(no data)",
+    "tip.duration": "Duration",
+    "tip.note": "Note",
+    "tip.reason": "Reason",
+    "unit.h": "h",
+    "unit.m": "m",
+    "unit.min": "min",
+    "unit.hShort": "h",
+    "unit.mShort": "m"
+  },
+  ar: {
+    "app.subtitle": "لوحة خادم TTS الرسمي (معتمدة)",
+    "action.refresh": "تحديث",
+    "action.refresh.title": "تحديث البيانات من خادم TTS",
+    "action.syncing": "جارٍ التحديث…",
+    "action.undo": "تراجع",
+    "theme.light": "فاتح",
+    "theme.dark": "داكن",
+    "theme.warm": "دافي",
+    "day.filter": "التاريخ",
+    "day.prev": "اليوم السابق",
+    "day.next": "اليوم التالي",
+    "day.pick": "اختر يومًا",
+    "day.today": "اليوم",
+    "day.showing": "المعروض",
+    "tab.summary": "لوحة الملخص",
+    "tab.timeline": "الجدول الزمني",
+    "tab.official": "خادم TTS الرسمي",
+    "kpi.worked": "وقت العمل",
+    "kpi.worked.sub": "إجمالي معتمد من خادم TTS",
+    "kpi.overtime": "وقت إضافي",
+    "kpi.overtime.sub": "معتمد من خادم TTS",
+    "kpi.meeting": "اجتماعات (ضمن العمل)",
+    "kpi.meeting.sub": "اجتماعات مؤكدة ومحسوبة داخل وقت العمل",
+    "kpi.break": "استراحة / خمول",
+    "kpi.break.sub": "الاستراحات والفجوات حسب الخادم",
+    "kpi.target": "المستهدف: {target} س • {pct}% • المتبقي: {remaining}",
+    "trend.title": "نشاط آخر 14 يومًا",
+    "trend.sub": "إجماليات معتمدة من خادم TTS",
+    "trend.unknown": "لا توجد بيانات محمّلة لهذا اليوم",
+    "legend.worked": "عمل",
+    "legend.overtime": "إضافي",
+    "card.comparison": "مقارنة الفترات",
+    "card.apps": "أكثر التطبيقات استخدامًا",
+    "card.apps.count": "{n} تطبيقات نشطة",
+    "card.hourly": "النشاط بالساعة",
+    "card.hourly.sub": "الدقائق لكل ساعة",
+    "card.projects": "المشاريع",
+    "card.projects.sub": "وقت العمل لكل مشروع",
+    "card.sessions": "سجل الجلسات والأنشطة",
+    "card.sessions.count": "{n} فترة",
+    "period.week": "أسبوع",
+    "period.month": "شهر",
+    "period.year": "سنة",
+    "filter.all": "الكل",
+    "filter.work": "💻 عمل",
+    "filter.meeting": "👥 اجتماعات",
+    "filter.break": "☕ استراحات",
+    "filter.overtime": "⚡ إضافي",
+    "filter.inactive": "💤 خمول",
+    "th.type": "النوع",
+    "th.source": "المصدر / التطبيق",
+    "th.start": "البداية",
+    "th.end": "النهاية",
+    "th.duration": "المدة",
+    "th.note": "ملاحظات",
+    "th.category": "الحالة",
+    "badge.work": "عمل",
+    "badge.meeting": "اجتماع",
+    "badge.break": "استراحة",
+    "badge.overtime": "إضافي",
+    "badge.inactive": "خمول",
+    "th.metric": "المؤشر",
+    "th.current": "الحالي",
+    "th.previous": "السابق",
+    "th.change": "التغيير",
+    "metric.worked": "وقت العمل",
+    "metric.overtime": "وقت إضافي",
+    "metric.meeting": "اجتماعات (ضمن العمل)",
+    "metric.break": "استراحة",
+    "metric.topApp": "أكثر تطبيق",
+    "cmp.range": "من {start} إلى {end}",
+    "timeline.title": "الجدول الزمني للأنشطة",
+    "timeline.range": "الجدول الزمني — من {start} إلى {end}",
+    "timeline.hint": "مرّر المؤشر على أي جزء لعرض تفاصيله",
+    "track.status": "حالة النشاط (عمل / اجتماع / إضافي / استراحة)",
+    "track.meetings": "الاجتماعات (من خادم TTS)",
+    "track.apps": "سلسلة التطبيقات النشطة",
+    "official.title": "لوحة خادم TTS الرسمية",
+    "official.sub": "أرقام معتمدة من الخادم",
+    "official.loading": "جارٍ تحميل بيانات الخادم…",
+    "official.refresh": "تحديث من الخادم",
+    "official.refreshing": "جارٍ التحديث…",
+    "official.active": "نشط",
+    "official.idle": "خمول",
+    "official.shift": "الوردية",
+    "official.overtime": "إضافي",
+    "official.days": "النتائج اليومية الرسمية",
+    "official.finality": "الاعتماد النهائي",
+    "official.row": "نشط {active} | خمول {idle}",
+    "official.lastRefresh": "بيانات معتمدة من الخادم • آخر تحديث: {when}",
+    "official.finalizedAt": "تم الاعتماد في {when}",
+    "official.finalized": "معتمد نهائيًا",
+    "official.notFinal": "غير معتمد بعد",
+    "official.noFinality": "حالة الاعتماد غير متوفرة",
+    "official.noVersion": "رقم الإصدار غير متوفر",
+    "official.version": "إصدار النتيجة: {v}",
+    "official.noRows": "لا توجد نتائج يومية من الخادم.",
+    "official.failed": "لوحة الخادم الرسمية غير متاحة: {msg}",
+    "empty.apps": "لا يوجد نشاط تطبيقات مسجّل في {date}.",
+    "empty.hourly": "لا يوجد نشاط بالساعة لهذا اليوم.",
+    "empty.projects": "لا يوجد نشاط مرتبط بمشروع في هذا اليوم.",
+    "empty.sessions": "لا توجد أنشطة مطابقة لهذا الفلتر في {date}.",
+    "empty.timeline": "لا توجد فترات نشاط مسجّلة لهذا اليوم.",
+    "empty.appsTimeline": "لا يوجد نشاط تطبيقات لهذا اليوم.",
+    "empty.comparison": "لا توجد بيانات مقارنة متاحة.",
+    "empty.noDayData": "لا يوجد وقت مسجّل في {date}. هذا يوم فارغ — وليس فقدًا للبيانات.",
+    "empty.lastWithData": "آخر يوم به بيانات: {date}",
+    "empty.open": "فتح {date}",
+    "toast.switched": "المعروض الآن: {date}",
+    "toast.noData": "{date} لا يحتوي على بيانات مسجّلة",
+    "status.ok": "● خادم TTS ({when})",
+    "status.okNoTime": "● خادم TTS",
+    "status.stale": "⚠ نسخة مخزّنة ({when})",
+    "status.staleNoTime": "⚠ نسخة مخزّنة",
+    "status.down": "○ الخادم غير متاح",
+    "status.staleBanner": "⚠ يتم عرض بيانات مخزّنة (قديمة){when}. فشل تحديث الخادم: {err}",
+    "status.downBanner": "✕ بيانات خادم TTS الرسمي غير متاحة: {err}",
+    "status.from": " بتاريخ {when}",
+    "status.signIn": "سجّل الدخول أو أعد المحاولة عند الاتصال.",
+    "status.serverUnavailable": "الخادم غير متاح",
+    "status.syncUnavailable": "○ المزامنة غير متاحة — أعد فتح اللوحة من أيقونة النظام",
+    "status.sessionExpired": "○ انتهت الجلسة — أعد فتح اللوحة من أيقونة النظام",
+    "final.final": "✔ نهائي",
+    "final.live": "⟳ مباشر",
+    "final.stale": "⚠ {state} (قديم)",
+    "final.titleFinal": "تم اعتماد النتيجة من خادم TTS",
+    "final.titleLive": "النتيجة غير معتمدة بعد — قد يعدّلها الخادم",
+    "final.titleStale": "حالة الاعتماد من بيانات مخزّنة — قد توجد نتائج أحدث على الخادم",
+    "tip.clickDay": "اضغط لعرض {date}",
+    "tip.worked": "عمل",
+    "tip.overtime": "إضافي",
+    "tip.hour": "الساعة",
+    "tip.meeting": "اجتماع",
+    "tip.break": "استراحة",
+    "tip.inactive": "خمول",
+    "empty.marker": "(لا بيانات)",
+    "tip.duration": "المدة",
+    "tip.note": "ملاحظة",
+    "tip.reason": "السبب",
+    "unit.h": "س",
+    "unit.m": "د",
+    "unit.min": "دقيقة",
+    "unit.hShort": "س",
+    "unit.mShort": "د"
+  }
+};
+
+let LANG = 'en';
+try {
+  const savedLang = localStorage.getItem('tt_lang');
+  LANG = (savedLang === 'ar' || savedLang === 'en')
+    ? savedLang
+    : ((navigator.language || 'en').toLowerCase().indexOf('ar') === 0 ? 'ar' : 'en');
+} catch (e) { LANG = 'en'; }
+
+function t(key, vars) {
+  const table = I18N[LANG] || I18N.en;
+  let out = table[key];
+  if (out === undefined) out = I18N.en[key];
+  if (out === undefined) out = key;
+  if (vars) {
+    Object.keys(vars).forEach(k => {
+      out = out.replace(new RegExp('\\{' + k + '\\}', 'g'), vars[k]);
+    });
+  }
+  return out;
+}
+
+const MONTHS = {
+  en: ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'],
+  ar: ['يناير', 'فبراير', 'مارس', 'أبريل', 'مايو', 'يونيو', 'يوليو', 'أغسطس', 'سبتمبر', 'أكتوبر', 'نوفمبر', 'ديسمبر']
+};
+const WEEKDAYS = {
+  en: ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+  ar: ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت']
+};
+
+function pad2(n) { return (n < 10 ? '0' : '') + n; }
+
+// Locale-independent date formatting: never leaks the OS AM/PM markers.
+function parseDay(dateStr) {
+  const d = new Date(String(dateStr) + 'T00:00:00');
+  return isNaN(d.getTime()) ? null : d;
+}
+function fmtDateLong(dateStr) {
+  const d = parseDay(dateStr);
+  if (!d) return String(dateStr || '');
+  const sep = LANG === 'ar' ? '، ' : ', ';
+  return WEEKDAYS[LANG][d.getDay()] + sep + d.getDate() + ' ' + MONTHS[LANG][d.getMonth()] + ' ' + d.getFullYear();
+}
+const MONTH_MAP_AR = {
+  Jan: 'يناير', Feb: 'فبراير', Mar: 'مارس', Apr: 'أبريل', May: 'مايو', Jun: 'يونيو',
+  Jul: 'يوليو', Aug: 'أغسطس', Sep: 'سبتمبر', Oct: 'أكتوبر', Nov: 'نوفمبر', Dec: 'ديسمبر'
+};
+const WEEKDAY_MAP_AR = {
+  Sun: 'الأحد', Mon: 'الإثنين', Tue: 'الثلاثاء', Wed: 'الأربعاء',
+  Thu: 'الخميس', Fri: 'الجمعة', Sat: 'السبت'
+};
+// Server date strings arrive as "24 Nov"; translate them in Arabic mode.
+function localizeDateText(value) {
+  let out = String(value == null ? '' : value);
+  if (LANG !== 'ar') return out;
+  out = out.replace(/\b(Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\b/g, m => MONTH_MAP_AR[m] || m);
+  out = out.replace(/\b(Sun|Mon|Tue|Wed|Thu|Fri|Sat)\b/g, m => WEEKDAY_MAP_AR[m] || m);
+  return out;
+}
+
+function fmtDateShort(dateStr) {
+  const d = parseDay(dateStr);
+  if (!d) return String(dateStr || '');
+  return d.getDate() + ' ' + MONTHS[LANG][d.getMonth()];
+}
+// Convert a decimal hour value (2.15) into a "2h 09m" style string.
+function hoursToHM(value) {
+  const total = Math.round((Number(value) || 0) * 60);
+  return Math.floor(total / 60) + 'h ' + pad2(total % 60) + 'm';
+}
+function fmtDateTime(value) {
+  const d = (value instanceof Date) ? value : new Date(value);
+  if (!d || isNaN(d.getTime())) return '';
+  return d.getDate() + ' ' + MONTHS[LANG][d.getMonth()] + ' ' + d.getFullYear() +
+    ' · ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+}
+// Server durations arrive as "2h 09m"; only the units are localised, and the
+// Arabic form is wrapped in Unicode isolates so bidi never scrambles it.
+function fmtDur(value) {
+  if (value === null || value === undefined || value === '') return '0h 00m';
+  const s = String(value);
+  const m = s.match(/(\d+)\s*h\s*(\d+)\s*m/);
+  if (LANG !== 'ar') return m ? (m[1] + 'h ' + m[2] + 'm') : s;
+  if (m) return '\u2066' + m[1] + ' ' + t('unit.hShort') + ' ' + m[2] + ' ' + t('unit.mShort') + '\u2069';
+  const m2 = s.match(/(\d+)\s*min/);
+  if (m2) return '\u2066' + m2[1] + ' ' + t('unit.min') + '\u2069';
+  return s;
+}
+
+/* =====================================================================
+   2. Data state
+   ===================================================================== */
+let DAYS = ROOT_DATA.days || {};
+let ACTIVE_DATE = ROOT_DATA.selected_date || ROOT_DATA.date_str;
+let CURRENT_DATA = DAYS[ACTIVE_DATE] || ROOT_DATA;
+let ACTIVE_VIEW = 'summary';
+let ACTIVE_PERIOD = 'week';
+let currentLogFilter = 'all';
+let OFFICIAL_LAST = null;
+let PREVIOUS_DATE = null;
+let OFFICIAL_RESULT_VERSION = null;
+
+function getEmptyDay(dateStr) {
+  const d = parseDay(dateStr);
+  return {
+    date_str: dateStr,
+    date_display: fmtDateLong(dateStr),
+    day_name: d ? WEEKDAYS[LANG][d.getDay()] : '',
+    has_activity: false,
+    worked_hours: 0.0,
+    worked_formatted: '0h 00m',
+    overtime_hours: 0.0,
+    overtime_formatted: '0h 00m',
+    meeting_hours: 0.0,
+    meeting_formatted: '0h 00m',
+    break_hours: 0.0,
+    break_formatted: '0h 00m',
+    first_activity: '—',
+    last_activity: '—',
+    total_events: 0,
+    app_usage: [],
+    app_colors: {},
+    hourly: Array.from({ length: 24 }, (_, i) => ({
+      hour: i,
+      label: pad2(i) + ':00',
+      worked_min: 0, meeting_min: 0, overtime_min: 0, break_min: 0, total_active_min: 0
+    })),
+    status_blocks: [],
+    app_blocks: [],
+    timeline_window: null,
+    history_14: ROOT_DATA.history_14 || [],
+    sessions: [],
+    activity_log: [],
+    projects: [],
+    config: ROOT_DATA.config || {}
+  };
+}
+
+function hasData(day) {
+  if (!day) return false;
+  if (Number(day.worked_hours || 0) > 0 || Number(day.overtime_hours || 0) > 0) return true;
+  if ((day.app_usage || []).length > 0) return true;
+  if ((day.status_blocks || []).length > 0) return true;
+  if ((day.activity_log || []).length > 0) return true;
+  if ((day.sessions || []).length > 0) return true;
+  return false;
+}
+
+/* =====================================================================
+   3. Small UI helpers
+   ===================================================================== */
+function esc(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+const tooltip = document.getElementById('timeline-tooltip');
+function showTooltip(e, text) {
+  tooltip.innerHTML = text;
+  tooltip.style.display = 'block';
+  const x = Math.min(e.clientX + 14, window.innerWidth - 330);
+  const y = Math.min(e.clientY + 14, window.innerHeight - 120);
+  tooltip.style.left = x + 'px';
+  tooltip.style.top = y + 'px';
+}
+function hideTooltip() { tooltip.style.display = 'none'; }
+
+// Re-rendering a day changes the page height (a day with no data collapses the
+// tables), which made the browser jump the scroll position - it looked like
+// "picking a day throws me back up to the 14-day trend". Keep the viewport
+// glued to the card the user is looking at.
+function withScrollAnchor(fn) {
+  const before = window.scrollY;
+  fn();
+  // Restore the exact offset: a day with no data collapses the tables, and the
+  // browser otherwise dumps the user somewhere else (it felt like "picking a
+  // day throws me back up to the 14-day trend").
+  if (Math.abs(window.scrollY - before) > 1) window.scrollTo(0, before);
+}
+
+// Keep the selected day visible when the 14-day strip has to scroll.
+function revealActiveDayColumn() {
+  const strip = document.getElementById('history-bars-container');
+  if (!strip) return;
+  const active = strip.querySelector('.history-col.active-day');
+  if (!active || strip.scrollWidth <= strip.clientWidth + 1) return;
+  const target = active.offsetLeft - (strip.clientWidth - active.offsetWidth) / 2;
+  strip.scrollLeft = Math.max(0, target);
+}
+
+function toast(message, actionLabel, actionFn, key) {
+  const wrap = document.getElementById('toast-wrap');
+  if (!wrap) return;
+  // A day-change toast replaces the previous one instead of stacking up.
+  if (key) wrap.querySelectorAll('[data-toast-key="' + key + '"]').forEach(node => node.remove());
+  const el = document.createElement('div');
+  el.className = 'toast';
+  if (key) el.setAttribute('data-toast-key', key);
+  const span = document.createElement('span');
+  span.textContent = message;
+  el.appendChild(span);
+  if (actionLabel && actionFn) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.textContent = actionLabel;
+    btn.addEventListener('click', () => { actionFn(); el.remove(); });
+    el.appendChild(btn);
+  }
+  wrap.appendChild(el);
+  setTimeout(() => { el.style.opacity = '0'; setTimeout(() => el.remove(), 250); }, 7000);
+}
+
+/* =====================================================================
+   4. Localisation application
+   ===================================================================== */
+function applyStaticI18n() {
+  document.querySelectorAll('[data-i18n]').forEach(el => {
+    const key = el.getAttribute('data-i18n');
+    const val = t(key);
+    if (val !== key) el.textContent = val;
+  });
+  document.querySelectorAll('[data-i18n-title]').forEach(el => {
+    const val = t(el.getAttribute('data-i18n-title'));
+    if (val) el.title = val;
+  });
+  document.querySelectorAll('[data-lang-btn]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-lang-btn') === LANG);
+  });
+}
+
+function currentTheme() {
+  return document.documentElement.getAttribute('data-theme') || 'light';
+}
+
+function syncThemeButtons() {
+  const cur = currentTheme();
+  document.querySelectorAll('[data-theme-btn]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-theme-btn') === cur);
+  });
+}
+
+function setTheme(theme) {
+  const next = (theme === 'dark' || theme === 'warm') ? theme : 'light';
+  document.documentElement.setAttribute('data-theme', next);
+  try { localStorage.setItem('tt_theme', next); } catch (e) {}
+  hideTooltip();
+  syncThemeButtons();
+}
+
+function setLang(lang) {
+  LANG = (lang === 'ar') ? 'ar' : 'en';
+  try { localStorage.setItem('tt_lang', LANG); } catch (e) {}
+  document.documentElement.setAttribute('lang', LANG);
+  document.documentElement.setAttribute('dir', LANG === 'ar' ? 'rtl' : 'ltr');
+  hideTooltip();
+  applyStaticI18n();
+  initDateControls();
+  withScrollAnchor(renderSelectedDay);
+  renderComparison();
+  updateServerStatusBanner(ROOT_DATA);
+  if (ACTIVE_VIEW === 'official' && OFFICIAL_LAST) renderOfficial(OFFICIAL_LAST);
+}
+
+/* =====================================================================
+   5. Views
+   ===================================================================== */
+function switchView(viewName) {
+  ACTIVE_VIEW = viewName;
+  const views = {
+    summary: document.getElementById('view-summary'),
+    timeline: document.getElementById('view-timeline'),
+    official: document.getElementById('view-official')
+  };
+  const tabs = {
+    summary: document.getElementById('tab-summary-btn'),
+    timeline: document.getElementById('tab-timeline-btn'),
+    official: document.getElementById('tab-official-btn')
+  };
+  Object.keys(views).forEach(key => {
+    if (views[key]) views[key].style.display = (key === viewName) ? 'block' : 'none';
+    if (tabs[key]) tabs[key].classList.toggle('active', key === viewName);
+  });
+  // The official tab carries its own KPIs, so hide the summary blocks there to
+  // avoid showing two different sets of "official" numbers at once.
+  const summaryOnly = viewName !== 'official';
+  ['kpi-section', 'trend-card'].forEach(id => {
+    const el = document.getElementById(id);
+    if (el) el.style.display = summaryOnly ? '' : 'none';
+  });
+  if (viewName === 'official') fetchOfficialDashboardData(true);
+}
+
+/* =====================================================================
+   6. 14-day trend
+   ===================================================================== */
+const TREND_SPAN = 14;
+const TREND_AFTER = 6;
+
+function addDays(base, offset) {
+  const d = new Date(base.getTime());
+  d.setDate(d.getDate() + offset);
+  return d;
+}
+
+// 14 days centred on the selected day (never running past today, so "today"
+// still ends the strip when it is the selected day).
+function buildTrendWindow() {
+  const sel = parseDay(ACTIVE_DATE) || new Date();
+  const today = parseDay(localDateStr(new Date())) || new Date();
+  let end = addDays(sel, TREND_AFTER);
+  if (end > today) end = today;
+  let start = addDays(end, -(TREND_SPAN - 1));
+  // A selection outside the clamped window (a future date, or one older than
+  // the 14-day clamp) is re-centred so the chosen day is always visible.
+  if (sel < start || sel > end) {
+    start = addDays(sel, -TREND_AFTER);
+    end = addDays(sel, TREND_SPAN - 1 - TREND_AFTER);
+  }
+  const out = [];
+  for (let i = 0; i < TREND_SPAN; i += 1) out.push(localDateStr(addDays(start, i)));
+  return out;
+}
+
+// Totals per day: the server's 14-day history plus every day payload we have.
+function trendTotals() {
+  const map = {};
+  (ROOT_DATA.history_14 || []).forEach(row => {
+    if (row && row.date) {
+      map[row.date] = {
+        worked: Number(row.worked_hours) || 0,
+        overtime: Number(row.overtime_hours) || 0
+      };
+    }
+  });
+  Object.keys(DAYS || {}).forEach(key => {
+    const day = DAYS[key];
+    if (!day) return;
+    map[key] = {
+      worked: Number(day.worked_hours) || 0,
+      overtime: Number(day.overtime_hours) || 0
+    };
+  });
+  return map;
+}
+
+function renderHistory() {
+  const container = document.getElementById('history-bars-container');
+  if (!container) return;
+  container.innerHTML = '';
+
+  const windowDates = buildTrendWindow();
+  const totals = trendTotals();
+  const rangeEl = document.getElementById('trend-range');
+  if (rangeEl && windowDates.length) {
+    rangeEl.textContent = fmtDateShort(windowDates[0]) + ' – ' + fmtDateShort(windowDates[windowDates.length - 1]);
+  }
+
+  const maxHours = Math.max(8.0, ...windowDates.map(key => {
+    const rec = totals[key];
+    return rec ? rec.worked + rec.overtime : 0;
+  }));
+
+  windowDates.forEach(key => {
+    const rec = totals[key];
+    const known = Boolean(rec);
+    const workedH = rec ? rec.worked : 0;
+    const otH = rec ? rec.overtime : 0;
+    const totalH = workedH + otH;
+    const isSelected = (key === ACTIVE_DATE);
+    const isEmpty = totalH <= 0;
+
+    const col = document.createElement('div');
+    col.className = 'history-col'
+      + (isSelected ? ' active-day' : '')
+      + (isEmpty ? ' is-empty' : '')
+      + (known ? '' : ' is-unknown');
+    col.setAttribute('role', 'button');
+    col.setAttribute('tabindex', '0');
+    col.title = t('tip.clickDay', { date: fmtDateLong(key) });
+
+    const track = document.createElement('div');
+    track.className = 'bar-track';
+
+    const workedPct = Math.min(100, Math.round((workedH / maxHours) * 100));
+    const otPct = Math.min(100 - workedPct, Math.round((otH / maxHours) * 100));
+
+    const barWorked = document.createElement('div');
+    barWorked.className = 'bar-fill';
+    barWorked.style.height = (isEmpty ? 6 : Math.max(7, workedPct)) + '%';
+    track.appendChild(barWorked);
+
+    if (otPct > 0) {
+      const barOt = document.createElement('div');
+      barOt.className = 'bar-ot';
+      barOt.style.height = otPct + '%';
+      track.appendChild(barOt);
+    }
+
+    const label = document.createElement('div');
+    label.className = 'day-label';
+    const dt = parseDay(key);
+    label.textContent = dt ? WEEKDAYS[LANG][dt.getDay()] : '';
+    const num = document.createElement('div');
+    num.className = 'day-num';
+    num.textContent = dt ? String(dt.getDate()) : '';
+
+    col.appendChild(track);
+    col.appendChild(label);
+    col.appendChild(num);
+
+    const open = () => selectDay(key);
+    col.addEventListener('click', open);
+    col.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+    });
+    col.addEventListener('mouseenter', e => {
+      const detail = known
+        ? esc(t('tip.worked')) + ': ' + esc(fmtDur(hoursToHM(workedH))) + '<br>' +
+          esc(t('tip.overtime')) + ': ' + esc(fmtDur(hoursToHM(otH))) + '<br>' +
+          '<span style="color:var(--accent);font-size:11px">👉 ' +
+          esc(t('tip.clickDay', { date: '' })).replace(/\s+$/, '') + '</span>'
+        : '<span style="color:var(--text-faint)">' + esc(t('trend.unknown')) + '</span>';
+      showTooltip(e, '<strong>' + esc(fmtDateLong(key)) + '</strong><br>' + detail);
+    });
+    col.addEventListener('mouseleave', hideTooltip);
+
+    container.appendChild(col);
+  });
+
+  revealActiveDayColumn();
+}
+
+/* =====================================================================
+   7. Applications / hourly / projects
+   ===================================================================== */
+function renderApps() {
+  const container = document.getElementById('apps-container');
+  if (!container) return;
+  container.innerHTML = '';
+  const appUsage = CURRENT_DATA.app_usage || [];
+  const appColors = CURRENT_DATA.app_colors || {};
+
+  if (!appUsage.length) {
+    container.innerHTML = '<div class="empty-note">' + esc(t('empty.apps', { date: fmtDateLong(ACTIVE_DATE) })) + '</div>';
+    return;
+  }
+
+  appUsage.slice(0, 8).forEach(item => {
+    const color = appColors[item.app_name] || '#38bdf8';
+    const div = document.createElement('div');
+    div.className = 'app-item';
+    div.innerHTML =
+      '<div class="app-header">' +
+        '<span class="app-name"><span class="app-dot" style="background:' + esc(color) + '"></span>' + esc(item.app_name) + '</span>' +
+        '<span>' + esc(fmtDur(item.formatted)) + ' · ' + esc(item.percentage) + '%</span>' +
+      '</div>' +
+      '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(item.percentage) || 0) + '%;background:' + esc(color) + '"></div></div>';
+    container.appendChild(div);
+  });
+}
+
+function renderHourly() {
+  const container = document.getElementById('hourly-container');
+  if (!container) return;
+  container.innerHTML = '';
+  const hourly = CURRENT_DATA.hourly || [];
+  if (!hourly.length) {
+    container.innerHTML = '<div class="empty-note">' + esc(t('empty.hourly')) + '</div>';
+    return;
+  }
+
+  hourly.forEach(h => {
+    const col = document.createElement('div');
+    col.className = 'hour-col';
+    const worked = Number(h.worked_min) || 0;
+    const meeting = Number(h.meeting_min) || 0;
+    const ot = Number(h.overtime_min) || 0;
+    const brk = Number(h.break_min) || 0;
+    const totalMin = Math.min(60, worked + ot + meeting + brk);
+    const heightPct = Math.round((totalMin / 60) * 100);
+
+    const seg = (cls, val) => val > 0
+      ? '<div class="' + cls + '" style="height:' + Math.round((val / Math.max(1, totalMin)) * 100) + '%"></div>'
+      : '';
+
+    col.innerHTML =
+      '<div class="hour-stack" style="height:' + Math.max(2, heightPct) + '%">' +
+        seg('segment-work', worked) + seg('segment-meeting', meeting) +
+        seg('segment-ot', ot) + seg('segment-break', brk) +
+      '</div>' +
+      '<div class="hour-label">' + (h.hour % 3 === 0 ? esc(h.label) : '') + '</div>';
+
+    col.addEventListener('mouseenter', e => {
+      showTooltip(e,
+        '<strong>' + esc(t('tip.hour')) + ' ' + esc(h.label) + '</strong><br>' +
+        esc(t('tip.worked')) + ': ' + worked + ' ' + esc(t('unit.min')) + '<br>' +
+        esc(t('tip.meeting')) + ': ' + meeting + ' ' + esc(t('unit.min')) + '<br>' +
+        esc(t('tip.overtime')) + ': ' + ot + ' ' + esc(t('unit.min')) + '<br>' +
+        esc(t('tip.break')) + ': ' + brk + ' ' + esc(t('unit.min'))
+      );
+    });
+    col.addEventListener('mouseleave', hideTooltip);
+    container.appendChild(col);
+  });
+}
+
+function renderProjects() {
+  const container = document.getElementById('projects-container');
+  if (!container) return;
+  const rows = (CURRENT_DATA && CURRENT_DATA.projects) ? CURRENT_DATA.projects : [];
+  if (!rows.length) {
+    container.innerHTML = '<div class="empty-note">' + esc(t('empty.projects')) + '</div>';
+    return;
+  }
+  container.innerHTML = rows.map(row =>
+    '<div class="app-item">' +
+      '<div class="app-header">' +
+        '<span class="app-name">' + esc(row.name) + '</span>' +
+        '<span>' + esc(fmtDur(row.worked_formatted)) + ' · ' + esc(row.percentage) + '%</span>' +
+      '</div>' +
+      '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(row.percentage) || 0) + '%;background:var(--project)"></div></div>' +
+    '</div>'
+  ).join('');
+}
+
+/* =====================================================================
+   8. Sessions table
+   ===================================================================== */
+function setLogFilter(filterType) {
+  currentLogFilter = filterType;
+  document.querySelectorAll('[data-filter]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-filter') === filterType);
+  });
+  renderSessions();
+}
+
+function renderSessions() {
+  const tbody = document.getElementById('sessions-tbody');
+  if (!tbody) return;
+  tbody.innerHTML = '';
+
+  const fullList = (CURRENT_DATA.activity_log && CURRENT_DATA.activity_log.length > 0)
+    ? CURRENT_DATA.activity_log
+    : (CURRENT_DATA.sessions || []);
+
+  let filtered = fullList;
+  if (currentLogFilter !== 'all') {
+    filtered = fullList.filter(item => {
+      const cat = String(item.category || item.type || '').toLowerCase();
+      return cat.indexOf(currentLogFilter) !== -1;
+    });
+  }
+
+  const countEl = document.getElementById('log-count');
+  if (countEl) countEl.textContent = t('card.sessions.count', { n: filtered.length });
+
+  if (!filtered.length) {
+    tbody.innerHTML = '<tr><td colspan="7"><div class="empty-note">' +
+      esc(t('empty.sessions', { date: fmtDateLong(ACTIVE_DATE) })) + '</div></td></tr>';
+    return;
+  }
+
+  filtered.forEach(s => {
+    const cat = String(s.category || s.type || 'work').toLowerCase().replace(/[^a-z-]/g, '');
+    const durDisplay = s.duration_formatted ? fmtDur(s.duration_formatted) : (s.duration_min + ' ' + t('unit.min'));
+    const badgeKey = 'badge.' + cat;
+    const badgeText = I18N[LANG][badgeKey] ? t(badgeKey) : (s.type || '');
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      '<td><span class="badge badge-' + esc(cat) + '">' + esc(badgeText) + '</span></td>' +
+      '<td><strong>' + esc(s.source) + '</strong></td>' +
+      '<td>' + esc(s.start) + '</td>' +
+      '<td>' + esc(s.end) + '</td>' +
+      '<td>' + esc(durDisplay) + '</td>' +
+      '<td>' + (esc(s.note) || '—') + '</td>' +
+      '<td>' + (esc(s.reason) || '—') + '</td>';
+    tbody.appendChild(tr);
+  });
+}
+
+/* =====================================================================
+   9. Timeline
+   ===================================================================== */
+// Server block labels are English ("Work", "Break"); translate by type.
+const BLOCK_LABEL_KEYS = {
+  work: 'tip.worked', meeting: 'tip.meeting', overtime: 'tip.overtime',
+  break: 'tip.break', inactive: 'tip.inactive', idle: 'tip.inactive'
+};
+function blockLabel(b) {
+  const key = BLOCK_LABEL_KEYS[String(b.type || '').toLowerCase()];
+  if (key) return t(key);
+  return b.label || '';
+}
+
+function renderTimeline() {
+  const ruler = document.getElementById('ruler-container');
+  const win = CURRENT_DATA.timeline_window || {};
+  const title = document.getElementById('timeline-title');
+  if (title) {
+    title.textContent = win.start_label
+      ? t('timeline.range', { start: win.start_label, end: win.end_label })
+      : t('timeline.title');
+  }
+
+  if (ruler) {
+    ruler.innerHTML = '';
+    const startTs = Number(win.start_ts || 0);
+    const endTs = Number(win.end_ts || 0);
+    if (startTs && endTs && endTs > startTs) {
+      const spanH = (endTs - startTs) / 3600000;
+      const stepH = spanH <= 8 ? 1 : (spanH <= 14 ? 2 : 3);
+      const first = new Date(startTs * 1000);
+      first.setMinutes(0, 0, 0);
+      // Start the ruler on the first full hour inside the window so a tick is
+      // never drawn before the window start with a misleading label.
+      if (Math.round(first.getTime() / 1000) < startTs) first.setHours(first.getHours() + 1);
+      let time = first.getTime();
+      let lastPct = -100;
+      for (; time / 1000 <= endTs; time += stepH * 3600000) {
+        const sec = Math.max(startTs, Math.round(time / 1000));
+        const pct = ((sec - startTs) / (endTs - startTs)) * 100;
+        // Skip labels that would collide with the previous tick.
+        if (pct - lastPct < 5) continue;
+        lastPct = pct;
+        const d = document.createElement('div');
+        d.className = 'timeline-ruler-hour';
+        d.style.left = Math.min(99, pct) + '%';
+        if (pct > 90) d.style.transform = 'translateX(-100%)';
+        d.textContent = pad2(new Date(time).getHours()) + ':00';
+        ruler.appendChild(d);
+      }
+      const last = document.createElement('div');
+      last.className = 'timeline-ruler-hour';
+      last.style.left = '100%';
+      last.style.transform = 'translateX(-100%)';
+      last.textContent = win.end_label || '';
+      // Only draw the closing label when it will not collide with the last tick.
+      if (win.end_label && 100 - lastPct > 6) ruler.appendChild(last);
+    } else {
+      for (let i = 0; i <= 24; i += 2) {
+        const d = document.createElement('div');
+        d.className = 'timeline-ruler-hour';
+        d.style.left = (i / 24) * 100 + '%';
+        if (i === 24) d.style.transform = 'translateX(-100%)';
+        d.textContent = pad2(i) + ':00';
+        ruler.appendChild(d);
+      }
+    }
+  }
+
+  const statusTrack = document.getElementById('track-status');
+  if (statusTrack) {
+    statusTrack.innerHTML = '';
+    const blocks = CURRENT_DATA.status_blocks || [];
+    if (!blocks.length) {
+      statusTrack.innerHTML = '<div class="empty-note">' + esc(t('empty.timeline')) + '</div>';
+    } else {
+      blocks.forEach(b => {
+        const el = document.createElement('div');
+        el.className = 'timeline-block block-' + esc(b.type);
+        el.style.left = b.start_pct + '%';
+        el.style.width = b.width_pct + '%';
+        el.textContent = b.width_pct > 3.0 ? blockLabel(b) : '';
+        el.addEventListener('mouseenter', e => {
+          showTooltip(e,
+            '<strong>' + esc(blockLabel(b)) + '</strong><br>' +
+            esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
+            esc(t('tip.duration')) + ': ' + Math.round(Number(b.duration_sec || 0) / 60) + ' ' + esc(t('unit.min')) +
+            (b.note ? '<br>' + esc(t('tip.note')) + ': ' + esc(b.note) : '') +
+            (b.reason ? '<br>' + esc(t('tip.reason')) + ': ' + esc(b.reason) : '')
+          );
+        });
+        el.addEventListener('mouseleave', hideTooltip);
+        statusTrack.appendChild(el);
+      });
+    }
+  }
+
+  const appsTrack = document.getElementById('track-apps');
+  if (appsTrack) {
+    appsTrack.innerHTML = '';
+    const appBlocks = CURRENT_DATA.app_blocks || [];
+    if (!appBlocks.length) {
+      appsTrack.innerHTML = '<div class="empty-note">' + esc(t('empty.appsTimeline')) + '</div>';
+    } else {
+      appBlocks.forEach(b => {
+        const el = document.createElement('div');
+        el.className = 'timeline-block';
+        el.style.left = b.start_pct + '%';
+        el.style.width = b.width_pct + '%';
+        el.style.background = b.color;
+        el.style.color = '#0b1424';
+        el.textContent = b.width_pct > 3.5 ? (b.app || '') : '';
+        el.addEventListener('mouseenter', e => {
+          showTooltip(e,
+            '<strong>' + esc(b.app) + '</strong><br>' +
+            esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
+            esc(t('tip.duration')) + ': ' + Math.round(Number(b.duration_sec || 0) / 60) + ' ' + esc(t('unit.min'))
+          );
+        });
+        el.addEventListener('mouseleave', hideTooltip);
+        appsTrack.appendChild(el);
+      });
+    }
+  }
+}
+
+/* =====================================================================
+   10. Day navigation
+   ===================================================================== */
+function initDateControls() {
+  const picker = document.getElementById('date-picker-input');
+  const dropdown = document.getElementById('date-dropdown');
+  if (!picker || !dropdown) return;
+
+  picker.value = ACTIVE_DATE;
+  dropdown.innerHTML = '';
+
+  const dates = (ROOT_DATA.available_dates && ROOT_DATA.available_dates.length > 0)
+    ? [...ROOT_DATA.available_dates]
+    : Object.keys(DAYS).sort().reverse();
+
+  if (dates.indexOf(ACTIVE_DATE) === -1) dates.unshift(ACTIVE_DATE);
+
+  const todayStr = localDateStr(new Date());
+
+  dates.forEach(dStr => {
+    const opt = document.createElement('option');
+    opt.value = dStr;
+    let label = dStr;
+    const dd = parseDay(dStr);
+    if (dStr === todayStr) {
+      label += ' — ' + t('day.today');
+    } else if (dd) {
+      label += ' — ' + WEEKDAYS[LANG][dd.getDay()];
+    } else if (DAYS[dStr] && DAYS[dStr].day_name) {
+      label += ' — ' + DAYS[dStr].day_name;
+    }
+    if (!hasData(DAYS[dStr])) label += ' ' + t('empty.marker');
+    opt.textContent = label;
+    dropdown.appendChild(opt);
+  });
+
+  dropdown.value = ACTIVE_DATE;
+}
+
+function updateEmptyDayBanner() {
+  const banner = document.getElementById('empty-day-banner');
+  const text = document.getElementById('empty-day-text');
+  const jump = document.getElementById('empty-day-jump');
+  if (!banner) return;
+
+  if (hasData(CURRENT_DATA)) {
+    banner.classList.remove('show');
+    return;
+  }
+
+  banner.classList.add('show');
+  if (text) text.textContent = t('empty.noDayData', { date: fmtDateLong(ACTIVE_DATE) });
+
+  const candidates = (ROOT_DATA.history_14 || [])
+    .filter(d => (Number(d.worked_hours) || 0) + (Number(d.overtime_hours) || 0) > 0)
+    .map(d => d.date)
+    .sort();
+  const latest = candidates.length ? candidates[candidates.length - 1] : null;
+
+  if (jump) {
+    if (latest && latest !== ACTIVE_DATE) {
+      jump.style.display = 'inline-flex';
+      jump.textContent = t('empty.open', { date: fmtDateShort(latest) });
+      jump.onclick = () => selectDay(latest);
+    } else {
+      jump.style.display = 'none';
+    }
+  }
+}
+
+function updateWorkedKpiSub() {
+  const sub = document.getElementById('kpi-sub-worked');
+  const bar = document.getElementById('kpi-worked-progress');
+  const targetH = Number(CURRENT_DATA.target_hours || 0);
+  const pct = CURRENT_DATA.progress_pct;
+  if (sub) {
+    if (targetH > 0 && pct !== undefined && pct !== null) {
+      sub.textContent = t('kpi.target', {
+        target: targetH,
+        pct: pct,
+        remaining: fmtDur(CURRENT_DATA.remaining_formatted || '0h 00m')
+      });
+    } else {
+      sub.textContent = t('kpi.worked.sub');
+    }
+  }
+  if (bar) {
+    const width = (targetH > 0 && pct !== undefined && pct !== null)
+      ? Math.max(0, Math.min(100, Number(pct) || 0))
+      : 0;
+    bar.style.width = width + '%';
+  }
+}
+
+function renderSelectedDay() {
+  const picker = document.getElementById('date-picker-input');
+  if (picker) picker.value = ACTIVE_DATE;
+
+  const dropdown = document.getElementById('date-dropdown');
+  if (dropdown) {
+    if (![...dropdown.options].some(o => o.value === ACTIVE_DATE)) {
+      const opt = document.createElement('option');
+      opt.value = ACTIVE_DATE;
+      opt.textContent = ACTIVE_DATE;
+      dropdown.prepend(opt);
+    }
+    dropdown.value = ACTIVE_DATE;
+  }
+
+  const dateDisp = document.getElementById('date-display');
+  if (dateDisp) dateDisp.textContent = fmtDateLong(ACTIVE_DATE);
+
+  const hoursChip = document.getElementById('date-display-hours');
+  if (hoursChip) hoursChip.textContent = fmtDur(CURRENT_DATA.worked_formatted);
+
+  const setText = (id, value) => {
+    const el = document.getElementById(id);
+    if (el) el.textContent = value;
+  };
+  setText('kpi-val-worked', fmtDur(CURRENT_DATA.worked_formatted));
+  setText('kpi-val-ot', fmtDur(CURRENT_DATA.overtime_formatted));
+  setText('kpi-val-meeting', fmtDur(CURRENT_DATA.meeting_formatted));
+  setText('kpi-val-break', fmtDur(CURRENT_DATA.break_formatted));
+  updateWorkedKpiSub();
+
+  const appsCount = document.getElementById('apps-active-count');
+  if (appsCount) appsCount.textContent = t('card.apps.count', { n: (CURRENT_DATA.app_usage || []).length });
+
+  renderHistory();
+  renderApps();
+  renderHourly();
+  renderSessions();
+  renderTimeline();
+  renderProjects();
+  updateEmptyDayBanner();
+}
+
+function selectDay(dateStr, opts) {
+  if (!dateStr || dateStr === ACTIVE_DATE) {
+    if (dateStr && opts && opts.notifySame) {
+      toast(t('toast.switched', { date: fmtDateLong(dateStr) }));
+    }
+    return;
+  }
+  const previous = ACTIVE_DATE;
+  PREVIOUS_DATE = previous;
+  ACTIVE_DATE = dateStr;
+  const known = Boolean(DAYS[dateStr]);
+  CURRENT_DATA = DAYS[dateStr] || getEmptyDay(dateStr);
+
+  withScrollAnchor(renderSelectedDay);
+  updateServerStatusBanner(Object.assign({}, ROOT_DATA, {
+    is_final: CURRENT_DATA.isFinal !== undefined ? CURRENT_DATA.isFinal : ROOT_DATA.is_final,
+    final_at_utc: CURRENT_DATA.finalAtUtc !== undefined ? CURRENT_DATA.finalAtUtc : ROOT_DATA.final_at_utc,
+    result_version: CURRENT_DATA.resultVersion !== undefined ? CURRENT_DATA.resultVersion : ROOT_DATA.result_version
+  }));
+
+  // Always tell the user which day is on screen, with a one-click undo so an
+  // accidental click on the trend strip can never look like lost data.
+  const label = fmtDateLong(dateStr);
+  const message = hasData(CURRENT_DATA)
+    ? t('toast.switched', { date: label })
+    : t('toast.noData', { date: label });
+  toast(message, t('action.undo'), () => selectDay(previous), 'day');
+
+  if (!known && (SERVER_PORT || location.port)) {
+    fetchLiveDashboardData(false);
+  }
+}
+
+function onDateInputChange(val) { if (val) selectDay(val); }
+function onDateDropdownChange(val) { if (val) selectDay(val); }
+
+function stepDay(offset) {
+  const cur = parseDay(ACTIVE_DATE);
+  if (!cur) return;
+  cur.setDate(cur.getDate() + offset);
+  selectDay(localDateStr(cur));
+}
+
+function selectToday() { selectDay(localDateStr(new Date())); }
+
+/* =====================================================================
+   11. Server status banner + finality badge
+   ===================================================================== */
+function updateServerStatusBanner(rootData) {
+  const banner = document.getElementById('server-status-banner');
+  const badge = document.getElementById('live-status-badge');
+  const finalityBadge = document.getElementById('result-finality-badge');
+  const status = (rootData && rootData.status) || 'ok';
+  const errMsg = (rootData && rootData.error_message) || '';
+  const fetchedAt = (rootData && rootData.fetched_at_utc) ? fmtDateTime(rootData.fetched_at_utc) : '';
+
+  if (banner) {
+    if (status === 'stale') {
+      banner.className = 'banner banner-warn show';
+      banner.textContent = t('status.staleBanner', {
+        when: fetchedAt ? t('status.from', { when: fetchedAt }) : '',
+        err: errMsg || t('status.serverUnavailable')
+      });
+    } else if (status === 'unavailable' || status === 'unauthenticated') {
+      banner.className = 'banner banner-danger show';
+      banner.textContent = t('status.downBanner', { err: errMsg || t('status.signIn') });
+    } else {
+      banner.className = 'banner';
+      banner.textContent = '';
+    }
+  }
+
+  if (badge) {
+    badge.className = 'pill ' + (status === 'ok' ? 'pill-ok' : (status === 'stale' ? 'pill-warn' : 'pill-down'));
+    if (status === 'ok') {
+      badge.textContent = fetchedAt ? t('status.ok', { when: fetchedAt }) : t('status.okNoTime');
+    } else if (status === 'stale') {
+      badge.textContent = fetchedAt ? t('status.stale', { when: fetchedAt }) : t('status.staleNoTime');
+    } else {
+      badge.textContent = t('status.down');
+    }
+  }
+
+  if (finalityBadge) {
+    const isFinal = rootData && (rootData.is_final !== undefined ? rootData.is_final : null);
+    const resultVersion = rootData && (rootData.result_version !== undefined ? rootData.result_version : null);
+    const isStale = status === 'stale';
+    const verLabel = (resultVersion !== null && resultVersion !== undefined) ? ' v' + resultVersion : '';
+
+    if (status !== "ok" && status !== "stale") {
+      finalityBadge.style.display = 'none';
+    } else if (isStale) {
+      if (isFinal !== null) {
+        finalityBadge.className = 'pill pill-warn';
+        finalityBadge.textContent = t('final.stale', { state: isFinal ? t('official.finalized') : t('final.live') }) + verLabel;
+        finalityBadge.style.display = 'inline-flex';
+        finalityBadge.title = t('final.titleStale');
+      } else {
+        finalityBadge.style.display = 'none';
+      }
+    } else if (isFinal === true) {
+      finalityBadge.className = 'pill pill-ok';
+      finalityBadge.textContent = t('final.final') + verLabel;
+      finalityBadge.style.display = 'inline-flex';
+      finalityBadge.title = rootData.final_at_utc
+        ? t('official.finalizedAt', { when: fmtDateTime(rootData.final_at_utc) })
+        : t('final.titleFinal');
+    } else if (isFinal === false) {
+      finalityBadge.className = 'pill pill-live';
+      finalityBadge.textContent = t('final.live') + verLabel;
+      finalityBadge.style.display = 'inline-flex';
+      finalityBadge.title = t('final.titleLive');
+    } else {
+      finalityBadge.style.display = 'none';
+    }
+  }
+}
+
+/* =====================================================================
+   12. Period comparison
+   ===================================================================== */
+function formatDelta(value) {
+  if (value === null || value === undefined) {
+    return '<span class="delta-flat">—</span>';
+  }
+  const cls = value > 0 ? 'delta-up' : (value < 0 ? 'delta-down' : 'delta-flat');
+  const sign = value > 0 ? '+' : '';
+  return '<span class="' + cls + '">' + sign + esc(value) + '%</span>';
+}
+
+function setPeriod(kind) {
+  ACTIVE_PERIOD = kind;
+  document.querySelectorAll('[data-period]').forEach(btn => {
+    btn.classList.toggle('active', btn.getAttribute('data-period') === kind);
+  });
+  renderComparison();
+}
+
+function renderComparison() {
+  const container = document.getElementById('comparison-container');
+  const rangeEl = document.getElementById('cmp-range');
+  if (!container) return;
+
+  const data = ROOT_DATA.comparison || {};
+  const period = data[ACTIVE_PERIOD];
+  if (!period) {
+    if (rangeEl) rangeEl.textContent = '';
+    container.innerHTML = '<div class="empty-note">' + esc(t('empty.comparison')) + '</div>';
+    return;
+  }
+
+  const cur = period.current || {};
+  const prev = period.previous || {};
+  const delta = period.delta || {};
+  if (rangeEl) {
+    rangeEl.textContent = t('cmp.range', {
+      start: localizeDateText(cur.start || ''),
+      end: localizeDateText(cur.end || '')
+    });
+  }
+
+  const rows = [
+    [t('metric.worked'), cur.worked_formatted, prev.worked_formatted, delta.worked_pct],
+    [t('metric.overtime'), cur.overtime_formatted, prev.overtime_formatted, delta.overtime_pct],
+    [t('metric.meeting'), cur.meeting_formatted, prev.meeting_formatted, delta.meeting_pct],
+    [t('metric.break'), cur.break_formatted, prev.break_formatted, delta.break_pct]
+  ];
+
+  container.innerHTML =
+    '<div class="cmp-grid">' +
+      rows.map(r =>
+        '<div class="cmp-tile">' +
+          '<div class="cmp-label">' + esc(r[0]) + '</div>' +
+          '<div class="cmp-value">' + esc(fmtDur(r[1] || '0h 00m')) + '</div>' +
+          '<div class="cmp-foot"><span>' + esc(t('th.previous')) + ' ' + esc(fmtDur(r[2] || '0h 00m')) + '</span>' +
+            formatDelta(r[3]) + '</div>' +
+        '</div>'
+      ).join('') +
+    '</div>' +
+    '<div class="cmp-note">' + esc(t('metric.topApp')) + ': ' + esc(period.top_app || '—') +
+      ' · ' + esc(t('th.previous')) + ': ' + esc(period.previous_top_app || '—') + '</div>';
+}
+
+/* =====================================================================
+   13. Official server dashboard
+   ===================================================================== */
+function localDateStr(d) {
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+
+function formatOfficialMinutes(minutes) {
+  const value = Number(minutes || 0);
+  const hours = Math.floor(value / 60);
+  const mins = value % 60;
+  return hours + t('unit.hShort') + ' ' + pad2(mins) + t('unit.mShort');
+}
+
+function renderOfficial(json) {
+  const sourceLabel = document.getElementById('official-source-label');
+  const dashboard = json.dashboard || {};
+  const kpis = dashboard.kpis || {};
+
+  document.getElementById('official-active').textContent = formatOfficialMinutes(kpis.activeMinutes);
+  document.getElementById('official-idle').textContent = formatOfficialMinutes(kpis.idleMinutes);
+  document.getElementById('official-shift').textContent = formatOfficialMinutes(kpis.shiftMinutes);
+  document.getElementById('official-overtime').textContent = formatOfficialMinutes(kpis.overtimeMinutes);
+
+  const days = Array.isArray(dashboard.days) ? dashboard.days : [];
+  document.getElementById('official-days').innerHTML = days.map(day =>
+    '<div style="display:flex;justify-content:space-between;gap:12px;border-top:1px solid var(--border-soft);padding:9px 0;">' +
+      '<strong>' + esc(day.date || '') + '</strong>' +
+      '<span>' + esc(t('official.row', {
+        active: formatOfficialMinutes(day.activeMinutes),
+        idle: formatOfficialMinutes(day.idleMinutes)
+      })) + '</span>' +
+    '</div>'
+  ).join('') || '<div class="empty-note">' + esc(t('official.noRows')) + '</div>';
+
+  const finalText = json.isFinal === true
+    ? (json.finalAtUtc ? t('official.finalizedAt', { when: fmtDateTime(json.finalAtUtc) }) : t('official.finalized'))
+    : json.isFinal === false
+      ? t('official.notFinal')
+      : t('official.noFinality');
+  const versionText = (json.resultVersion === null || json.resultVersion === undefined)
+    ? t('official.noVersion')
+    : t('official.version', { v: json.resultVersion });
+
+  document.getElementById('official-finality').innerHTML =
+    '<div>' + esc(finalText) + '</div><div style="margin-top:6px;color:var(--text-faint)">' + esc(versionText) + '</div>';
+
+  if (sourceLabel) {
+    sourceLabel.textContent = t('official.lastRefresh', { when: fmtDateTime(json.refreshedAtUtc) });
+  }
+}
+
+async function fetchOfficialDashboardData(showLoading) {
+  const state = document.getElementById('official-state');
+  const content = document.getElementById('official-content');
+  const refresh = document.getElementById('official-refresh-btn');
+  if (showLoading && state) {
+    state.style.display = 'block';
+    state.textContent = t('official.loading');
+  }
+  if (content) content.style.display = 'none';
+  if (refresh) refresh.textContent = t('official.refreshing');
+
+  try {
+    const host = location.hostname || '127.0.0.1';
+    const proto = location.protocol.indexOf('http') === 0 ? location.protocol : 'http:';
+    const port = SERVER_PORT || location.port;
+    const storedToken = sessionStorage.getItem('tt_dash_token') || '';
+    const token = SERVER_TOKEN || storedToken || (new URLSearchParams(location.search).get('token')) || '';
+    const resp = await fetch(
+      proto + '//' + host + ':' + port + '/api/official?date=' + encodeURIComponent(ACTIVE_DATE),
+      { headers: { 'Authorization': 'Bearer ' + token } }
+    );
+    const json = await resp.json();
+    if (!resp.ok || !json.success) {
+      throw new Error(json.message || ('Server HTTP ' + resp.status));
+    }
+    OFFICIAL_LAST = json;
+    OFFICIAL_RESULT_VERSION = json.resultVersion;
+    renderOfficial(json);
+
+    if (Array.isArray(json.status_blocks) && json.status_blocks.length > 0) {
+      CURRENT_DATA.status_blocks = json.status_blocks;
+      CURRENT_DATA.app_blocks = json.app_blocks || [];
+      if (json.timeline_window) CURRENT_DATA.timeline_window = json.timeline_window;
+      renderTimeline();
+
+      const meetingBlocks = json.status_blocks.filter(b => b.type === 'meeting');
+      const meetTrack = document.getElementById('track-meetings');
+      const meetTitle = document.getElementById('track-meetings-title');
+      if (meetTrack && meetTitle) {
+        if (meetingBlocks.length > 0) {
+          meetTitle.style.display = '';
+          meetTrack.style.display = '';
+          meetTrack.innerHTML = '';
+          meetingBlocks.forEach(b => {
+            const el = document.createElement('div');
+            el.className = 'timeline-block block-meeting';
+            el.style.left = b.start_pct + '%';
+            el.style.width = b.width_pct + '%';
+            el.textContent = b.width_pct > 3 ? (b.app || t('tip.meeting')) : '';
+            el.addEventListener('mouseenter', e => {
+              showTooltip(e,
+                '<strong>🤝 ' + esc(t('tip.meeting')) + (b.app ? ' — ' + esc(b.app) : '') + '</strong><br>' +
+                esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
+                esc(t('tip.duration')) + ': ' + Math.round(Number(b.duration_sec || 0) / 60) + ' ' + esc(t('unit.min')) +
+                (b.note ? '<br>' + esc(t('tip.note')) + ': ' + esc(b.note) : '')
+              );
+            });
+            el.addEventListener('mouseleave', hideTooltip);
+            meetTrack.appendChild(el);
+          });
+        } else {
+          meetTitle.style.display = 'none';
+          meetTrack.style.display = 'none';
+        }
+      }
+    }
+
+    if (state) state.style.display = 'none';
+    if (content) content.style.display = 'block';
+  } catch (err) {
+    if (state) {
+      state.style.display = 'block';
+      state.textContent = t('official.failed', { msg: err.message });
+    }
+    if (content) content.style.display = 'none';
+  } finally {
+    if (refresh) refresh.textContent = t('official.refresh');
+  }
+}
+
+/* =====================================================================
+   14. Live dashboard sync
+   ===================================================================== */
+async function fetchLiveDashboardData(userTriggered) {
+  const btn = document.getElementById('live-refresh-btn');
+  const badge = document.getElementById('live-status-badge');
+  const port = SERVER_PORT || location.port;
+  let storedToken = '';
+  try { storedToken = sessionStorage.getItem('tt_dash_token') || ''; } catch (e) {}
+  const token = SERVER_TOKEN || storedToken || (new URLSearchParams(location.search).get('token')) || '';
+  if (!port || !token) {
+    if (badge) {
+      badge.textContent = t('status.syncUnavailable');
+      badge.style.color = '#f59e0b';
+    }
+    return;
+  }
+  const label = btn ? btn.querySelector('[data-i18n="action.refresh"]') : null;
+  if (label) label.textContent = t('action.syncing');
+  let lastStatus = 0;
+  try {
+    const host = location.hostname || '127.0.0.1';
+    const proto = location.protocol.indexOf('http') === 0 ? location.protocol : 'http:';
+    const refreshParam = userTriggered ? '&refresh=1' : '';
+    const url = proto + '//' + host + ':' + port + '/api/data?date=' + encodeURIComponent(ACTIVE_DATE) + refreshParam;
+    const resp = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token } });
+    lastStatus = resp.status;
+    const json = await resp.json();
+    if (json && json.data) {
+      const freshRoot = json.data;
+      Object.assign(ROOT_DATA, freshRoot);
+      DAYS = freshRoot.days || {};
+      if (DAYS[ACTIVE_DATE]) {
+        CURRENT_DATA = DAYS[ACTIVE_DATE];
+      } else if (ACTIVE_DATE === freshRoot.selected_date) {
+        CURRENT_DATA = freshRoot;
+      } else {
+        CURRENT_DATA = getEmptyDay(ACTIVE_DATE);
+      }
+      initDateControls();
+      withScrollAnchor(renderSelectedDay);
+      renderComparison();
+      updateServerStatusBanner(freshRoot);
+    } else if (!resp.ok) {
+      throw new Error((json && (json.message || json.error)) || ('HTTP ' + resp.status));
+    }
+  } catch (err) {
+    console.warn('Live sync error:', err);
+    if (badge) {
+      badge.textContent = lastStatus === 401 ? t('status.sessionExpired') : t('status.down');
+      badge.style.color = '#f87171';
+    }
+  } finally {
+    if (label) label.textContent = t('action.refresh');
+  }
+}
+
+/* =====================================================================
+   15. Wiring
+   ===================================================================== */
+function bindInlineHandlers() {
+  document.querySelectorAll('[data-step]').forEach(btn => {
+    btn.addEventListener('click', () => stepDay(Number(btn.dataset.step)));
+  });
+  const picker = document.getElementById('date-picker-input');
+  if (picker) picker.addEventListener('change', () => onDateInputChange(picker.value));
+  const dropdown = document.getElementById('date-dropdown');
+  if (dropdown) dropdown.addEventListener('change', () => onDateDropdownChange(dropdown.value));
+  const todayBtn = document.getElementById('today-btn');
+  if (todayBtn) todayBtn.addEventListener('click', () => selectToday());
+  const refresh = document.getElementById('live-refresh-btn');
+  if (refresh) refresh.addEventListener('click', () => fetchLiveDashboardData(true));
+  const officialRefresh = document.getElementById('official-refresh-btn');
+  if (officialRefresh) officialRefresh.addEventListener('click', () => fetchOfficialDashboardData(true));
+  document.querySelectorAll('[data-view]').forEach(btn => {
+    btn.addEventListener('click', () => switchView(btn.dataset.view));
+  });
+  document.querySelectorAll('[data-period]').forEach(btn => {
+    btn.addEventListener('click', () => setPeriod(btn.dataset.period));
+  });
+  document.querySelectorAll('[data-filter]').forEach(btn => {
+    btn.addEventListener('click', () => setLogFilter(btn.dataset.filter));
+  });
+  document.querySelectorAll('[data-lang-btn]').forEach(btn => {
+    btn.addEventListener('click', () => setLang(btn.getAttribute('data-lang-btn')));
+  });
+  document.querySelectorAll('[data-theme-btn]').forEach(btn => {
+    btn.addEventListener('click', () => setTheme(btn.getAttribute('data-theme-btn')));
+  });
+  const logToggle = document.getElementById('log-toggle');
+  const logBody = document.getElementById('log-body');
+  if (logToggle && logBody) {
+    logToggle.addEventListener('click', () => {
+      const open = logToggle.getAttribute('aria-expanded') === 'true';
+      logToggle.setAttribute('aria-expanded', open ? 'false' : 'true');
+      logBody.style.display = open ? 'none' : 'block';
+    });
+  }
+}
+
+if (SERVER_PORT || location.port) {
+  setInterval(() => {
+    if (!document.hidden) {
+      fetchLiveDashboardData(false);
+      if (ACTIVE_VIEW === 'official') fetchOfficialDashboardData(false);
+    }
+  }, 60000);
+}
+
+window.addEventListener('scroll', hideTooltip, { passive: true });
+document.addEventListener('click', hideTooltip, true);
+
+applyStaticI18n();
+syncThemeButtons();
+bindInlineHandlers();
+initDateControls();
+renderSelectedDay();
+renderComparison();
+updateServerStatusBanner(ROOT_DATA);
+</script>
+</body>
+</html>
+"""

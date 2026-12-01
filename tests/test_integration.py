@@ -515,8 +515,8 @@ class TestConfigScenarios(unittest.TestCase):
             self.assertFalse(hasattr(cfg, "weekly_target_hours"))
             self.assertFalse(hasattr(cfg, "enable_end_of_day_notification"))
             self.assertTrue(cfg.enable_auto_weekly_backup)
-            # BRD FR-06.2: default idle threshold is 5 minutes (300 seconds).
-            self.assertEqual(cfg.grace_period_seconds, 300)
+            # Idle-threshold fallback mirrors the Server default (180 s).
+            self.assertEqual(cfg.grace_period_seconds, 180)
 
     def test_round_trip_save_and_reload(self):
         """Config saved to disk and reloaded produces identical values."""

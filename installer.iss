@@ -11,7 +11,7 @@
 ; build_installer.bat passes /DMyAppVersion=<config.APP_VERSION>; the literal
 ; below is only the fallback when the script is compiled manually.
 #ifndef MyAppVersion
-  #define MyAppVersion "1.3.2"
+  #define MyAppVersion "1.4.8"
 #endif
 #define MyAppPublisher "Bussma"
 #define MyAppExeName "TimeTracker.exe"

@@ -104,6 +104,35 @@ class TrackerAttendanceState:
 
 
 @dataclass(frozen=True)
+class TrackerProject:
+    """One Server-owned project, as returned by ``GET /api/projects/by-employee``.
+
+    This is the **only** project data the Desktop is allowed to hold. It is
+    parsed leniently on purpose: only ``id`` and ``name`` are required, because
+    they are the two fields the report attribution depends on. Everything else
+    degrades to ``None`` instead of failing the whole sync — a single odd field
+    must never stop an employee from seeing their project list.
+
+    ``active is False`` means the Server archived the project (there is no
+    ``isArchived`` field). ``status`` is a *different* concept: the project
+    lifecycle (``New``/``InProgress``/``Completed``/``OnHold``/``Extended``),
+    so a project can be ``active`` and ``Completed`` at the same time.
+    """
+
+    project_id: str
+    name: str
+    active: bool
+    status: str | None = None
+    organization_id: str | None = None
+    organization_name: str | None = None
+    business_unit_id: str | None = None
+    business_unit_name: str | None = None
+    work_from_home_allowed: bool | None = None
+    tracker_allowed: bool | None = None
+    updated_at: str | None = None
+
+
+@dataclass(frozen=True)
 class TrackerProjectOption:
     """One remote-eligible clock-in option returned by the TTS Server."""
     project_id: int
@@ -234,6 +263,10 @@ class TrackerHelloData:
     is_final: bool | None = None
     final_at_utc: str | None = None
     result_version: int | str | None = None
+    # Server-side reason why `shift` is None (contract §9.1): no_active_project,
+    # no_schedule or unavailable. None when a shift is present. Forward-compatible:
+    # older servers omit the field.
+    shift_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -369,6 +402,31 @@ class TrackerApiClient:
         except Exception as exc:
             logger.warning("send_missing_clockin_signal unexpected error: %s", exc)
             return False
+
+    def get_my_projects(self) -> list[TrackerProject]:
+        """Fetch every project the signed-in employee is a member of.
+
+        ``GET /api/projects/by-employee/{employeeId}`` — the employee id comes
+        from the stored session, never from a caller-supplied argument, so this
+        method cannot be pointed at somebody else's project list.
+
+        The Server returns active **and** archived projects (there is no
+        ``includeInactive`` switch, and none is needed); the caller filters on
+        ``active``. Members whose membership was stopped are already excluded
+        Server-side.
+        """
+        employee_id = _optional_id(self.session.user_id)
+        if employee_id is None:
+            raise TrackerApiError(
+                None,
+                "projects.missing_employee_id",
+                "The signed-in session has no employee id; projects cannot be requested.",
+            )
+        payload = self._authorized_request(
+            "GET",
+            f"/api/projects/by-employee/{urllib.parse.quote(employee_id, safe='')}",
+        )
+        return parse_projects(payload)
 
     def get_clock_in_options(
         self, *, remote_only: bool = True
@@ -643,6 +701,7 @@ def parse_hello(payload: Any) -> TrackerHelloData:
         is_final=_optional_bool(data.get("isFinal")),
         final_at_utc=_optional_utc(data.get("finalAtUtc"), "Hello response finalAtUtc"),
         result_version=_optional_scalar(data.get("resultVersion")),
+        shift_reason=_optional_string(data.get("shiftReason")),
     )
 
 
@@ -698,6 +757,67 @@ def parse_attendance_state(payload: Any) -> TrackerAttendanceState:
         overtime_request_id=_required_id(data, "overtimeRequestId"),
         evaluated_at_utc=evaluated_at,
     )
+
+
+def parse_project(value: Any) -> TrackerProject:
+    """Parse ONE ``ProjectDto`` from ``GET /api/projects/by-employee``.
+
+    Strict on identity (``id``, ``name``, ``active``) and lenient on everything
+    else, so an unfamiliar optional field can never block the project cache.
+    """
+    data = _require_object(value, "Project")
+    project_id = _optional_id(data.get("id"))
+    if project_id is None:
+        raise _invalid_response("Project id must be a non-empty string or integer.")
+    name = _optional_string(data.get("name"))
+    if name is None:
+        raise _invalid_response(f"Project {project_id} has no name.")
+    # `active` is the archived flag. Treat a missing value as active=True so a
+    # partially-populated DTO does not silently hide a live project.
+    active = _optional_bool(data.get("active"))
+    if active is None:
+        active = True
+    return TrackerProject(
+        project_id=project_id,
+        name=name.strip(),
+        active=active,
+        status=_optional_string(data.get("status")),
+        organization_id=_optional_id(data.get("organizationId")),
+        organization_name=_optional_string(data.get("organizationName")),
+        business_unit_id=_optional_id(data.get("businessUnitId")),
+        business_unit_name=_optional_string(data.get("businessUnitName")),
+        work_from_home_allowed=_optional_bool(data.get("workFromHomeAllowed")),
+        tracker_allowed=_optional_bool(data.get("trackerAllowed")),
+        updated_at=_optional_utc(data.get("updatedAt"), "updatedAt"),
+    )
+
+
+def parse_projects(payload: Any) -> list[TrackerProject]:
+    """Parse a ``ProjectDto[]`` response, tolerating a wrapping envelope."""
+    if isinstance(payload, list):
+        raw_projects: Any = payload
+    elif isinstance(payload, dict):
+        raw_projects = next(
+            (payload[key] for key in ("items", "projects", "data", "result") if isinstance(payload.get(key), list)),
+            None,
+        )
+    else:
+        raw_projects = None
+    if not isinstance(raw_projects, list):
+        raise _invalid_response("Projects response must be a list.")
+
+    projects: list[TrackerProject] = []
+    seen: set[str] = set()
+    for value in raw_projects:
+        project = parse_project(value)
+        if project.project_id in seen:
+            # A duplicated id would violate the cache's UNIQUE(remote_id)
+            # index mid-transaction, so de-duplicate here instead.
+            logger.warning("Server returned duplicate project id %s; keeping the first.", project.project_id)
+            continue
+        seen.add(project.project_id)
+        projects.append(project)
+    return projects
 
 
 def parse_clock_in_options(payload: Any) -> list[TrackerProjectOption]:

@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
+from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -27,7 +28,7 @@ T = TypeVar("T")
 
 # Schema version written to the schema_version table. Bump it whenever a
 # migration is added; migrations themselves stay idempotent.
-SCHEMA_VERSION = 9  # v9: durable raw-event Outbox for Remote Work sessions
+SCHEMA_VERSION = 10  # v10: `projects` is a Server-keyed read-only cache (remote_id + no name UNIQUE)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -64,10 +65,13 @@ CREATE TABLE IF NOT EXISTS settings (
 
 CREATE TABLE IF NOT EXISTS projects (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    remote_id TEXT,
+    name TEXT NOT NULL,
     archived INTEGER NOT NULL DEFAULT 0,
     created_ts INTEGER,
-    color TEXT
+    color TEXT,
+    remote_updated_at TEXT,
+    orphaned_at INTEGER
 );
 
 CREATE TABLE IF NOT EXISTS remote_work_sessions (
@@ -451,6 +455,19 @@ class Database:
                         "data_version INTEGER NOT NULL DEFAULT 0"
                     )
 
+                # 6. Projects cache (v10): `projects` is now a read-only cache of the
+                # Server's projects, keyed by `remote_id`. Two different Server
+                # projects may legitimately share a name (name is only unique per
+                # organization/business unit on the Server), so the legacy
+                # `UNIQUE COLLATE NOCASE` constraint must go. SQLite cannot drop a
+                # constraint with ALTER TABLE, so the table is recreated with the
+                # documented recreate-and-copy strategy. No row is ever dropped:
+                # the copy keeps the original `id` values and the row count is
+                # verified before the original table is replaced.
+                projects_migrated = self._migrate_projects_to_cache(conn, cursor)
+                if projects_migrated:
+                    logger.info("Projects table migrated to the Server-keyed cache schema.")
+
                 conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
                 conn.execute("COMMIT")
             except Exception:
@@ -461,6 +478,94 @@ class Database:
                 raise
 
         self._execute_with_retry(op)
+
+    def _migrate_projects_to_cache(self, conn: sqlite3.Connection, cursor: sqlite3.Cursor) -> bool:
+        """Bring ``projects`` to the v10 Server-keyed cache schema (idempotent).
+
+        Two independent steps, both safe to re-run after an interrupted upgrade:
+
+        1. Add the ``remote_id`` / ``remote_updated_at`` / ``orphaned_at`` columns
+           (plain ``ALTER TABLE`` when missing — it never touches a row).
+        2. Drop the legacy ``UNIQUE COLLATE NOCASE`` constraint on ``name`` by
+           recreating the table. This is the approach SQLite documents for
+           schema changes ``ALTER TABLE`` cannot express.
+
+        Nothing is deleted: the copy lists the columns explicitly (so ``id`` is
+        preserved and ``AUTOINCREMENT`` never renumbers), and the row count is
+        compared **before** the original table is replaced. The whole thing runs
+        inside the caller's ``BEGIN IMMEDIATE`` transaction, so a failure leaves
+        the previous schema and rows untouched.
+
+        Returns ``True`` when the table had to be recreated.
+        """
+        cursor.execute("PRAGMA table_info(projects)")
+        columns = {row["name"] for row in cursor.fetchall()}
+        for column, ddl in (
+            ("remote_id", "TEXT"),
+            ("remote_updated_at", "TEXT"),
+            ("orphaned_at", "INTEGER"),
+        ):
+            if column not in columns:
+                cursor.execute(f"ALTER TABLE projects ADD COLUMN {column} {ddl}")
+
+        row = cursor.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='projects'"
+        ).fetchone()
+        table_sql = (row["sql"] if row else "") or ""
+        # Only the column-level UNIQUE triggers a recreate: `UNIQUE` may also
+        # legitimately appear inside an index name in future revisions.
+        if "UNIQUE" not in table_sql.upper():
+            self._create_project_indexes(conn)
+            return False
+
+        before = int(cursor.execute("SELECT COUNT(*) FROM projects").fetchone()[0])
+
+        conn.execute("DROP TABLE IF EXISTS projects_new")
+        conn.execute(
+            """
+            CREATE TABLE projects_new (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                remote_id TEXT,
+                name TEXT NOT NULL,
+                archived INTEGER NOT NULL DEFAULT 0,
+                created_ts INTEGER,
+                color TEXT,
+                remote_updated_at TEXT,
+                orphaned_at INTEGER
+            );
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO projects_new
+                (id, remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at)
+            SELECT id, remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at
+            FROM projects;
+            """
+        )
+
+        after = int(conn.execute("SELECT COUNT(*) FROM projects_new").fetchone()[0])
+        if after != before:
+            raise RuntimeError(
+                f"projects migration row-count mismatch ({before} -> {after}); "
+                "aborted before the original table was replaced"
+            )
+
+        conn.execute("DROP TABLE projects;")
+        conn.execute("ALTER TABLE projects_new RENAME TO projects;")
+        self._create_project_indexes(conn)
+        return True
+
+    @staticmethod
+    def _create_project_indexes(conn: sqlite3.Connection) -> None:
+        """Recreate the cache indexes (``remote_id`` is the new natural key)."""
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_projects_remote "
+            "ON projects (remote_id) WHERE remote_id IS NOT NULL"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_projects_name ON projects (name COLLATE NOCASE)"
+        )
 
     # ---------------------------------------------------------
     # Input Events
@@ -574,29 +679,43 @@ class Database:
 
     def record_input_events_batch(
         self,
-        events: list[int] | list[tuple[int, str]] | list[tuple[int, str, str]] | list[tuple[int, str, str, int | None]],
+        events: list[int]
+        | list[tuple[int, str]]
+        | list[tuple[int, str, str]]
+        | list[tuple[int, str, str, int | None]]
+        | list[tuple[int, str, str, int | None, str | None]],
     ) -> int:
-        """Batch insert timestamps, optional app names, sources, and project ids."""
+        """Batch insert timestamps, optional app names, sources, and project ids.
+
+        A 5-tuple may carry the Server project id as its last element, so a
+        batched capture keeps the canonical attribution just like the
+        single-event path.
+        """
         if not events:
             return 0
 
-        formatted: list[tuple[int, str, str, int | None]] = []
+        formatted: list[tuple[int, str, str, int | None, str | None]] = []
         for item in events:
             if isinstance(item, tuple):
                 project_id = None
+                remote_project_id = None
                 if len(item) >= 4 and item[3] is not None:
                     try:
                         project_id = int(item[3])
                     except (TypeError, ValueError):
                         project_id = None
+                if len(item) >= 5 and item[4] is not None:
+                    remote_project_id = str(item[4]).strip() or None
                 if len(item) == 2:
-                    formatted.append((int(item[0]), str(item[1]), "input", None))
+                    formatted.append((int(item[0]), str(item[1]), "input", None, None))
                 elif len(item) >= 3:
-                    formatted.append((int(item[0]), str(item[1]), str(item[2]), project_id))
+                    formatted.append(
+                        (int(item[0]), str(item[1]), str(item[2]), project_id, remote_project_id)
+                    )
                 else:
-                    formatted.append((int(item[0]), "Unknown", "input", None))
+                    formatted.append((int(item[0]), "Unknown", "input", None, None))
             else:
-                formatted.append((int(item), "Unknown", "input", None))
+                formatted.append((int(item), "Unknown", "input", None, None))
 
         # PERF-06: precompute the local day once per row for the indexed column.
         formatted = [(*item, self._day_from_ts(item[0])) for item in formatted]
@@ -605,11 +724,12 @@ class Database:
             cursor = conn.cursor()
             cursor.executemany(
                 """
-                INSERT INTO input_events (ts, app_name, source, project_id, day)
-                VALUES (?, ?, ?, ?, ?)
+                INSERT INTO input_events (ts, app_name, source, project_id, remote_project_id, day)
+                VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ts) DO UPDATE SET
                     app_name = COALESCE(excluded.app_name, input_events.app_name),
                     project_id = COALESCE(excluded.project_id, input_events.project_id),
+                    remote_project_id = COALESCE(excluded.remote_project_id, input_events.remote_project_id),
                     source = CASE WHEN excluded.source = 'confirm' THEN 'confirm' ELSE input_events.source END
                 """,
                 formatted,
@@ -668,15 +788,21 @@ class Database:
 
     def get_input_events_with_details(
         self, start_ts: int, end_ts: int
-    ) -> list[tuple[int, str, str, int | None]]:
-        """Return ``(timestamp, app_name, source, project_id)`` tuples in range."""
-        def op(conn: sqlite3.Connection) -> list[tuple[int, str, str, int | None]]:
+    ) -> list[tuple[int, str, str, int | None, str | None]]:
+        """Return ``(timestamp, app, source, project_id, remote_project_id)`` tuples.
+
+        ``project_id`` is the legacy local id (``projects.id``); the fifth
+        element is the Server project id the event was recorded under. The
+        reports prefer the Server id and only fall back to the local one for
+        events written before Remote Work attribution existed.
+        """
+        def op(conn: sqlite3.Connection) -> list[tuple[int, str, str, int | None, str | None]]:
             cursor = conn.cursor()
             cursor.execute(
                 """
                 SELECT ts, COALESCE(app_name, 'Unknown') AS app,
                        COALESCE(source, 'input') AS src,
-                       project_id
+                       project_id, remote_project_id
                 FROM input_events
                 WHERE ts >= ? AND ts < ?
                 ORDER BY ts ASC
@@ -686,7 +812,16 @@ class Database:
             rows = []
             for row in cursor.fetchall():
                 pid = row["project_id"]
-                rows.append((int(row["ts"]), str(row["app"]), str(row["src"]), int(pid) if pid is not None else None))
+                rid = row["remote_project_id"]
+                rows.append(
+                    (
+                        int(row["ts"]),
+                        str(row["app"]),
+                        str(row["src"]),
+                        int(pid) if pid is not None else None,
+                        str(rid) if rid is not None and str(rid).strip() else None,
+                    )
+                )
             return rows
 
         return self._execute_with_retry(op)
@@ -1568,42 +1703,63 @@ class Database:
         return self._execute_with_retry(op)
 
     # ---------------------------------------------------------
-    # Projects
+    # Projects — Server-owned read-only cache (v10)
     # ---------------------------------------------------------
+    # The Server is the single source of truth (BRD FR-16.10 / FR-03.5): the
+    # Employee Portal and the ERP own project creation, renaming and archiving.
+    # The Desktop keeps a local cache so Settings and the reports can name a
+    # project while offline, but it never *decides* anything about a project.
+    #
+    # Two kinds of rows live in `projects`:
+    #   * cache rows  -> `remote_id` holds the Server project id (the canonical
+    #                    reference). Written only by `_cache_upsert_project`.
+    #   * legacy rows -> `remote_id IS NULL`. Created by the removed local CRUD
+    #                    before v10. They are never merged with a cache row and
+    #                    never deleted, because `input_events.project_id` still
+    #                    points at them (historical reports).
     def add_project(self, name: str, color: str | None = None, created_ts: int | None = None) -> int:
-        """Create a project. Raises ValueError if the name is empty or duplicated."""
+        """DEPRECATED — projects are created in the ERP/Employee Portal.
+
+        Kept only so legacy callers fail loudly instead of crashing; new rows
+        created here belong to the pre-v10 "local project" world and will never
+        be linked to a Server project. Use :meth:`_cache_upsert_project`.
+        """
+        logger.warning(
+            "add_project() is deprecated: projects are managed by the TTS Server. "
+            "Using it creates a legacy (remote_id IS NULL) row."
+        )
         clean_name = (name or "").strip()
         if not clean_name:
             raise ValueError("Project name must not be empty")
 
         def op(conn: sqlite3.Connection) -> int:
             cursor = conn.cursor()
-            try:
-                cursor.execute(
-                    "INSERT INTO projects (name, archived, created_ts, color) VALUES (?, 0, ?, ?)",
-                    (clean_name, int(created_ts or time.time()), color),
-                )
-            except sqlite3.IntegrityError as exc:
-                raise ValueError(f"Project already exists: {clean_name}") from exc
+            cursor.execute(
+                "INSERT INTO projects (remote_id, name, archived, created_ts, color) "
+                "VALUES (NULL, ?, 0, ?, ?)",
+                (clean_name, int(created_ts or time.time()), color),
+            )
             return int(cursor.lastrowid)
 
         return self._execute_with_retry(op)
 
     def rename_project(self, project_id: int, new_name: str) -> None:
+        """DEPRECATED — project names are owned by the TTS Server."""
+        logger.warning("rename_project() is deprecated: project names are owned by the TTS Server.")
         clean_name = (new_name or "").strip()
         if not clean_name:
             raise ValueError("Project name must not be empty")
 
         def op(conn: sqlite3.Connection) -> None:
             cursor = conn.cursor()
-            try:
-                cursor.execute("UPDATE projects SET name = ? WHERE id = ?", (clean_name, int(project_id)))
-            except sqlite3.IntegrityError as exc:
-                raise ValueError(f"Project already exists: {clean_name}") from exc
+            cursor.execute("UPDATE projects SET name = ? WHERE id = ?", (clean_name, int(project_id)))
 
         self._execute_with_retry(op)
 
     def set_project_archived(self, project_id: int, archived: bool = True) -> None:
+        """DEPRECATED — archiving is `active = false` on the TTS Server."""
+        logger.warning("set_project_archived() is deprecated: archiving is Server-owned (`active`).")
+
         def op(conn: sqlite3.Connection) -> None:
             conn.execute(
                 "UPDATE projects SET archived = ? WHERE id = ?",
@@ -1612,28 +1768,268 @@ class Database:
 
         self._execute_with_retry(op)
 
+    # -- cache writers (the only project writes the app performs) -----------
+    def _cache_upsert_project(
+        self,
+        *,
+        remote_id: str | int,
+        name: str,
+        active: bool = True,
+        updated_at: str | None = None,
+        color: str | None = None,
+        orphaned: bool = False,
+    ) -> int:
+        """Insert or refresh ONE Server project in the cache.
+
+        The upsert key is ``remote_id`` — never the name. Legacy rows
+        (``remote_id IS NULL``) are never matched, so a Server project that
+        happens to share a name with an old local project stays a separate row.
+        """
+        clean_remote = str(remote_id).strip()
+        if not clean_remote:
+            raise ValueError("remote_id must not be empty")
+        clean_name = (name or "").strip() or f"Project #{clean_remote}"
+        archived = 0 if active else 1
+        orphaned_at = int(time.time()) if orphaned else None
+
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                UPDATE projects
+                   SET name = ?, archived = ?, remote_updated_at = COALESCE(?, remote_updated_at),
+                       color = COALESCE(?, color), orphaned_at = ?
+                 WHERE remote_id = ?
+                """,
+                (clean_name, archived, updated_at, color, orphaned_at, clean_remote),
+            )
+            if cursor.rowcount > 0:
+                row = cursor.execute(
+                    "SELECT id FROM projects WHERE remote_id = ?", (clean_remote,)
+                ).fetchone()
+                return int(row["id"])
+
+            cursor.execute(
+                """
+                INSERT INTO projects
+                    (remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (clean_remote, clean_name, archived, int(time.time()), color, updated_at, orphaned_at),
+            )
+            return int(cursor.lastrowid)
+
+        return self._execute_with_retry(op)
+
+    def replace_projects_cache(self, projects: list[Any]) -> dict[str, int]:
+        """Refresh the cache from a full Server project list.
+
+        Each item is either the DTO produced by
+        :func:`time_tracker.system.tts_api.parse_project` (a ``TrackerProject``)
+        or a plain mapping with the same field names (``project_id``/
+        ``remote_id``, ``name``, ``active``, ``updated_at``, ``color``). Both
+        are accepted so the DB layer never has to import the HTTP layer.
+
+        Server rows that disappeared from the response are marked orphaned
+        rather than deleted — their `id` may still be referenced by historical
+        sessions. Legacy rows are never touched.
+        """
+
+        def _field(item: Any, *names: str) -> Any:
+            for name in names:
+                if isinstance(item, Mapping):
+                    if name in item:
+                        return item[name]
+                elif hasattr(item, name):
+                    return getattr(item, name)
+            return None
+
+        seen: list[str] = []
+        inserted = 0
+        for item in projects or []:
+            remote_id = str(_field(item, "remote_id", "project_id") or "").strip()
+            if not remote_id:
+                continue
+            seen.append(remote_id)
+            existing = self._cache_project_id(remote_id)
+            active = _field(item, "active")
+            self._cache_upsert_project(
+                remote_id=remote_id,
+                name=str(_field(item, "name") or ""),
+                active=True if active is None else bool(active),
+                updated_at=_field(item, "updated_at"),
+                color=_field(item, "color"),
+            )
+            if existing is None:
+                inserted += 1
+
+        orphaned = self._mark_missing_projects_orphaned(seen)
+        return {"received": len(seen), "inserted": inserted, "orphaned": orphaned}
+
+    def _cache_project_id(self, remote_id: str) -> int | None:
+        clean = str(remote_id).strip()
+        if not clean:
+            return None
+
+        def op(conn: sqlite3.Connection) -> int | None:
+            row = conn.execute(
+                "SELECT id FROM projects WHERE remote_id = ?", (clean,)
+            ).fetchone()
+            return int(row["id"]) if row else None
+
+        return self._execute_with_retry(op)
+
+    def _mark_missing_projects_orphaned(self, present_remote_ids: list[str]) -> int:
+        """Flag cache rows the Server no longer returns (never deletes them)."""
+        present = {str(value).strip() for value in present_remote_ids if str(value).strip()}
+
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, remote_id FROM projects "
+                "WHERE remote_id IS NOT NULL AND orphaned_at IS NULL"
+            )
+            missing = [
+                int(row["id"])
+                for row in cursor.fetchall()
+                if str(row["remote_id"]) not in present
+            ]
+            if not missing:
+                return 0
+            placeholders = ",".join("?" for _ in missing)
+            cursor.execute(
+                f"UPDATE projects SET orphaned_at = ? WHERE id IN ({placeholders})",
+                (int(time.time()), *missing),
+            )
+            return len(missing)
+
+        return self._execute_with_retry(op)
+
+    def backfill_project_cache_from_events(self) -> dict[str, int]:
+        """Seed the project cache from historical ``remote_project_id`` values.
+
+        Standalone Remote Overtime sessions recorded a Server project id on
+        every event long before the cache learned about ``remote_id``, so the
+        reports can already name those projects without a Server round-trip.
+
+        Idempotent: a ``remote_id`` that is already cached is skipped. Legacy
+        rows are never matched (the ``NOT EXISTS`` clause is on ``remote_id``),
+        so a historical project whose name collides with an old local project
+        produces a separate cache row — the same "no silent merging" rule the
+        live sync follows.
+        """
+        def op(conn: sqlite3.Connection) -> dict[str, int]:
+            cursor = conn.cursor()
+            rows = cursor.execute(
+                """
+                SELECT e.remote_project_id AS remote_id,
+                       MAX(NULLIF(TRIM(COALESCE(e.remote_project_name, '')), '')) AS name,
+                       COUNT(*) AS events
+                  FROM input_events e
+                 WHERE e.remote_project_id IS NOT NULL
+                   AND TRIM(e.remote_project_id) <> ''
+                   AND NOT EXISTS (
+                         SELECT 1 FROM projects p WHERE p.remote_id = e.remote_project_id
+                       )
+                 GROUP BY e.remote_project_id
+                """
+            ).fetchall()
+            if not rows:
+                return {"projects": 0, "events": 0}
+
+            now = int(time.time())
+            created = 0
+            events = 0
+            for row in rows:
+                remote_id = str(row["remote_id"]).strip()
+                if not remote_id:
+                    continue
+                name = (row["name"] or "").strip() or f"Project #{remote_id}"
+                cursor.execute(
+                    """
+                    INSERT INTO projects
+                        (remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at)
+                    VALUES (?, ?, 0, ?, NULL, NULL, NULL)
+                    """,
+                    (remote_id, name, now),
+                )
+                created += 1
+                events += int(row["events"] or 0)
+            logger.info(
+                "Project cache backfill created %d project(s) from %d historical event(s).",
+                created,
+                events,
+            )
+            return {"projects": created, "events": events}
+
+        return self._execute_with_retry(op)
+
+    # -- readers -----------------------------------------------------------
     def get_project(self, project_id: int | None) -> dict[str, Any] | None:
         if project_id is None:
             return None
 
         def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
             cursor = conn.cursor()
-            cursor.execute("SELECT id, name, archived, created_ts, color FROM projects WHERE id = ?", (int(project_id),))
+            cursor.execute(
+                "SELECT id, remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at "
+                "FROM projects WHERE id = ?",
+                (int(project_id),),
+            )
             row = cursor.fetchone()
             return dict(row) if row else None
 
         return self._execute_with_retry(op)
 
-    def list_projects(self, include_archived: bool = False) -> list[dict[str, Any]]:
-        """Return projects ordered by name (archived rows are optional)."""
+    def get_project_by_remote_id(self, remote_id: str | int | None) -> dict[str, Any] | None:
+        """Return the cache row for a Server project id, if it is cached."""
+        if remote_id is None:
+            return None
+        clean = str(remote_id).strip()
+        if not clean:
+            return None
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            cursor = conn.cursor()
+            cursor.execute(
+                "SELECT id, remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at "
+                "FROM projects WHERE remote_id = ?",
+                (clean,),
+            )
+            row = cursor.fetchone()
+            return dict(row) if row else None
+
+        return self._execute_with_retry(op)
+
+    def list_projects(
+        self,
+        include_archived: bool = False,
+        *,
+        include_legacy: bool = True,
+        include_orphaned: bool = False,
+    ) -> list[dict[str, Any]]:
+        """Return cached projects ordered by name (archived rows are optional).
+
+        ``archived`` keeps the pre-v10 meaning (``1`` == not active) so every
+        existing reader — including the reports — keeps working unchanged.
+        ``include_legacy=False`` gives the Server-only view Settings needs.
+        """
+        clauses: list[str] = []
+        if not include_archived:
+            clauses.append("archived = 0")
+        if not include_legacy:
+            clauses.append("remote_id IS NOT NULL")
+        if not include_orphaned:
+            clauses.append("orphaned_at IS NULL")
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        order = "ORDER BY name COLLATE NOCASE ASC, id ASC"
+
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             cursor = conn.cursor()
-            if include_archived:
-                cursor.execute("SELECT id, name, archived, created_ts, color FROM projects ORDER BY name COLLATE NOCASE ASC")
-            else:
-                cursor.execute(
-                    "SELECT id, name, archived, created_ts, color FROM projects WHERE archived = 0 ORDER BY name COLLATE NOCASE ASC"
-                )
+            cursor.execute(
+                "SELECT id, remote_id, name, archived, created_ts, color, "
+                f"remote_updated_at, orphaned_at FROM projects {where} {order}"
+            )
             return [dict(row) for row in cursor.fetchall()]
 
         return self._execute_with_retry(op)

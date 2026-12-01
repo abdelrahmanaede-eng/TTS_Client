@@ -1,4 +1,4 @@
-"""Measure the numbers quoted in README.md / docs/test_checklist.md (v1.3.2, item 3).
+"""Measure the numbers quoted in README.md / docs/test_checklist.md (item 3).
 
 Prints a table with:
   (a) average and max CPU time per tracker tick with 60 000 stored events,
@@ -24,7 +24,7 @@ from typing import Any
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
-from time_tracker.core.config import Config  # noqa: E402
+from time_tracker.core.config import APP_VERSION, Config  # noqa: E402
 from time_tracker.core.database import Database  # noqa: E402
 from time_tracker.core.retention import get_day_metrics  # noqa: E402
 from time_tracker.reporting.visualizer import build_dashboard_data, generate_dashboard_html  # noqa: E402
@@ -176,7 +176,7 @@ def main() -> int:
 
     width = max(len(label) for label, _ in rows)
     print("")
-    print("TimeTracker v1.3.2 benchmark")
+    print(f"TimeTracker v{APP_VERSION} benchmark")
     print("=" * (width + 30))
     for label, value in rows:
         print(f"{label.ljust(width)}  {value}")

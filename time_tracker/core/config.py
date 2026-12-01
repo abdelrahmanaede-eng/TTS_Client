@@ -24,8 +24,21 @@ DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/abdelrahmanaede-eng/T
 LOG_LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR", "CRITICAL")
 DEFAULT_LOG_LEVEL = "INFO"
 
+#: Idle-threshold fallback used only when the Server settings snapshot is not
+#: available yet (before the first ``Hello``). It mirrors the Server built-in
+#: ``TrackerUserSettings.DefaultIdleThresholdSeconds`` = 180 s (3 min), so the
+#: client can never disagree with the Server default. The Server value always
+#: wins at runtime (``tracker.set_server_idle_threshold_seconds``).
+DEFAULT_GRACE_PERIOD_SECONDS = 180
+#: Pre-2026-12 default (5 min). The key was never user-editable, so a stored 300
+#: is a stale default rather than a choice and is normalised on load.
+LEGACY_GRACE_PERIOD_SECONDS = 300
+
+DEFAULT_DASHBOARD_THEME = "light"
+DASHBOARD_THEMES: tuple[str, ...] = ("light", "dark", "warm")
+
 DEFAULT_CONFIG: dict[str, Any] = {
-    "grace_period_seconds": 300,  # BRD FR-06.2: default 5 minutes; overridden at runtime by idleThresholdSeconds from server
+    "grace_period_seconds": DEFAULT_GRACE_PERIOD_SECONDS,
     "tick_interval_seconds": 5,
     "autostart_enabled": True,
     "language": "en",
@@ -45,7 +58,19 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "enable_dashboard_server": True,
     "backup_keep_count": 8,
     "log_level": DEFAULT_LOG_LEVEL,
+    # Dashboard palette chosen in Settings: light | dark | warm.
+    "dashboard_theme": DEFAULT_DASHBOARD_THEME,
 }
+
+
+def normalize_dashboard_theme(value: Any) -> str:
+    """Return a valid dashboard palette name, falling back to the default.
+
+    Never raises: an unknown value in config.json must not stop the app from
+    starting, the dashboard simply falls back to the default palette.
+    """
+    candidate = str(value or "").strip().lower()
+    return candidate if candidate in DASHBOARD_THEMES else DEFAULT_DASHBOARD_THEME
 
 
 def normalize_log_level(value: Any) -> str:
@@ -116,7 +141,7 @@ def resolve_writable_dir(candidates: list[Path], fallback: Path) -> Path:
 
 @dataclass
 class Config:
-    grace_period_seconds: int = 300  # BRD FR-06.2: default 5 minutes; overridden at runtime by idleThresholdSeconds from server
+    grace_period_seconds: int = DEFAULT_GRACE_PERIOD_SECONDS
     tick_interval_seconds: int = 5
     autostart_enabled: bool = True
     language: str = "en"
@@ -134,6 +159,8 @@ class Config:
     enable_dashboard_server: bool = True
     # Logging verbosity: DEBUG, INFO, WARNING, ERROR or CRITICAL (default INFO).
     log_level: str = DEFAULT_LOG_LEVEL
+    # Dashboard palette: "light", "dark" or "warm".
+    dashboard_theme: str = DEFAULT_DASHBOARD_THEME
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -175,8 +202,18 @@ def load_config(path: Path | None = None) -> Config:
         merged: dict[str, Any] = dict(DEFAULT_CONFIG)
         merged.update(data)
 
+        # Normalise the retired 5-minute idle fallback to the Server's 3-minute
+        # default. The value was never exposed in Settings, so 300 is a stale
+        # default and not an operator choice.
+        try:
+            stored_grace = int(merged.get("grace_period_seconds", DEFAULT_GRACE_PERIOD_SECONDS))
+        except (TypeError, ValueError):
+            stored_grace = DEFAULT_GRACE_PERIOD_SECONDS
+        if stored_grace == LEGACY_GRACE_PERIOD_SECONDS:
+            stored_grace = DEFAULT_GRACE_PERIOD_SECONDS
+
         cfg = Config(
-            grace_period_seconds=int(merged.get("grace_period_seconds", 300)),
+            grace_period_seconds=stored_grace,
             tick_interval_seconds=int(merged.get("tick_interval_seconds", 5)),
             autostart_enabled=bool(merged.get("autostart_enabled", True)),
             language=str(merged.get("language", "en")).lower() if str(merged.get("language", "en")).lower() in ("en", "ar") else "en",
@@ -193,6 +230,7 @@ def load_config(path: Path | None = None) -> Config:
             backup_keep_count=max(1, min(52, int(merged.get("backup_keep_count", 8)))),
             enable_dashboard_server=bool(merged.get("enable_dashboard_server", True)),
             log_level=normalize_log_level(merged.get("log_level", DEFAULT_LOG_LEVEL)),
+            dashboard_theme=normalize_dashboard_theme(merged.get("dashboard_theme", DEFAULT_DASHBOARD_THEME)),
         )
         if {
             "work_start",

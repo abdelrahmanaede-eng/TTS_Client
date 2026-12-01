@@ -838,3 +838,114 @@ The Visual Dashboard (`time_tracker/reporting/visualizer.py`) previously compile
 2. **Server-Driven Data Layer (`DashboardDataService` in `visualizer.py`):** Replaced all local SQLite dashboard aggregation (`_get_hourly_breakdown`, `_timeline_window`, `_get_app_timeline_blocks`, `_get_status_timeline_blocks`, `_get_past_14_days_summary`, `_build_activity_and_sessions_log`, `_build_single_day_data`) with `DashboardDataService` and `build_unavailable_dashboard_data`.
 3. **Refresh, Caching & Unavailable States:** Successful refreshes replace the cached snapshot completely (never accumulating totals). Temporary Server failures serve the prior cached snapshot with an explicit `stale` status and UI warning banner; missing cache or `TrackerReauthenticationRequired` surfaces an explicit `unavailable` / `unauthenticated` state with zero local-DB fallback.
 4. **Local Tracking Preserved:** Attendance-bound capture, Pause/Resume, `calculator.py`, and `retention.py` remain intact for local tracking state, upload, and diagnostics.
+
+## 37. Desktop Remote Overtime session — formalised (2026-12-01)
+
+### Observation
+
+The Desktop tray exposes a full Remote Overtime flow: `TrayApp._start_remote_overtime` →
+`get_clock_in_options()` → `create_overtime_request()` → `clock_in_remote_overtime()`
+(`POST /api/Attendance/WorkFromHome`), and `_stop_remote_overtime` →
+`clock_out_remote()` (`POST /api/Attendance/clock-out`), covered by
+`tests/test_tray_overtime.py` and specified in `doc/OVERTIME_PROJECTS_IMPLEMENTATION_PLAN.md`.
+
+That flow had no decision record and contradicted two written positions:
+
+- §34 of this file ("TTS Server-controlled Desktop scope reduction", 2026-11-29) lists
+  *Local overtime controls/prompts/requests* under **Retire from the user-facing application**.
+- `doc/REMOTE_WORK_MISSING_ITEMS.md` lists *desktop clock-in/clock-out* under
+  "متعمد خارج النطاق — لا تعاد كمتطلبات Desktop".
+
+It also contradicted BRD `FR-03.1` ("Clock-in يبدأ من الموبايل") and `FR-12.3`/`FR-12.6`.
+The feature was therefore undocumented drift, not a sanctioned architecture decision, and
+citing §34 to justify it was incorrect.
+
+### Decision
+
+A Server-authorized **Remote Overtime session** may be started and stopped from the Desktop.
+This is the only Clock-in/Clock-out surface the Desktop owns.
+
+1. **Scope limit.** The Desktop may start/stop an Overtime session **it started itself**. It must
+   never start a normal Shift/Remote clock-in, and must never close a session started by the
+   Mobile app. `_active_overtime()` already enforces the second half by requiring a Server
+   `overtime_request_id`.
+2. **Server stays authoritative.** Project eligibility comes from
+   `GET /api/Attendance/clock-in/options` filtered to `workFromHomeAllowed`; a mandatory reason
+   and `canClockIn` come from the Server; `workType == onSite` is rejected
+   (`overtime.work_type_mismatch`). The Desktop decides nothing locally.
+3. **Stop sequence is fixed.** Flush open Segments → `clock_out_remote(attendanceId)` →
+   `upload_pending(force=True)` → refresh Server state → clear dashboard cache, so the overtime
+   hours appear on the Employee Dashboard on its next refresh.
+4. **§34 still stands for *local* overtime.** The retirement applies to local overtime prompts,
+   local overtime sessions and client-side overtime accounting — none of which exist. It does not
+   forbid a Server-authorized overtime session driven through the API. Read §34's overtime line
+   with this section.
+5. **Documents aligned in the same change:** `the_requerments.md` FR-03.1/FR-03.5/FR-03.8,
+   FR-12.3/FR-12.6, scope §1.1/§1.2, actors, S21/S22 and the Acceptance Criteria; and the
+   "متعمد خارج النطاق" list in `doc/REMOTE_WORK_MISSING_ITEMS.md`.
+6. **No code changed.** This entry records a documentation/decision alignment only.
+
+### Note on section numbering
+
+This file contains **two** sections numbered `34` (scope reduction, line 712; dashboard timeline,
+line 746) and **two** numbered `36` (attendance-bound capture, line 793; dashboard single source
+of truth, line 831). Cite sections by title, not by number, until the numbering is repaired.
+
+---
+
+## 38. Projects are a read-only, Server-keyed cache (2026-12-01)
+
+### Observation
+
+Settings › Projects read the **local** `projects` table while the Overtime dialog read
+`GET /api/Attendance/clock-in/options`. Two disconnected sources meant a project could be
+selectable in one place and invisible in the other, and the local dialog offered Add / Rename /
+Archive / Restore — four write actions the Desktop has no authority to perform (FR-16.10,
+FR-02.1, FR-03.5). Full evidence chain in `../PROJECTS_READONLY_ANALYSIS.md`; build record in
+`../PROJECTS_READONLY_IMPLEMENTATION.md`.
+
+### Decision
+
+`projects` becomes a **read-only cache of Server projects**, keyed on the Server project id.
+
+1. **`remote_id` is the key, and it is TEXT.** It must be type-comparable with the already-TEXT
+   `input_events.remote_project_id`; the same id stored as INTEGER in one table and TEXT in
+   another is precisely the bug that makes a join return nothing.
+2. **`UNIQUE(name)` is removed.** Two different Server projects may share a name (Server
+   uniqueness is per organization/BU), so a global name constraint would raise `IntegrityError`
+   and abort the entire sync. SQLite cannot drop a constraint, so the table is recreated with an
+   explicit `id` copy and a row-count guard that raises **before** any `DROP`.
+3. **Legacy rows are never merged with Server rows.** A pre-v10 local project and a Server
+   project with the same name stay two rows. Visible duplication is an explainable annoyance;
+   silently fusing two projects' hours into one report line is an invisible data-integrity bug.
+4. **Reports key on `remote_project_id` first.** `project_usage_key()` produces
+   `r:<server id>` / `l:<local id>` / `unassigned`. `project_breakdown` resolves the name as
+   server-cache → local-cache → `Project #<id>` → `Unassigned`, so a pruned cache row stays
+   traceable instead of collapsing into "Unassigned".
+5. **Local project writes are gone.** `add_project`, `rename_project` and `set_project_archived`
+   survive only as deprecated stubs that log a warning and keep their signatures; they have no
+   callers. Settings keeps zero write widgets.
+6. **`remote_project_id` means the clock-in/session project**, not task-level attribution. Time
+   is credited to whatever project the active session is on — the Desktop does not infer
+   per-task projects and must not start doing so without a Server contract for it.
+7. **Offline behaviour is read-only.** With no API client the dialog paints the cached list and
+   says so. It never re-offers a local "Add project" as a fallback.
+
+### Consequences
+
+- Schema `SCHEMA_VERSION` 9 → 10, with a mandatory pre-migration backup that aborts the
+  migration if the copy fails.
+- `get_input_events_with_details` returns 5-tuples and `record_input_events_batch` accepts
+  4- **or** 5-tuples.
+- `GET /api/projects/by-employee/{employeeId}` is called with the id from the **stored session**,
+  never from an argument, so it cannot be pointed at another employee's list. Its authorization
+  is unconfirmed (B2), so the call degrades to the cached list on failure.
+- **Sessions are mapped to the Server namespace through the cache, not by their own column.**
+  `sessions` stores only the legacy `project_id`. `_session_usage_key()` resolves that local id
+  through the projects cache and returns `r:<server id>` when the row has one, so meeting and
+  overtime seconds join the same report row as worked seconds instead of appearing as a second,
+  worked-time-less row for the same project. Sessions whose project no longer exists on the Server
+  keep their `l:` bucket — that is intentional, because guessing an id would be worse than showing
+  two rows. Found during final verification: the seed set went from 7 rows (2 duplicate names,
+  3 zero-work rows) to 5 clean rows.
+

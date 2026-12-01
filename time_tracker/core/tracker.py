@@ -342,6 +342,10 @@ class ActivityTracker:
         self._server_tracking_enabled: bool = True
         self._server_app_tracking_allowed: bool = True
         self._server_idle_threshold_seconds: int | None = None
+        # Server-owned presence-check cadence (``presenceCheckMinutes``). ``None``
+        # means no Server snapshot yet, so the local config value is used; ``0``
+        # is a deliberate Server instruction to stop prompting.
+        self._server_presence_check_minutes: int | None = None
 
         # Metrics cache (P1-3): the captured day is recomputed at most every
         # 30 s, unless a mutation (clock-in/out, confirmation) forces it.
@@ -601,6 +605,36 @@ class ActivityTracker:
         if self._server_idle_threshold_seconds is not None and self._server_idle_threshold_seconds > 0:
             return self._server_idle_threshold_seconds
         return int(self.config.grace_period_seconds)
+
+    @_command
+    def set_server_presence_check_minutes(self, minutes: int | None) -> None:
+        """Apply the Server-configured presence-check cadence.
+
+        ``None`` restores the local config fallback (no Server snapshot yet).
+        ``0`` is the Server's way of disabling the presence prompt, so it is
+        stored as-is instead of falling back — the Server owns this policy.
+        """
+        if minutes is None:
+            self._server_presence_check_minutes = None
+            return
+        try:
+            value = int(minutes)
+        except (TypeError, ValueError):
+            self._server_presence_check_minutes = None
+            return
+        self._server_presence_check_minutes = max(0, min(60, value))
+
+    @property
+    def presence_check_minutes(self) -> int:
+        """Effective presence-check interval in minutes; ``0`` disables the prompt."""
+        if self._server_presence_check_minutes is not None:
+            return self._server_presence_check_minutes
+        return max(1, min(60, int(getattr(self.config, "active_check_interval_min", 3))))
+
+    @property
+    def server_presence_check_minutes(self) -> int | None:
+        """Raw Server value, or ``None`` when the local config still applies."""
+        return self._server_presence_check_minutes
 
     def _effective_app_name(self) -> str:
         if (
@@ -1031,6 +1065,16 @@ class ActivityTracker:
             self._active_check_idle_mode = False
             return
 
+        # The Server owns the cadence (``presenceCheckMinutes``): the interval
+        # must match what the Server will credit per confirmation, otherwise an
+        # employee is credited less than the time they actually stayed present.
+        # ``0`` means the Server disabled the prompt for this employee.
+        interval_min = self.presence_check_minutes
+        if interval_min <= 0:
+            self._active_check_cycle_start_ts = now_time_wall
+            self._active_check_idle_mode = False
+            return
+
         # BUG-02 watchdog: if a dialog neither raised nor called back (e.g. its
         # UI thread died mid-display), the flag would suppress every future
         # check. Resolve it as a timeout once the dialog window is long gone.
@@ -1070,7 +1114,6 @@ class ActivityTracker:
         if self._active_check_idle_mode:
             return
 
-        interval_min = max(1, min(60, getattr(self.config, "active_check_interval_min", 3)))
         interval_sec = interval_min * 60.0
 
         elapsed = now_time_wall - self._active_check_cycle_start_ts

@@ -16,8 +16,9 @@ class TestConfig(unittest.TestCase):
             cfg_path = Path(tmp_dir) / "config.json"
             cfg = load_config(cfg_path)
             self.assertFalse(hasattr(cfg, "daily_target_hours"))
-            # BRD FR-06.2: default idle threshold is 5 minutes (300 seconds).
-            self.assertEqual(cfg.grace_period_seconds, 300)
+            # Idle-threshold fallback mirrors the Server default of 3 minutes
+            # (TrackerUserSettings.DefaultIdleThresholdSeconds = 180).
+            self.assertEqual(cfg.grace_period_seconds, 180)
             self.assertEqual(cfg.tick_interval_seconds, 5)
             self.assertTrue(cfg.autostart_enabled)
             self.assertTrue(cfg_path.exists())
@@ -60,7 +61,10 @@ class TestDatabase(unittest.TestCase):
     def test_input_event_keeps_remote_session_and_project_separate_from_local_project(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             db = Database(Path(tmp_dir) / "data.db")
-            local_project = db.add_project("Local Report Project")
+            # Cached Server projects are keyed on remote_id; the local row id is
+            # only the storage key used by sessions.
+            db.replace_projects_cache([{"remote_id": "25", "name": "ERP Project"}])
+            local_project = int(db.get_project_by_remote_id("25")["id"])
 
             db.record_input_event(
                 1_700_000_000,

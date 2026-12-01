@@ -89,8 +89,13 @@ class TestOutputEscaping(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "x.db")
             d = date(2026, 11, 9)
-            pid = db.add_project(self.PAYLOAD)
-            db.record_input_event(_ts(d, 10, 0), app_name=self.PAYLOAD, project_id=pid)
+            # A hostile project name can only arrive through the Server sync, so
+            # seed it the way production would: via the project cache.
+            db.replace_projects_cache([{"remote_id": "1", "name": self.PAYLOAD}])
+            pid = int(db.get_project_by_remote_id("1")["id"])
+            db.record_input_event(
+                _ts(d, 10, 0), app_name=self.PAYLOAD, project_id=pid, remote_project_id="1"
+            )
             html = generate_dashboard_html(build_dashboard_data(db, Config(), d))
             # Raw payload must never reach the document; JSON escaping plus the
             # explicit esc() calls keep it as inert text (see test_audit_fixes

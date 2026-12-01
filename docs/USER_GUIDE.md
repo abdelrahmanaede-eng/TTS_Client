@@ -432,4 +432,4 @@ Tray → **Export Excel Report** — بينتج ملف `.xlsx` فيه 5 شيتا
 
 ---
 
-> *TimeTracker — صُمِّم بواسطة Bussma | الإصدار 1.3.2*
+> *TimeTracker — صُمِّم بواسطة Bussma | الإصدار 1.4.8*

@@ -46,17 +46,10 @@ class TestDialogFlagWatchdog(unittest.TestCase):
             )
 
 
-    def test_date_range_picker_dialog_callable(self) -> None:
-        """Verify show_date_range_picker_dialog_async accepts custom title and buttons."""
-        called = []
-        dialogs.show_date_range_picker_dialog_async(
-            on_submit=lambda s, e: called.append((s, e)),
-            lang="ar",
-            title="تصدير مخصص",
-            button_text="تصدير الآن",
-            icon="📄",
-        )
-        self.assertTrue(callable(dialogs.show_date_range_picker_dialog_async))
+    def test_retired_export_dialogs_are_not_exposed(self) -> None:
+        """Export UI was retired: no helper may open a real dialog during tests."""
+        self.assertFalse(hasattr(dialogs, "show_date_range_picker_dialog_async"))
+        self.assertFalse(hasattr(dialogs, "show_directory_picker_async"))
 
 
 if __name__ == "__main__":

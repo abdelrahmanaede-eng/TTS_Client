@@ -175,18 +175,30 @@ class MissingClockinBanner:
             self._retry_btn.config(state="normal")
 
     def close(self) -> None:
-        if self._live_timer_id and self._window is not None:
+        win = self._window
+        if win is None:
+            return
+        # Hide first: even if Tk refuses to destroy the window (a stale
+        # callback can make destroy() raise "can't delete Tcl command"), the
+        # banner must never stay on screen after the user clicks Hide.
+        try:
+            win.withdraw()
+        except Exception:
+            pass
+        if self._live_timer_id:
             try:
-                self._window.after_cancel(self._live_timer_id)
+                win.after_cancel(self._live_timer_id)
             except Exception:
                 pass
             self._live_timer_id = None
-        if self._window is not None:
-            try:
-                self._window.destroy()
-            except Exception:
-                pass
-            self._window = None
+        try:
+            win.destroy()
+        except Exception as exc:
+            logger.debug("Could not destroy banner window: %s", exc)
+        self._window = None
+        self._start_utc = None
+        self._retry_btn = None
+        self._status_label = None
 
     # ── Remote Active mode ───────────────────────────────────────────────────
 
@@ -280,16 +292,29 @@ class MissingClockinBanner:
                 elapsed = int((datetime.now(timezone.utc) - self._start_utc).total_seconds())
                 hours, remainder = divmod(elapsed, 3600)
                 minutes, seconds = divmod(remainder, 60)
-                duration_label.config(
-                    text=t(
-                        "banner_duration",
-                        lang,
-                        duration=f"{hours:02d}:{minutes:02d}:{seconds:02d}",
+                try:
+                    duration_label.config(
+                        text=t(
+                            "banner_duration",
+                            lang,
+                            duration=f"{hours:02d}:{minutes:02d}:{seconds:02d}",
+                        )
                     )
-                )
-            self._live_timer_id = duration_label.after(1000, _update)
+                except tk.TclError:
+                    return
+            # Schedule on the Toplevel, not on the child label: an ``after``
+            # registered on a child makes Toplevel.destroy() fail with
+            # "can't delete Tcl command" and leaves the banner stuck open.
+            try:
+                self._live_timer_id = self._window.after(1000, _update)
+            except tk.TclError:
+                return
 
         _update()
+
+    def set_on_hide(self, callback: Callable[[], None]) -> None:
+        """Wire the hide callback when a warning banner switches modes."""
+        self._on_hide = callback
 
     # ── Button handlers ──────────────────────────────────────────────────────
 

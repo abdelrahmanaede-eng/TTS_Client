@@ -188,6 +188,7 @@ class TrayApp:
         self.tracker.set_server_eligible(False)
         self.tracker.set_server_tracking_enabled(False)
         self.tracker.set_server_app_tracking_enabled(False)
+        self.tracker.set_server_presence_check_minutes(None)
         self._server_state_lock = threading.RLock()
         self._server_snapshot: TrackerHelloData | None = None
         self._server_load_state = "loading" if api_client else "not_connected"
@@ -514,6 +515,10 @@ class TrayApp:
         """Apply server-owned tracking, app-tracking, and idle threshold policies."""
         self.tracker.set_server_tracking_enabled(bool(settings and settings.tracking_enabled))
         self.tracker.set_server_app_tracking_enabled(bool(settings and settings.app_tracking))
+        # The Server owns the presence cadence; 0 disables the prompt.
+        self.tracker.set_server_presence_check_minutes(
+            getattr(settings, "presence_check_minutes", None) if settings is not None else None
+        )
         idle_seconds = getattr(settings, "idle_threshold_seconds", None) if settings is not None else None
         if idle_seconds is not None and int(idle_seconds) > 0:
             self.tracker.set_server_idle_threshold_seconds(int(idle_seconds))
@@ -841,6 +846,7 @@ class TrayApp:
                     project_name=project_name,
                     on_retry=self._handle_mc_retry,
                     on_opt_out=self._handle_mc_opt_out,
+                    on_hide=self._handle_mc_hide,
                 )
             except Exception as exc:
                 logger.exception("Could not show Missing Clock-in Banner: %s", exc)
@@ -854,6 +860,8 @@ class TrayApp:
             started_at = info.started_at_utc if info else None
             try:
                 if self._mc_banner is not None:
+                    # A banner created in warning mode had no Hide callback.
+                    self._mc_banner.set_on_hide(self._handle_mc_hide)
                     self._mc_banner.switch_to_remote_active(project_name, started_at, lang)
                     return
                 root = get_ui_root()
@@ -1959,7 +1967,16 @@ class TrayApp:
             if self._icon:
                 self._icon.notify(t("notif_settings_saved", new_config.language), "BUSSMA_TTS")
 
-        show_settings_dialog_async(self.config, on_save, db=self.db)
+        show_settings_dialog_async(
+            self.config,
+            on_save,
+            db=self.db,
+            # The Server-owned cadence is shown read-only in the dialog.
+            server_presence_check_minutes=self.tracker.server_presence_check_minutes,
+            # Projects are Server-owned: the dialog pulls the list with this
+            # client and only caches it (BRD FR-16.10).
+            api_client=self.api_client,
+        )
 
     def _open_dashboard(self) -> None:
         try:
