@@ -73,6 +73,7 @@ from time_tracker.system.tts_auth import (
     save_profile,
 )
 from time_tracker.system.tts_api import (
+    CLOSED_PROJECT_STATUSES,
     TrackerApiClient,
     TrackerApiError,
     TrackerAttendanceState,
@@ -1827,6 +1828,17 @@ class TrayApp:
                 overtime_request.request_id,
             )
             if not clock_in.success or not clock_in.attendance_id:
+                # The Server refuses attendance on a project that stopped
+                # accepting it. Report it as its own condition (not a generic
+                # "blocked") and never retry: the next dialog open fetches a
+                # fresh `clock-in/options`, which excludes archived projects.
+                if str(clock_in.status or "") in CLOSED_PROJECT_STATUSES:
+                    raise TrackerApiError(
+                        200,
+                        "overtime.project_closed",
+                        clock_in.message
+                        or t("overtime.project_closed", lang, project=option.name),
+                    )
                 raise TrackerApiError(
                     200,
                     "overtime.clock_in_blocked",

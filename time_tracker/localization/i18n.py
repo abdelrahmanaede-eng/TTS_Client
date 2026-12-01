@@ -635,6 +635,10 @@ TRANSLATIONS["en"].update({
     ),
     "overtime.reason_required": "A reason is required to start overtime.",
     "overtime.clock_in_blocked": "The server blocked clock-in on this overtime request.",
+    "overtime.project_closed": (
+        "This project is archived and no longer accepts attendance. "
+        "Pick another project, or ask your manager to reactivate it."
+    ),
     "overtime.generic": "The server rejected the overtime request ({code}): {message}",
     "overtime.network_error": "The ERP server is unavailable. Your local data is safe; please try again.",
 })
@@ -669,6 +673,10 @@ TRANSLATIONS["ar"].update({
     ),
     "overtime.reason_required": "يلزم إدخال سبب لبدء الوقت الإضافي.",
     "overtime.clock_in_blocked": "منع السيرفر تسجيل الحضور على طلب الوقت الإضافي هذا.",
+    "overtime.project_closed": (
+        "هذا المشروع مؤرشف ولم يعد يقبل تسجيل الحضور. "
+        "اختر مشروعًا آخر، أو اطلب من مديرك إعادة تنشيطه."
+    ),
     "overtime.generic": "رفض السيرفر طلب الوقت الإضافي ({code}): {message}",
     "overtime.network_error": "سيرفر ERP غير متاح. بياناتك المحلية آمنة؛ يُرجى المحاولة مرة أخرى.",
 })

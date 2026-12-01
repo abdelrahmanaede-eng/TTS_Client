@@ -28,6 +28,12 @@ from time_tracker.system.tts_auth import (
 
 logger = logging.getLogger(__name__)
 
+#: Dashboard endpoints are much heavier than the rest of the API: after a
+#: server deploy the first call can recompute many days of aggregates live and
+#: comfortably exceed the default 10s budget, which the UI would surface as a
+#: spurious ``network_error`` (INT-003).
+TRACKER_DASHBOARD_TIMEOUT_SECONDS = 45
+
 
 def parse_utc_iso(value: str | None, field_name: str) -> datetime | None:
     """Parse an API UTC timestamp without accepting timezone-ambiguous strings."""
@@ -51,12 +57,42 @@ def _format_utc_iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
+def _parse_retry_after(headers: Any) -> int | None:
+    """Return ``Retry-After`` in whole seconds, or None when absent/unusable.
+
+    Only the delay-seconds form is honoured; the HTTP-date form is ignored
+    because the Server's limiter sends a plain number (INT-004).
+    """
+    if headers is None:
+        return None
+    try:
+        raw = headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if raw is None:
+        return None
+    try:
+        seconds = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return seconds if seconds >= 0 else None
+
+
 class TrackerApiError(RuntimeError):
-    def __init__(self, status_code: int | None, code: str, message: str) -> None:
+    def __init__(
+        self,
+        status_code: int | None,
+        code: str,
+        message: str,
+        *,
+        retry_after_seconds: int | None = None,
+    ) -> None:
         super().__init__(message)
         self.status_code = status_code
         self.code = code
         self.message = message
+        #: Parsed ``Retry-After`` header, when the Server sent one (INT-004).
+        self.retry_after_seconds = retry_after_seconds
 
     @property
     def is_temporary(self) -> bool:
@@ -158,6 +194,16 @@ class TrackerOvertimeRequest:
     work_type: str | None
 
 
+#: ``status`` values that mean "this project no longer takes attendance".
+#:
+#: ``ProjectArchived`` is returned once the Server honours ``Project.Active``
+#: (server PR #178); ``ProjectEnded`` is the pre-existing equivalent for a
+#: project that ran past its deadline. Both are terminal: the employee cannot
+#: fix them by retrying, so the Desktop must say so instead of offering a
+#: generic "clock-in blocked".
+CLOSED_PROJECT_STATUSES: frozenset[str] = frozenset({"ProjectArchived", "ProjectEnded"})
+
+
 @dataclass(frozen=True)
 class TrackerClockInResult:
     """Result of an automatic Remote Work clock-in on an overtime request."""
@@ -165,6 +211,10 @@ class TrackerClockInResult:
     attendance_id: str | None
     project_id: str | None
     message: str | None
+    # Server-side rejection reason. ``ProjectArchived`` (and the older
+    # ``ProjectEnded``) mean the project stopped accepting attendance, so the
+    # caller must not treat it as a transient failure worth retrying.
+    status: str | None = None
 
 
 @dataclass(frozen=True)
@@ -180,14 +230,19 @@ class TrackerClockOutResult:
 class TimelineSegment:
     """One activity block returned inside a TrackerDayTimeline.
 
-    ``segment_type`` is normalised to one of: ``worked``, ``idle``,
-    ``meeting``, ``overtime``, ``break``, or ``unknown``.
-    ``started_at_utc`` and ``ended_at_utc`` are ISO-8601 UTC strings ending
-    in ``Z``; ``started_ts`` / ``ended_ts`` are the corresponding Unix-second
-    integers (0 when the string cannot be parsed).
-    ``application`` and ``note`` are optional strings from the server.
+    ``segment_type`` is normalised to one of: ``work``, ``inactive``,
+    ``meeting``, ``overtime``, ``break``, or ``unknown``. These are exactly
+    the names the dashboard template styles (``block-<type>``), so a value
+    never renders without a background or a tooltip label.
+
+    The Server sends ``remote`` (its default), ``overtime`` and ``meeting``;
+    ``remote`` maps to ``work`` (INT-001). ``started_at_utc`` and
+    ``ended_at_utc`` are ISO-8601 UTC strings ending in ``Z``; ``started_ts``
+    / ``ended_ts`` are the corresponding Unix-second integers (0 when the
+    string cannot be parsed). ``application`` and ``note`` are optional
+    strings from the server.
     """
-    segment_type: str           # worked | idle | meeting | overtime | break | unknown
+    segment_type: str           # work | inactive | meeting | overtime | break | unknown
     started_at_utc: str
     ended_at_utc: str
     started_ts: int
@@ -373,8 +428,8 @@ class TrackerApiClient:
         """POST /api/Attendance/tracker/signal — FR-05.1.
 
         Returns True on success (or 409 "already sent"), False on any other
-        rejection. The Server endpoint is not deployed yet, so a 404 is a
-        normal, non-fatal outcome during rollout.
+        rejection. 409 is a success outcome, not a failure: it means an
+        earlier attempt already recorded this Missing Clock-in.
         """
         body: dict[str, Any] = {
             "signalType": "MISSING_CLOCKIN",
@@ -509,6 +564,7 @@ class TrackerApiClient:
                 "/api/Attendance/tracker/dashboard/employee/me"
                 f"?from={from_date.isoformat()}&to={to_date.isoformat()}"
             ),
+            timeout=TRACKER_DASHBOARD_TIMEOUT_SECONDS,
         )
         return parse_tracker_employee_dashboard(payload)
 
@@ -535,6 +591,7 @@ class TrackerApiClient:
         payload = self._authorized_request(
             "GET",
             f"/api/Attendance/tracker/dashboard/client{query}",
+            timeout=TRACKER_DASHBOARD_TIMEOUT_SECONDS,
         )
         return parse_tracker_client_dashboard(payload)
 
@@ -563,10 +620,12 @@ class TrackerApiClient:
         method: str,
         route: str,
         payload: dict[str, Any] | None = None,
+        *,
+        timeout: int | None = None,
     ) -> Any:
         session = self.session
         try:
-            return self._request_once(method, route, payload, session)
+            return self._request_once(method, route, payload, session, timeout=timeout)
         except TrackerApiError as exc:
             if exc.status_code != 401:
                 raise
@@ -575,7 +634,7 @@ class TrackerApiClient:
             force=True,
             expected_access_token=session.access_token,
         )
-        return self._request_once(method, route, payload, refreshed)
+        return self._request_once(method, route, payload, refreshed, timeout=timeout)
 
     def refresh_access_token(
         self,
@@ -639,6 +698,8 @@ class TrackerApiClient:
         route: str,
         payload: dict[str, Any] | None,
         session: TrackerAuthSession,
+        *,
+        timeout: int | None = None,
     ) -> Any:
         body = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {
@@ -655,7 +716,7 @@ class TrackerApiClient:
             method=method,
         )
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            with urlopen(request, timeout=timeout or self.timeout) as response:
                 response_body = response.read()
         except HTTPError as exc:
             try:
@@ -663,7 +724,12 @@ class TrackerApiClient:
             except (UnicodeError, json.JSONDecodeError):
                 error_body = {}
             code, message = problem_details(error_body)
-            raise TrackerApiError(exc.code, code, message) from exc
+            raise TrackerApiError(
+                exc.code,
+                code,
+                message,
+                retry_after_seconds=_parse_retry_after(exc.headers),
+            ) from exc
         except (URLError, TimeoutError, OSError) as exc:
             raise TrackerApiError(None, "network_error", str(exc) or "The ERP server is unavailable.") from exc
 
@@ -883,6 +949,7 @@ def parse_clock_in_result(payload: Any) -> TrackerClockInResult:
         attendance_id=attendance_id,
         project_id=_optional_id(data.get("projectId")),
         message=_optional_string(data.get("message") or data.get("detail")),
+        status=_optional_string(data.get("status")),
     )
 
 
@@ -897,16 +964,34 @@ def parse_clock_out_result(payload: Any) -> TrackerClockOutResult:
     )
 
 
+#: Maps every spelling of a segment type to the vocabulary the dashboard
+#: template styles (``block-work`` / ``block-meeting`` / ``block-overtime`` /
+#: ``block-break`` / ``block-inactive``).
+#:
+#: The Server's ``TrackerSegmentTypes`` emits ``remote`` (its default),
+#: ``overtime`` and ``meeting``. ``remote`` used to fall through to
+#: ``unknown``, so a day of tracked remote time rendered as unstyled
+#: white-on-white blocks with no tooltip (INT-001).
+#:
+#: ``worked``/``idle`` stay as accepted aliases for rows already persisted in
+#: the local timeline cache from earlier builds.
+SEGMENT_TYPE_WORK = "work"
+SEGMENT_TYPE_MEETING = "meeting"
+SEGMENT_TYPE_OVERTIME = "overtime"
+SEGMENT_TYPE_BREAK = "break"
+SEGMENT_TYPE_INACTIVE = "inactive"
+
 _SEGMENT_TYPE_MAP: dict[str, str] = {
-    "worked": "worked",
-    "active": "worked",
-    "work": "worked",
-    "idle": "idle",
-    "inactive": "idle",
-    "meeting": "meeting",
-    "overtime": "overtime",
-    "break": "break",
-    "pause": "break",
+    "remote": SEGMENT_TYPE_WORK,
+    "worked": SEGMENT_TYPE_WORK,
+    "active": SEGMENT_TYPE_WORK,
+    "work": SEGMENT_TYPE_WORK,
+    "idle": SEGMENT_TYPE_INACTIVE,
+    "inactive": SEGMENT_TYPE_INACTIVE,
+    "meeting": SEGMENT_TYPE_MEETING,
+    "overtime": SEGMENT_TYPE_OVERTIME,
+    "break": SEGMENT_TYPE_BREAK,
+    "pause": SEGMENT_TYPE_BREAK,
 }
 
 
