@@ -527,5 +527,52 @@ class TestProjectDtoParsing(unittest.TestCase):
                 parse_projects(bad)
 
 
+class TestArchivedProjectClockIn(unittest.TestCase):
+    """Server PR #178 refuses attendance on an archived project.
+
+    The Server answers ``success: false`` with ``status: "ProjectArchived"``.
+    The Desktop must surface that as a terminal condition, not as the generic
+    "clock-in blocked" — the employee cannot fix it by retrying.
+    """
+
+    def test_parse_clock_in_result_exposes_status(self) -> None:
+        from time_tracker.system.tts_api import parse_clock_in_result
+
+        result = parse_clock_in_result(
+            {
+                "success": False,
+                "status": "ProjectArchived",
+                "message": "Website is archived. It no longer takes attendance.",
+            }
+        )
+        self.assertFalse(result.success)
+        self.assertIsNone(result.attendance_id)
+        self.assertEqual(result.status, "ProjectArchived")
+        self.assertIn("archived", result.message or "")
+
+    def test_parse_clock_in_result_status_is_optional(self) -> None:
+        """Older servers omit `status`; parsing must not break."""
+        from time_tracker.system.tts_api import parse_clock_in_result
+
+        result = parse_clock_in_result({"success": True, "attendanceId": 9})
+        self.assertTrue(result.success)
+        self.assertIsNone(result.status)
+
+    def test_closed_status_set_covers_archived_and_ended(self) -> None:
+        from time_tracker.system.tts_api import CLOSED_PROJECT_STATUSES
+
+        self.assertIn("ProjectArchived", CLOSED_PROJECT_STATUSES)
+        self.assertIn("ProjectEnded", CLOSED_PROJECT_STATUSES)
+
+    def test_project_closed_message_is_translated(self) -> None:
+        """The new key must exist in both languages, or `t()` returns the key."""
+        from time_tracker.localization.i18n import TRANSLATIONS
+
+        for lang in ("en", "ar"):
+            message = TRANSLATIONS[lang].get("overtime.project_closed")
+            self.assertTrue(message, f"missing overtime.project_closed for {lang}")
+            self.assertNotEqual(message, "overtime.project_closed")
+
+
 if __name__ == "__main__":
     unittest.main()

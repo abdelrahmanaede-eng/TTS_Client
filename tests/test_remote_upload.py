@@ -384,3 +384,129 @@ def test_tray_sync_failure_notifies_once_exposes_retry_and_recovers(tmp_path) ->
     submenu_after = tray._build_server_submenu(lambda key, **kw: t(key, "en", **kw))
     labels_after = [item.text for item in submenu_after.items]
     assert t("erp_retry_sync", "en") not in labels_after
+
+
+# ---------------------------------------------------------------------------
+# INT-004: forced flushes are debounced and rate-limited
+# ---------------------------------------------------------------------------
+
+
+def test_rapid_forced_flushes_are_debounced(tmp_path) -> None:
+    """Ten force=True calls inside one window must not fire ten HTTP rounds."""
+    from unittest.mock import MagicMock
+
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    api = MagicMock()
+    api.upload_activity_segments.return_value = TrackerSegmentBatchResult(
+        batch_id="batch-1",
+        results=[
+            TrackerSegmentResult(
+                segment_id=segment_id, status="saved", attendance_id="900", project_id="25", code=None
+            )
+        ],
+        session=None,
+    )
+    api.upload_events.return_value = TrackerEventBatchResult(batch_id="batch-1", results=[])
+
+    uploader = _uploader(db, api)
+    for _ in range(10):
+        uploader.upload_pending(force=True)
+
+    # The first flush goes through; the nine inside the debounce window are no-ops.
+    assert api.upload_activity_segments.call_count == 1
+
+
+def test_forced_flush_allowed_again_after_the_debounce_window(tmp_path) -> None:
+    from unittest.mock import MagicMock, patch
+
+    db = _db(tmp_path)
+    _queue_segment(db)
+    api = MagicMock()
+    api.upload_activity_segments.return_value = TrackerSegmentBatchResult(
+        batch_id="batch-1", results=[], session=None
+    )
+    api.upload_events.return_value = TrackerEventBatchResult(batch_id="batch-1", results=[])
+
+    uploader = _uploader(db, api)
+    with patch("time.monotonic", return_value=1000.0):
+        uploader.upload_pending(force=True)
+    with patch("time.monotonic", return_value=1000.0 + 1.0):
+        uploader.upload_pending(force=True)
+    assert api.upload_activity_segments.call_count == 1
+
+    with patch("time.monotonic", return_value=1000.0 + 6.0):
+        uploader.upload_pending(force=True)
+    assert api.upload_activity_segments.call_count == 2
+
+
+def test_forced_flush_stops_at_the_local_rate_budget(tmp_path) -> None:
+    """Even past the debounce window, the per-minute call budget is enforced."""
+    from unittest.mock import MagicMock, patch
+
+    db = _db(tmp_path)
+    _queue_segment(db)
+    api = MagicMock()
+    api.upload_activity_segments.return_value = TrackerSegmentBatchResult(
+        batch_id="batch-1", results=[], session=None
+    )
+    api.upload_events.return_value = TrackerEventBatchResult(batch_id="batch-1", results=[])
+
+    uploader = _uploader(db, api)
+    # Ten flushes inside one 60s window would be 20 calls; the cap is 15, so
+    # at most seven flushes (14 calls) may pass and the 8th is refused.
+    for step in range(10):
+        with patch("time.monotonic", return_value=1000.0 + step * 6.0):
+            uploader.upload_pending(force=True)
+
+    assert api.upload_activity_segments.call_count == 7
+    # Only Segments are queued here, so the event batch short-circuits before
+    # any HTTP call; the budget still reserved two calls per flush.
+    assert api.upload_events.call_count == 0
+
+
+def test_a_suppressed_forced_flush_keeps_the_rows_queued(tmp_path) -> None:
+    from unittest.mock import MagicMock
+
+    db = _db(tmp_path)
+    _queue_segment(db)
+    api = MagicMock()
+    api.upload_activity_segments.return_value = TrackerSegmentBatchResult(
+        batch_id="batch-1", results=[], session=None
+    )
+    api.upload_events.return_value = TrackerEventBatchResult(batch_id="batch-1", results=[])
+
+    uploader = _uploader(db, api)
+    uploader.upload_pending(force=True)
+    suppressed = uploader.upload_pending(force=True)
+
+    assert suppressed == {"segments": 0, "events": 0}
+    assert db.get_due_remote_segment_outbox(limit=10, now_utc=_iso(BASE + 100), ignore_backoff=True)
+
+
+def test_retry_after_header_extends_the_backoff(tmp_path) -> None:
+    from unittest.mock import MagicMock
+
+    db = _db(tmp_path)
+    _queue_segment(db)
+    api = MagicMock()
+    api.upload_activity_segments.side_effect = TrackerApiError(
+        429, "rate_limited", "Too many requests.", retry_after_seconds=120
+    )
+
+    uploader = _uploader(db, api)
+    uploader.upload_pending(force=True)
+
+    # The row is still held (nothing lost) but is not scheduled before the
+    # Server's Retry-After window elapses.
+    assert db.get_due_remote_segment_outbox(
+        limit=10, now_utc=_iso(BASE + 100), ignore_backoff=False
+    ) == []
+    assert db.get_due_remote_segment_outbox(
+        limit=10, now_utc=_iso(BASE + 200), ignore_backoff=False
+    ) == []
+    # Retry-After (120s from NOW=BASE+150) means due from BASE+270 onward.
+    assert db.get_due_remote_segment_outbox(
+        limit=10, now_utc=_iso(BASE + 280), ignore_backoff=False
+    )
+

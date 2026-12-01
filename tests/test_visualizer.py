@@ -474,5 +474,77 @@ class TestVisualizer(unittest.TestCase):
         self.assertIn("updateServerStatusBanner", html)
 
 
+class TestTimelineBlockStyling(unittest.TestCase):
+    """INT-001: every server segment type must map to a styled CSS class.
+
+    The Server's ``TrackerSegmentTypes`` sends ``remote`` (its default),
+    ``overtime`` and ``meeting``. ``remote`` used to normalise to ``unknown``,
+    which no ``.block-*`` rule matched, so tracked remote time rendered as
+    white text on a white track with no tooltip label.
+    """
+
+    @staticmethod
+    def _segment(segment_type: str, *, application: str | None = None):
+        from time_tracker.system.tts_api import TimelineSegment
+
+        return TimelineSegment(
+            segment_type=segment_type,
+            started_at_utc="2026-11-28T09:00:00Z",
+            ended_at_utc="2026-11-28T10:00:00Z",
+            started_ts=1_764_320_400,
+            ended_ts=1_764_324_000,
+            application=application,
+            note=None,
+            raw={},
+        )
+
+    def _blocks(self, segments: tuple[Any, ...]):
+        from time_tracker.reporting.visualizer import _build_blocks_from_timeline
+
+        return _build_blocks_from_timeline(segments, None)[0]
+
+    def test_server_remote_type_renders_as_work(self):
+        blocks = self._blocks((self._segment("work", application="VS Code"),))
+        self.assertEqual(blocks[0]["type"], "work")
+
+    def test_overtime_and_meeting_types_are_unchanged(self):
+        blocks = self._blocks(
+            (self._segment("overtime"), self._segment("meeting", application="Zoom"))
+        )
+        self.assertEqual([b["type"] for b in blocks], ["overtime", "meeting"])
+
+    def test_unknown_type_still_produces_a_block(self):
+        blocks = self._blocks((self._segment("xyz"),))
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["type"], "xyz")
+
+    def test_inactive_blocks_are_excluded_from_app_blocks(self):
+        from time_tracker.reporting.visualizer import _build_blocks_from_timeline
+
+        status, apps = _build_blocks_from_timeline(
+            (self._segment("inactive", application="LockScreen"),), None
+        )
+        self.assertEqual(status[0]["type"], "inactive")
+        self.assertEqual(apps, [])
+
+    def test_every_emitted_type_has_a_css_rule_and_label(self):
+        """Guard: a future type must not render invisible or unlabelled."""
+        from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
+
+        emitted = ("work", "inactive", "meeting", "overtime", "break", "unknown")
+        for segment_type in emitted:
+            self.assertIn(
+                f".block-{segment_type} ",
+                DASHBOARD_TEMPLATE,
+                f"missing CSS rule for block-{segment_type}",
+            )
+        for segment_type in ("work", "inactive", "meeting", "overtime", "break"):
+            self.assertIn(
+                f"{segment_type}: 'tip.",
+                DASHBOARD_TEMPLATE,
+                f"missing tooltip label for {segment_type}",
+            )
+
+
 if __name__ == "__main__":
     unittest.main()

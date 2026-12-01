@@ -22,6 +22,12 @@ __pycache__/
 *.p12
 github_token.bin
 
+# Ad-hoc test / debug capture files that must never be committed
+stdout.txt
+stderr.txt
+test_full.txt
+*_old.txt
+
 # OS files
 Thumbs.db
 .DS_Store

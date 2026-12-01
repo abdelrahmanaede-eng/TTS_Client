@@ -649,6 +649,9 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .block-overtime { background: var(--overtime); }
   .block-break { background: var(--break); }
   .block-inactive { background: var(--idle); }
+  /* A server type this build does not know must still be visible: without a
+     background it would be white text on a white track. */
+  .block-unknown { background: var(--work); opacity: 0.55; }
 
   /* ---------------- Tooltip ---------------- */
   #timeline-tooltip {
@@ -1990,9 +1993,11 @@ function renderSessions() {
    9. Timeline
    ===================================================================== */
 // Server block labels are English ("Work", "Break"); translate by type.
+// Keys match the normalised types emitted by tts_api._SEGMENT_TYPE_MAP.
 const BLOCK_LABEL_KEYS = {
   work: 'tip.worked', meeting: 'tip.meeting', overtime: 'tip.overtime',
-  break: 'tip.break', inactive: 'tip.inactive', idle: 'tip.inactive'
+  break: 'tip.break', inactive: 'tip.inactive', idle: 'tip.inactive',
+  worked: 'tip.worked'
 };
 function blockLabel(b) {
   const key = BLOCK_LABEL_KEYS[String(b.type || '').toLowerCase()];

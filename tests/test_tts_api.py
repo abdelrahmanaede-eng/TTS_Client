@@ -172,6 +172,33 @@ def test_get_tracker_timeline_fetches_the_requested_day_and_parses_finality(
     assert timeline.segments == (), "empty segments list should produce empty tuple"
 
 
+def test_timeline_normalises_every_server_segment_type() -> None:
+    """INT-001: the Server's own vocabulary must map to styled template names."""
+    segment_types = {
+        "remote": "work",
+        "Remote": "work",
+        "worked": "work",
+        "active": "work",
+        "idle": "inactive",
+        "inactive": "inactive",
+        "meeting": "meeting",
+        "overtime": "overtime",
+        "break": "break",
+        "pause": "break",
+        "something-new": "unknown",
+    }
+    for wire_type, expected in segment_types.items():
+        segment = tts_api._parse_timeline_segment(
+            {
+                "type": wire_type,
+                "startedAtUtc": "2026-11-28T09:00:00Z",
+                "endedAtUtc": "2026-11-28T10:00:00Z",
+            }
+        )
+        assert segment is not None, wire_type
+        assert segment.segment_type == expected, f"{wire_type} -> {segment.segment_type}"
+
+
 def test_timeline_parses_meeting_and_worked_segments(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -218,7 +245,7 @@ def test_timeline_parses_meeting_and_worked_segments(
     assert len(timeline.segments) == 4, f"Expected 4 parseable segments, got {len(timeline.segments)}"
 
     worked = timeline.segments[0]
-    assert worked.segment_type == "worked"
+    assert worked.segment_type == "work"
     assert worked.application == "VS Code"
     assert worked.started_ts > 0
     assert worked.ended_ts > worked.started_ts
@@ -229,7 +256,7 @@ def test_timeline_parses_meeting_and_worked_segments(
     assert meeting.note == "Sprint planning"
 
     idle = timeline.segments[2]
-    assert idle.segment_type == "idle"
+    assert idle.segment_type == "inactive"
     assert idle.application is None
 
     zoom = timeline.segments[3]
@@ -643,3 +670,101 @@ def test_clock_out_remote_sends_full_payload(monkeypatch: pytest.MonkeyPatch) ->
     assert result.success is True
     assert result.attendance_id == "900"
     assert result.clock_out_at_utc == "2026-11-30T15:00:00.000Z"
+
+
+# ---------------------------------------------------------------------------
+# INT-003: dashboard calls get a longer timeout than the rest of the API
+# ---------------------------------------------------------------------------
+
+_DASHBOARD_PAYLOAD = {
+    "selected_date": "2026-11-28",
+    "days": {"2026-11-28": {}},
+    "available_dates": ["2026-11-28"],
+    "comparison": {},
+}
+
+
+def test_dashboard_calls_use_the_extended_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[int] = []
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        timeouts.append(timeout)
+        return _Response(_DASHBOARD_PAYLOAD)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    client = tts_api.TrackerApiClient(_session())
+    client.get_client_dashboard(date(2026, 11, 28), "Africa/Cairo")
+
+    assert timeouts == [tts_api.TRACKER_DASHBOARD_TIMEOUT_SECONDS]
+    assert tts_api.TRACKER_DASHBOARD_TIMEOUT_SECONDS > tts_api.TRACKER_AUTH_TIMEOUT_SECONDS
+
+
+def test_non_dashboard_calls_keep_the_default_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[int] = []
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        timeouts.append(timeout)
+        return _Response(None)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    tts_api.TrackerApiClient(_session()).get_current_session()
+
+    assert timeouts == [tts_api.TRACKER_AUTH_TIMEOUT_SECONDS]
+
+
+# ---------------------------------------------------------------------------
+# INT-004: Retry-After is surfaced on the error and honoured by the uploader
+# ---------------------------------------------------------------------------
+
+
+def test_rate_limited_error_exposes_retry_after(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_urlopen(request: object, timeout: int) -> None:
+        import email.message
+
+        headers = email.message.Message()
+        headers["Retry-After"] = "42"
+        raise HTTPError(
+            request.full_url,
+            429,
+            "Too Many Requests",
+            headers,
+            io.BytesIO(b'{"code":"rate_limited","detail":"Too many requests."}'),
+        )
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+
+    with pytest.raises(tts_api.TrackerApiError) as caught:
+        tts_api.TrackerApiClient(_session()).get_current_session()
+
+    assert caught.value.status_code == 429
+    assert caught.value.is_temporary is True
+    assert caught.value.retry_after_seconds == 42
+
+
+def test_missing_retry_after_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fake_urlopen(request: object, timeout: int) -> None:
+        raise HTTPError(
+            request.full_url,
+            429,
+            "Too Many Requests",
+            None,
+            io.BytesIO(b'{"code":"rate_limited","detail":"Too many requests."}'),
+        )
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+
+    with pytest.raises(tts_api.TrackerApiError) as caught:
+        tts_api.TrackerApiClient(_session()).get_current_session()
+
+    assert caught.value.retry_after_seconds is None
+
+
+def test_retry_after_helper_ignores_the_http_date_form() -> None:
+    import email.message
+
+    headers = email.message.Message()
+    headers["Retry-After"] = "Wed, 21 Oct 2026 07:28:00 GMT"
+    assert tts_api._parse_retry_after(headers) is None
+
+    headers["Retry-After"] = "-5"
+    assert tts_api._parse_retry_after(headers) is None

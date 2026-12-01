@@ -29,6 +29,8 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable
@@ -45,6 +47,16 @@ MAX_RETRY_DELAY_SECONDS = 300
 #: A non-retryable batch failure (e.g. an invalid payload) is held for support
 #: instead of being retried unchanged every cycle.
 PERMANENT_HOLD_SECONDS = 86400
+
+#: The Server rate-limits every tracker write route under the
+#: ``attendance-punch`` policy (20 calls/minute per user). A forced flush sends
+#: up to two batches (segments + events), so several forced flushes in one
+#: minute can exhaust the budget. Nothing is lost when that happens — 429 is
+#: treated as temporary — but uploads stall, so forced flushes are debounced
+#: and the local call count is capped below the server limit (INT-004).
+FORCED_UPLOAD_MIN_INTERVAL_SECONDS = 5
+RATE_LIMIT_WINDOW_SECONDS = 60.0
+RATE_LIMIT_MAX_CALLS_PER_WINDOW = 15
 
 
 def _format_epoch(epoch: int) -> str:
@@ -95,6 +107,10 @@ class RemoteUploader:
         self._now_fn = now_fn or (lambda: datetime.now(timezone.utc))
         self._last_segments_failed = False
         self._last_events_failed = False
+        # Rate-limit bookkeeping (monotonic seconds).
+        self._rate_lock = threading.Lock()
+        self._last_forced_flush_monotonic: float | None = None
+        self._recent_call_monotonic: list[float] = []
 
     @property
     def last_upload_failed(self) -> bool:
@@ -113,11 +129,44 @@ class RemoteUploader:
             return 0
 
     def upload_pending(self, *, force: bool = False) -> dict[str, int]:
-        """Send at most one Segment batch and one event batch."""
+        """Send at most one Segment batch and one event batch.
+
+        ``force=True`` bypasses the per-item backoff, but it is debounced and
+        rate-limited so repeated forced flushes cannot exhaust the Server's
+        ``attendance-punch`` budget (20 calls/minute per user). A suppressed
+        call is a no-op: the rows stay in the Outbox and the next scheduled
+        cycle picks them up, so nothing is lost.
+        """
+        if force and not self._forced_flush_allowed():
+            logger.debug("Skipping a forced upload: rate budget or debounce window.")
+            return {"segments": 0, "events": 0}
         counts = {"segments": 0, "events": 0}
         counts["segments"] = self.send_segments(force=force)
         counts["events"] = self.send_events(force=force)
         return counts
+
+    # ------------------------------------------------------------------
+    # Rate-limit gate
+    # ------------------------------------------------------------------
+    def _forced_flush_allowed(self) -> bool:
+        """Return True if a forced flush may run right now, and record it."""
+        now = time.monotonic()
+        with self._rate_lock:
+            if self._last_forced_flush_monotonic is not None:
+                elapsed = now - self._last_forced_flush_monotonic
+                if elapsed < FORCED_UPLOAD_MIN_INTERVAL_SECONDS:
+                    return False
+            # Drop calls that left the rolling window.
+            window_start = now - RATE_LIMIT_WINDOW_SECONDS
+            self._recent_call_monotonic = [
+                ts for ts in self._recent_call_monotonic if ts > window_start
+            ]
+            # Reserve two calls: one Segment batch and one event batch.
+            if len(self._recent_call_monotonic) + 2 > RATE_LIMIT_MAX_CALLS_PER_WINDOW:
+                return False
+            self._recent_call_monotonic.extend((now, now))
+            self._last_forced_flush_monotonic = now
+            return True
 
     # ------------------------------------------------------------------
     # Segments
@@ -180,7 +229,7 @@ class RemoteUploader:
             # 401 is a temporary state: retain and retry after sign-in.
             transient = exc.is_temporary or exc.status_code == 401
             for row in rows:
-                self._fail_segment(row, exc.code, transient)
+                self._fail_segment(row, exc.code, transient, exc.retry_after_seconds)
             return 0
         except Exception as exc:  # pragma: no cover - defensive
             for row in rows:
@@ -316,12 +365,22 @@ class RemoteUploader:
             server_ack_status="outside",
         )
 
-    def _fail_segment(self, row: dict[str, Any], code: str | None, temporary: bool) -> None:
+    def _fail_segment(
+        self,
+        row: dict[str, Any],
+        code: str | None,
+        temporary: bool,
+        hint_seconds: int | None = None,
+    ) -> None:
         self._last_segments_failed = True
         segment_id = str(row.get("segment_id") or "")
         if not segment_id:
             return
-        retry_after = self._retry_after(row.get("attempt_count")) if temporary else self._hold_after()
+        retry_after = (
+            self._retry_after(row.get("attempt_count"), hint_seconds)
+            if temporary
+            else self._hold_after()
+        )
         try:
             self.db.update_remote_segment_outbox_state(
                 segment_id=segment_id,
@@ -380,7 +439,7 @@ class RemoteUploader:
         except TrackerApiError as exc:
             transient = exc.is_temporary or exc.status_code == 401
             for row in usable:
-                self._fail_event(row, exc.code, transient)
+                self._fail_event(row, exc.code, transient, exc.retry_after_seconds)
             return 0
         except Exception as exc:  # pragma: no cover - defensive
             for row in usable:
@@ -404,13 +463,23 @@ class RemoteUploader:
                 self._fail_event(row, item.code or "unknown_status", True)
         return handled
 
-    def _fail_event(self, row: dict[str, Any], code: str | None, temporary: bool) -> None:
+    def _fail_event(
+        self,
+        row: dict[str, Any],
+        code: str | None,
+        temporary: bool,
+        hint_seconds: int | None = None,
+    ) -> None:
         self._last_events_failed = True
         try:
             ts = int(row["event_ts"])
         except (KeyError, TypeError, ValueError):
             return
-        retry_after = self._retry_after(row.get("attempt_count")) if temporary else self._hold_after()
+        retry_after = (
+            self._retry_after(row.get("attempt_count"), hint_seconds)
+            if temporary
+            else self._hold_after()
+        )
         try:
             self.db.update_remote_event_outbox_state(
                 event_ts=ts,
@@ -436,12 +505,17 @@ class RemoteUploader:
             return [row for row in rows if str(row.get("batch_id") or "") == batch_id], batch_id
         return [row for row in rows if not row.get("batch_id")], str(uuid.uuid4())
 
-    def _retry_after(self, attempt_count: object) -> str:
+    def _retry_after(self, attempt_count: object, hint_seconds: int | None = None) -> str:
         try:
             attempts = int(attempt_count or 0)
         except (TypeError, ValueError):
             attempts = 0
         delay = retry_delay_seconds(attempts + 1)
+        # A ``Retry-After`` from the Server's limiter wins when it asks for a
+        # longer wait than the computed backoff; shorten only down to the
+        # backoff floor so a 0-second hint cannot cause a hot loop (INT-004).
+        if hint_seconds is not None:
+            delay = max(delay, min(int(hint_seconds), MAX_RETRY_DELAY_SECONDS))
         return datetime.fromtimestamp(self._now_fn().timestamp() + delay, tz=timezone.utc).isoformat(
             timespec="milliseconds"
         ).replace("+00:00", "Z")

@@ -178,7 +178,8 @@ def _build_blocks_from_timeline(
     the JS ``renderTimeline()`` function already knows how to render:
 
     ``status_blocks``  — one entry per segment, type drives CSS class
-        ``block-worked | block-idle | block-meeting | block-overtime | block-break | block-unknown``
+        ``block-work | block-inactive | block-meeting | block-overtime | block-break``
+        (plus ``block-unknown`` as a last-resort fallback styled like work)
 
     ``app_blocks``     — one entry per segment that carries an application
         name, coloured by application so the same app always gets the same
@@ -236,7 +237,7 @@ def _build_blocks_from_timeline(
             "app": seg.application or "",
         })
 
-        if seg.application and seg.segment_type not in ("idle",):
+        if seg.application and seg.segment_type != "inactive":
             app_name = seg.application
             if app_name not in app_colour_index:
                 idx = len(app_colour_index) % len(_APP_COLOURS)
@@ -422,6 +423,34 @@ class DashboardDataService:
             self._cache.clear()
 
     @staticmethod
+    def _fetch_dashboard_with_retry(
+        client: "TrackerApiClient",
+        *,
+        target_date: date | None,
+        time_zone_id: str | None,
+    ) -> Any:
+        """Fetch the dashboard, retrying once after a transient network error.
+
+        The Server recomputes the dashboard lazily, so the first request after
+        a deploy can be slow enough to lose the connection even with the
+        extended dashboard timeout. One silent retry turns that into a slightly
+        slower load instead of an error card (INT-003).
+        """
+        try:
+            return client.get_client_dashboard(
+                target_date=target_date,
+                time_zone_id=time_zone_id,
+            )
+        except TrackerApiError as exc:
+            if exc.code != "network_error":
+                raise
+            logger.info("Dashboard fetch lost the connection; retrying once.")
+            return client.get_client_dashboard(
+                target_date=target_date,
+                time_zone_id=time_zone_id,
+            )
+
+    @staticmethod
     def _identity_prefix(client: "TrackerApiClient") -> str:
         """Return a stable tenant+user key to namespace per-identity cache entries.
 
@@ -474,7 +503,8 @@ class DashboardDataService:
                         return copy.deepcopy(cached.payload)
 
             try:
-                raw_result = client.get_client_dashboard(
+                raw_result = self._fetch_dashboard_with_retry(
+                    client,
                     target_date=d,
                     time_zone_id=time_zone_id,
                 )

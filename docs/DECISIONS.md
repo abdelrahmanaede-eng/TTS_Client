@@ -949,3 +949,86 @@ FR-02.1, FR-03.5). Full evidence chain in `../PROJECTS_READONLY_ANALYSIS.md`; bu
   two rows. Found during final verification: the seed set went from 7 rows (2 duplicate names,
   3 zero-work rows) to 5 clean rows.
 
+
+---
+
+## 39. Integration audit follow-ups (2026-12-01)
+
+Response to the Server team's static integration audit (`INT-001` … `INT-005`).
+Each item was verified against both codebases before any change; one item was
+closed as not applicable.
+
+### INT-001 — server timeline blocks were unstyled (P1, fixed)
+
+The Server's `TrackerSegmentTypes` sends `remote` (its default), `overtime` and
+`meeting`, but `_SEGMENT_TYPE_MAP` had no `remote` entry, so every tracked
+remote segment normalised to `unknown`. The template defines
+`.block-work/-meeting/-overtime/-break/-inactive` and nothing for `unknown`, so
+a full day of remote work rendered as white text on a white track with no
+tooltip label.
+
+- `remote`, `worked`, `active`, `work` → `work`; `idle`, `inactive` → `inactive`.
+- `TimelineSegment.segment_type` now documents exactly the template's
+  vocabulary, so a value can never be emitted that has no CSS rule.
+- `.block-unknown` added as a last-resort fallback (work colour at 55% opacity)
+  so a future server type degrades visibly rather than invisibly.
+- `BLOCK_LABEL_KEYS` covers `work`/`worked`/`inactive`/`idle`.
+- The `visualizer.py` app-block filter moved from `not in ("idle",)` to
+  `!= "inactive"`.
+
+### INT-002 — `client-sessions` is never uploaded (not applicable)
+
+**Deliberately not implemented.** The desktop never calls
+`POST api/Attendance/tracker/client-sessions`; it uploads only
+`activity-segments` and `events`, and neither payload carries a project id —
+`segment_wire_payload()` states the contract directly: *"The client never sends
+a project ID: the Server derives the project from the attendance session."*
+`add_past_session()` has no production caller (only scripts and tests), and live
+capture opens `break` sessions with no project.
+
+Sending local meeting/overtime data through `client-sessions` is therefore a
+**new product capability**, not a defect. Per the user's decision (2026-12-01):
+**mobile owns that flow; the desktop stays out of it.** Revisit only if Product
+asks for desktop-side session upload.
+
+### INT-003 — dashboard calls used the 10 s global timeout (fixed)
+
+Dashboard endpoints recompute aggregates lazily, so the first call after a
+deploy can exceed 10 s and was surfaced as a spurious `network_error`.
+
+- `TRACKER_DASHBOARD_TIMEOUT_SECONDS = 45`, applied to
+  `dashboard/client` and `dashboard/employee/me` only.
+- `_authorized_request` / `_request_once` accept a per-call `timeout`.
+- `_fetch_dashboard_with_retry()` retries exactly once on `code ==
+  "network_error"` and never on a real HTTP status, so a broken server still
+  fails fast.
+
+### INT-004 — forced uploads could burst past the rate limit (fixed)
+
+Every tracker write route shares the `attendance-punch` policy
+(20 calls/minute/user). `upload_pending(force=True)` bypassed backoff, and a
+forced flush can spend two calls (segments + events).
+
+- Forced flushes debounce at `FORCED_UPLOAD_MIN_INTERVAL_SECONDS = 5`.
+- A rolling 60 s counter caps local calls at `RATE_LIMIT_MAX_CALLS_PER_WINDOW =
+  15`, reserving two per flush.
+- A suppressed forced flush is a **no-op, not an error**: rows stay queued and
+  the next scheduled cycle drains them. Nothing is lost.
+- `TrackerApiError.retry_after_seconds` now carries the parsed `Retry-After`
+  header (delay-seconds form only), and the uploader uses
+  `max(backoff, Retry-After)` clamped to `MAX_RETRY_DELAY_SECONDS`, so a longer
+  server hint is honoured but a `0` cannot cause a hot loop.
+
+### INT-005 — cleanup (done)
+
+- The `send_missing_clockin_signal` docstring no longer claims the endpoint is
+  undeployed; 409 is documented as a success outcome and still returns `True`.
+- `stdout.txt`, `stderr.txt`, `test_full.txt`, `_css_old.txt` were verified free
+  of tokens, emails and tenant names, backed up outside the repo, then removed;
+  `.gitignore` now blocks them.
+- `TRACKER_API_BASE_URL` override **already exists, nothing to add.**
+  `TRACKER_API_BASE_URL` is only a default: `TrackerAuthClient.__init__(base_url=...)`
+  accepts an override, the value is validated as HTTPS with no credentials,
+  query or fragment, and the persisted `TrackerAuthProfile.server_url` is what
+  every subsequent request actually uses. A separate environment override would
+  duplicate a mechanism that is already there.
