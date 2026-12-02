@@ -17,12 +17,14 @@ from time_tracker.system.tts_api import (
     TrackerApiClient,
     TrackerApiError,
     TrackerHelloData,
+    TrackerOvertimeDecision,
     TrackerReauthenticationRequired,
     TrackerServerSettings,
     TrackerWorkSession,
     local_time_zone_id,
     parse_hello,
     parse_day_final,
+    parse_overtime_decision,
     parse_session,
     parse_settings,
 )
@@ -34,6 +36,7 @@ SESSION_CHANGED = "SessionChanged"
 SETTINGS_CHANGED = "SettingsChanged"
 RELOGIN_REQUIRED = "ReloginRequired"
 DAY_FINAL = "DayFinal"
+OVERTIME_REQUEST_CHANGED = "OvertimeRequestChanged"
 RECONNECT_DELAYS_SECONDS = (1, 3, 5, 10, 15)
 HELLO_TIMEOUT_SECONDS = 15
 STABLE_CONNECTION_SECONDS = 60
@@ -68,6 +71,7 @@ class TrackerSignalRClient:
         on_relogin_required: Callable[[str | None], None],
         on_status_changed: Callable[[str], None],
         on_day_final: Callable[[dict[str, Any]], None] | None = None,
+        on_overtime_request_changed: Callable[[TrackerOvertimeDecision], None] | None = None,
         connection_factory: ConnectionFactory | None = None,
         hello_timeout: int = HELLO_TIMEOUT_SECONDS,
         reconnect_delays: tuple[int, ...] = RECONNECT_DELAYS_SECONDS,
@@ -79,6 +83,7 @@ class TrackerSignalRClient:
         self._on_relogin_required = on_relogin_required
         self._on_status_changed = on_status_changed
         self._on_day_final = on_day_final
+        self._on_overtime_request_changed = on_overtime_request_changed
         self._connection_factory = connection_factory or self._build_connection
         self._hello_timeout = hello_timeout
         self._reconnect_delays = reconnect_delays
@@ -175,6 +180,22 @@ class TrackerSignalRClient:
             handler(payload)
         except Exception:
             logger.exception("Could not apply a TTS DayFinal update.")
+
+    def handle_overtime_request_changed(self, arguments: Any) -> None:
+        """Validate and forward the Server's overtime decision (FR-17.7)."""
+        try:
+            value = _single_argument(arguments, OVERTIME_REQUEST_CHANGED)
+            decision = parse_overtime_decision(value)
+        except TrackerApiError as exc:
+            logger.warning("Ignoring invalid OvertimeRequestChanged payload: %s", exc.message)
+            return
+        handler = self._on_overtime_request_changed
+        if handler is None:
+            return
+        try:
+            handler(decision)
+        except Exception:
+            logger.exception("Could not apply a TTS OvertimeRequestChanged update.")
 
     def handle_relogin_required(self, arguments: Any) -> None:
         try:
@@ -365,6 +386,7 @@ class TrackerSignalRClient:
         connection.on(SETTINGS_CHANGED, self.handle_settings_changed)
         connection.on(RELOGIN_REQUIRED, self.handle_relogin_required)
         connection.on(DAY_FINAL, self.handle_day_final)
+        connection.on(OVERTIME_REQUEST_CHANGED, self.handle_overtime_request_changed)
         connection.on_close(self._closed_event.set)
         connection.on_error(self._on_hub_error)
         self._set_status("connecting")

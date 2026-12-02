@@ -14,9 +14,11 @@ from time_tracker.localization.i18n import t
 from time_tracker.system.tts_api import (
     TrackerAttendanceState,
     TrackerHelloData,
+    TrackerOvertimeDecision,
     TrackerServerSettings,
     TrackerShift,
     TrackerWorkSession,
+    parse_overtime_decision,
     parse_session,
 )
 from time_tracker.ui.tray import TrayApp
@@ -320,3 +322,57 @@ def test_tray_emits_connection_lost_notification_once_on_disconnect(tmp_path: Pa
     assert notifications == [
         (t("notif_connection_lost", "en"), t("notif_connection_lost_title", "en"))
     ]
+
+
+def test_overtime_decision_notifies_once_per_request_and_status(tmp_path: Path) -> None:
+    """FR-17.7: the Server decides; the Desktop announces it exactly once."""
+    tray, _, notifications = _make_tray(tmp_path)
+    tray._on_signalr_overtime_request_changed(
+        TrackerOvertimeDecision(request_id="481", status="Approved")
+    )
+    # A replayed decision (reconnect, duplicate Server event) stays silent.
+    tray._on_signalr_overtime_request_changed(
+        TrackerOvertimeDecision(request_id="481", status="approved")
+    )
+    assert notifications == [
+        (
+            t("notif_overtime_approved", "en", request_id="481"),
+            t("notif_overtime_approved_title", "en"),
+        )
+    ]
+
+    notifications.clear()
+    tray._on_signalr_overtime_request_changed(
+        TrackerOvertimeDecision(request_id="481", status="Rejected")
+    )
+    assert notifications == [
+        (
+            t("notif_overtime_rejected", "en", request_id="481"),
+            t("notif_overtime_rejected_title", "en"),
+        )
+    ]
+
+    # Pending is not a decision and must not be announced.
+    notifications.clear()
+    tray._on_signalr_overtime_request_changed(
+        TrackerOvertimeDecision(request_id="482", status="Pending")
+    )
+    assert notifications == []
+
+
+def test_parse_overtime_decision_reads_optional_review_fields() -> None:
+    parsed = parse_overtime_decision(
+        {
+            "requestId": 481,
+            "status": "Approved",
+            "reviewedAtUtc": "2026-12-02T09:00:00Z",
+            "reason": "Approved by PM",
+        }
+    )
+    assert parsed.request_id == "481"
+    assert parsed.status == "Approved"
+    assert parsed.reviewed_at_utc == "2026-12-02T09:00:00.000Z"
+    assert parsed.reason == "Approved by PM"
+
+    minimal = parse_overtime_decision({"requestId": "482", "status": "Rejected"})
+    assert minimal.reviewed_at_utc is None and minimal.reason is None

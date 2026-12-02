@@ -79,6 +79,7 @@ from time_tracker.system.tts_api import (
     TrackerAttendanceState,
     TrackerDayTimeline,
     TrackerHelloData,
+    TrackerOvertimeDecision,
     TrackerOvertimeRequest,
     TrackerProjectOption,
     TrackerReauthenticationRequired,
@@ -228,6 +229,7 @@ class TrayApp:
         self._was_connected_to_server: bool = False
         self._connection_lost_notified: bool = False
         self._notified_overtime_ids: set[str] = set()
+        self._notified_overtime_decisions: set[tuple[str, str]] = set()
         self._remote_sync_failed: bool = False
         self._official_day_timelines: dict[str, TrackerDayTimeline] = {}
         self._server_request_in_progress = False
@@ -247,6 +249,7 @@ class TrayApp:
                 on_relogin_required=self._on_signalr_relogin_required,
                 on_status_changed=self._on_signalr_status_changed,
                 on_day_final=self._on_signalr_day_final,
+                on_overtime_request_changed=self._on_signalr_overtime_request_changed,
             )
             if api_client is not None
             else None
@@ -737,6 +740,32 @@ class TrayApp:
             name="TrackerFinalizedDayRefresh",
             daemon=True,
         ).start()
+
+    def _on_signalr_overtime_request_changed(self, decision: TrackerOvertimeDecision) -> None:
+        """FR-17.7: announce the Server's approval or rejection, once per decision.
+
+        The Server owns the decision; the Desktop only reports it. ``Pending``
+        and any other status stay silent, so re-sending the same request does
+        not turn into a notification.
+        """
+        status = (decision.status or "").strip().casefold()
+        if status == "approved":
+            key = (decision.request_id, "approved")
+            message_key, title_key = "notif_overtime_approved", "notif_overtime_approved_title"
+        elif status == "rejected":
+            key = (decision.request_id, "rejected")
+            message_key, title_key = "notif_overtime_rejected", "notif_overtime_rejected_title"
+        else:
+            return
+        with self._server_state_lock:
+            if key in self._notified_overtime_decisions:
+                return
+            self._notified_overtime_decisions.add(key)
+        language = self.config.language
+        self._on_notification(
+            t(message_key, language, request_id=decision.request_id),
+            t(title_key, language),
+        )
 
     def _refresh_finalized_day(self, payload: dict[str, Any]) -> None:
         api_client = self.api_client

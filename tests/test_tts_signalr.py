@@ -166,6 +166,7 @@ def test_initial_connection_uses_hub_url_bearer_and_invokes_hello(
         "SettingsChanged",
         "ReloginRequired",
         "DayFinal",
+        "OvertimeRequestChanged",
     }
     method, arguments = hub.invocations[0]
     assert method == "Hello"
@@ -685,3 +686,25 @@ def test_logout_confirmation_does_not_block_tray_and_handles_both_answers(
     monkeypatch.setattr(tray, "win32_message_box", lambda *_args: 6)
     app._confirm_logout_worker()
     assert logout_calls == [True]
+
+
+def test_overtime_request_changed_handler_forwards_a_parsed_decision() -> None:
+    """FR-17.7: the hub payload reaches the tray as a parsed decision."""
+    seen = []
+    client = tts_signalr.TrackerSignalRClient(
+        _ApiClient(),
+        on_hello=lambda _snapshot: None,
+        on_session_changed=lambda _session: None,
+        on_settings_changed=lambda _settings: None,
+        on_relogin_required=lambda _reason: None,
+        on_status_changed=lambda _status: None,
+        on_overtime_request_changed=seen.append,
+    )
+    client.handle_overtime_request_changed([{"requestId": 481, "status": "Approved"}])
+    assert [(decision.request_id, decision.status) for decision in seen] == [
+        ("481", "Approved")
+    ]
+
+    # A decision without a status cannot be announced.
+    client.handle_overtime_request_changed([{"requestId": 481}])
+    assert len(seen) == 1

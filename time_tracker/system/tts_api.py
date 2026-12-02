@@ -200,6 +200,20 @@ class TrackerOvertimeRequest:
     work_type: str | None
 
 
+@dataclass(frozen=True)
+class TrackerOvertimeDecision:
+    """The Server's decision on an overtime request (``OvertimeRequestChanged``).
+
+    FR-17.7: the Desktop can only announce a decision it was told about.
+    ``status`` is the Server's request status (``Approved`` / ``Rejected``) and
+    ``reason`` is the reviewer's note when the Server includes one.
+    """
+    request_id: str
+    status: str
+    reviewed_at_utc: str | None = None
+    reason: str | None = None
+
+
 #: ``status`` values that mean "this project no longer takes attendance".
 #:
 #: ``ProjectArchived`` is returned once the Server honours ``Project.Active``
@@ -836,6 +850,28 @@ def parse_session(value: Any) -> TrackerWorkSession | None:
         is_open=is_open,
         tracker_allowed=tracker_allowed,
         close_reason=_optional_string(data.get("closeReason")),
+    )
+
+
+def parse_overtime_decision(value: Any) -> TrackerOvertimeDecision:
+    """Parse the ``OvertimeRequestChanged`` hub payload (FR-17.7).
+
+    ``requestId`` and ``status`` are required: a decision without them cannot be
+    announced. The review time and the reviewer's note stay optional so a
+    minimal Server payload still parses.
+    """
+    data = _require_object(value, "Overtime request decision")
+    request_id = _required_id(data, "requestId")
+    if request_id is None:
+        raise _invalid_response("Overtime request decision requestId is required.")
+    status = _required_string(data, "status")
+    return TrackerOvertimeDecision(
+        request_id=request_id,
+        status=str(status),
+        reviewed_at_utc=_optional_utc(
+            data.get("reviewedAtUtc"), "Overtime request decision reviewedAtUtc"
+        ),
+        reason=_optional_string(data.get("reason")) or _optional_string(data.get("note")),
     )
 
 
