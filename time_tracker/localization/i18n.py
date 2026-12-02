@@ -793,6 +793,10 @@ TRANSLATIONS["en"].update({
     "theme_dark": "Dark",
     "theme_warm": "Warm",
     "theme_hint": "Applies to the web dashboard. Reopen the dashboard after saving.",
+    # Settings card title for retention/backup. It used to reuse the
+    # "retention days" field label as the section heading, which read as a
+    # duplicated prompt above the prompt.
+    "sec_data": "Data & retention",
 })
 TRANSLATIONS["ar"].update({
     "sec_dashboard": "شكل الداشبورد",
@@ -800,4 +804,5 @@ TRANSLATIONS["ar"].update({
     "theme_dark": "داكن",
     "theme_warm": "دافي",
     "theme_hint": "يُطبَّق على داشبورد الويب. أعد فتح الداشبورد بعد الحفظ.",
+    "sec_data": "البيانات والاحتفاظ",
 })
