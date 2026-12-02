@@ -16,6 +16,7 @@ Only the items owned by the Desktop team live here:
 from __future__ import annotations
 
 import os
+import sqlite3
 import threading
 import time
 from datetime import date, datetime, timedelta, timezone
@@ -511,3 +512,32 @@ def test_reconciled_close_clears_the_stored_session(tmp_path) -> None:
     assert app._server_snapshot.session is None
     assert db.get_active_remote_work_session() is None
     assert tracker.remote_work_session_active is False
+
+
+# ---------------------------------------------------------------------------
+# #10 — remote work has no breaks (product decision, 2026-12-02)
+# ---------------------------------------------------------------------------
+
+
+def test_a_remote_session_never_creates_a_break(tmp_path) -> None:
+    """Opening and closing a remote session must not leave a break behind."""
+    clock = Clock(datetime(2026, 12, 2, 9, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(tracker, session=None)
+    app.db = db
+    app._remote_uploader = None
+    app._remote_collector = None
+    app._request_remote_flush = lambda attendance_id=None: None
+    app._sync_remote_work_snapshot = TrayApp._sync_remote_work_snapshot.__get__(app, TrayApp)
+
+    app._sync_remote_work_snapshot(_open_session(), "signalr")
+    app._sync_remote_work_snapshot(None, "signalr")
+
+    with sqlite3.connect(db.db_path) as conn:
+        breaks = conn.execute(
+            "SELECT COUNT(*) FROM sessions WHERE session_type = 'break'"
+        ).fetchone()[0]
+    assert breaks == 0
+    # The pause is the only local "stop working" state, and it is flagged as
+    # such so the Server never counts it as break time.
+    assert not any("break" in message.casefold() for message, _title in app._notifications)

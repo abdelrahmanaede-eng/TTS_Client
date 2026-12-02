@@ -1315,3 +1315,49 @@ open", and it carries `clockOutAtUtc`.
   full minute of "not clocked in".
 - `tests/test_tts_report_fixes.py` pins all five behaviours, including the
   negative cases (another attendance, an unreachable `/state`, an unchanged day).
+
+## 45. Remote work has no breaks (product decision, 2026-12-02)
+
+### Observation
+
+Problem 10 of the 2026-12-02 TTS test report: after each remote clock-out the
+employee's phone received a "you are on a break" notice, which confuses a remote
+worker who never took one. The report asked for a product decision, because the
+Server has a break budget that deducts break time from worked time.
+
+**Decision (product owner): remote work has no breaks at all.**
+
+### What this means per client
+
+1. **Server (owner of the notice).** Do not create or announce a break for a
+   remote session — no break notice at clock-out, no break record, and no
+   "break budget exceeded" warning. `isPause: true` items on
+   `client-sessions` are **not** breaks: they are the employee pausing tracking,
+   and they must not be counted as break time or announced as one.
+2. **Phone.** The notice disappears with the Server change; no client work is
+   needed beyond not re-adding it.
+3. **Desktop (this repo).** There is no break feature to remove: the tray has no
+   Start/End Break action and no break notification (the `notif_break_*` and
+   `action_*_break` i18n keys are leftovers with no call site). The only thing
+   the Desktop still produces is the **local pause**, stored as a `break`
+   session row flagged `is_pause = 1` and uploaded with `isPause: true` — it is
+   a pause, not a break, and §40's upload stays as agreed.
+
+### Changes made here
+
+- `notif_pause_break_open` no longer says "End your **break** before pausing
+  tracking" (there are no breaks); it says "End the current pause before
+  starting a new one." (`en` + `ar`).
+- `docs/USER_GUIDE.md` no longer documents a `Start Break` / `End Break` tray
+  action that does not exist, and states the rule: personal time is
+  **Pause Tracking**, not a break; the Server sees a gap, not break time.
+- `doc/TTS_TEST_REPORT_RESPONSE_2026-12-02.md` §6 records the decision and the
+  Server/Phone actions.
+
+### Consequences
+
+- No break balance, no break deduction and no break warning for remote days.
+- A pause stays a local, explicitly flagged state: the employee is not working,
+  the time is not worked time, and nothing about it is announced as a break.
+- If the Server later reintroduces breaks for a different work mode (on-site),
+  it must key that on the session type, not on this client's pause rows.
