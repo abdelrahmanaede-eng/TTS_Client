@@ -1205,3 +1205,49 @@ session."* No Server change is needed.
   what it collected.
 - `tests/test_remote_only_gate.py` pins all of it; `test_attendance_boundaries`,
   `test_autostart_gate` and `test_tts_signalr` were updated to the session rule.
+
+## 43. Recording stops after five minutes offline (2026-12-02)
+
+### Observation
+
+After §42 the only thing that could stop a live session was a clock-out or the
+Server's `day_final`. A device that lost its connection kept recording: nothing
+it collected could be uploaded, and the Server never saw the events, so the
+employee's day silently lost that time. The settings authority alone allowed up
+to 15 minutes (`HELLO_REFRESH_SECONDS * 1.5`), and nothing in the tray explained
+why the total had frozen.
+
+### Decision
+
+Recording requires the Server to be reachable within the last **five minutes**.
+
+1. **`OFFLINE_CAPTURE_CUTOFF_SECONDS = 300`** lives in `remote_eligibility.py`,
+   next to the policy it belongs to — one number for the client, the tray text
+   and the tests.
+2. **`CapturePolicy.server_reachable`** joins the gate:
+   `capture_allowed = trackingEnabled && trackerAllowed && remoteSessionActive &&
+   serverReachable`. It defaults to `True` so a caller that does not know cannot
+   open the gate by omission.
+3. **"Reachable" is either signal**: a connected tracker hub (the same Server,
+   same token, and it carries `SessionChanged`), or a successful `/state` /
+   `Hello` within 300 s. `_evaluate_capture_eligibility` takes the newer of the
+   two timestamps, so a hub-only outage and an HTTP-only outage are both
+   detected.
+4. **The check rides the existing 60 s eligibility poll.** The cutoff therefore
+   lands 5–6 minutes after the last contact, not exactly at 5:00. No new timer.
+5. **One tray notice per outage** (`notif_offline_capture_stopped`), re-armed
+   when the Server is reached again. The session stays open, so nothing else in
+   the tray would explain a frozen total.
+6. **Nothing is thrown away.** Events and segments already captured stay in the
+   outbox; recording resumes by itself when the connection returns.
+
+### Consequences
+
+- An offline laptop stops collecting after five minutes instead of fifteen, and
+  says so — the employee no longer believes a disconnected hour counts.
+- The session itself is untouched: no clock-out is sent, and the Server keeps
+  the session open, so the day is not marked as a missed clock-out.
+- A brief network blip (under five minutes) is invisible: recording continues and
+  the outbox catches up.
+- `tests/test_remote_only_gate.py` pins the policy, the 300 s boundary, the
+  hub-only case and the once-per-outage notice.

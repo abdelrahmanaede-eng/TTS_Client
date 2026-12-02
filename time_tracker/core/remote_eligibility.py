@@ -28,6 +28,14 @@ SHIFT_REASON = "shift"
 ATTENDANCE_REASON = "attendance"
 OVERTIME_REASON = "overtime"
 
+#: How long the Desktop may go without reaching the Server and still record.
+#:
+#: An offline device cannot upload what it collects, and the employee has no way
+#: to know the time stopped counting, so the client stops on its own after five
+#: minutes. The tray says so, and the work already captured stays local and is
+#: uploaded when the connection returns.
+OFFLINE_CAPTURE_CUTOFF_SECONDS = 300
+
 #: Only these Server states authorize activity inside the requested interval.
 OVERTIME_QUALIFYING_STATES = frozenset({"pending", "approved"})
 
@@ -110,16 +118,22 @@ class CapturePolicy:
     #: sessions are never sent there, so this flag is the whole remote-only
     #: rule: no session, no recording.
     remote_session_active: bool = False
+    #: The Server was reached recently (see
+    #: :data:`OFFLINE_CAPTURE_CUTOFF_SECONDS`). A device that has been offline
+    #: for longer must not keep collecting: nothing it records could be
+    #: attributed or uploaded, and the employee would believe the time counts.
+    server_reachable: bool = True
 
     @property
     def capture_allowed(self) -> bool:
         """Whether the Server permits recording right now.
 
-        Only three conditions matter, and the session is the first of them:
+        Four conditions, and every one of them is the Server's answer:
 
         * an open mobile remote session exists (the hub says so);
         * the employee's tracking setting is on;
-        * the session's project allowed the tracker when it started.
+        * the session's project allowed the tracker when it started;
+        * the device has reached the Server within the last five minutes.
 
         Shift and overtime windows keep their Server meaning for reporting, but
         they never authorize recording — neither does a plain attendance
@@ -129,6 +143,7 @@ class CapturePolicy:
             self.tracking_enabled
             and self.tracker_allowed
             and self.remote_session_active
+            and self.server_reachable
         )
 
 
@@ -145,6 +160,7 @@ def evaluate_capture_policy(
     app_tracking_enabled: bool = False,
     tracker_allowed: bool = True,
     remote_session_active: bool = False,
+    server_reachable: bool = True,
 ) -> CapturePolicy:
     """Combine Server eligibility and the separate collection restrictions."""
     eligibility = evaluate_capture_eligibility(
@@ -162,6 +178,7 @@ def evaluate_capture_policy(
         app_tracking_enabled=bool(app_tracking_enabled),
         tracker_allowed=bool(tracker_allowed),
         remote_session_active=bool(remote_session_active),
+        server_reachable=bool(server_reachable),
     )
 
 

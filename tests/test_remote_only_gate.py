@@ -11,12 +11,16 @@ from __future__ import annotations
 
 import threading
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any
 
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
+from time_tracker.core.remote_eligibility import (
+    OFFLINE_CAPTURE_CUTOFF_SECONDS,
+    evaluate_capture_policy,
+)
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.ui.tray import TrayApp
 
@@ -102,6 +106,9 @@ def _app(
     session: SimpleNamespace | None,
     attendance_state: SimpleNamespace | None = None,
     attendance_authoritative: bool = True,
+    attendance_age: float = 0.0,
+    hello_age: float = 0.0,
+    signalr_status: str = "disconnected",
 ) -> TrayApp:
     """A TrayApp wired for `_evaluate_capture_eligibility` only."""
     app = object.__new__(TrayApp)
@@ -112,19 +119,22 @@ def _app(
         shift=None,
     )
     app._server_load_state = "ready"
-    app._hello_received_monotonic = time.monotonic()
-    app._settings_received_monotonic = time.monotonic()
+    app._hello_received_monotonic = time.monotonic() - hello_age
+    app._settings_received_monotonic = time.monotonic() - hello_age
     app._attendance_state = attendance_state
     app._attendance_state_status = "ready" if attendance_authoritative else "error"
     app._attendance_state_received_monotonic = (
-        time.monotonic() if attendance_authoritative else None
+        time.monotonic() - attendance_age if attendance_authoritative else None
     )
+    app._signalr_status = signalr_status
     app._last_eligibility_reason = None
     app._last_eligibility_logged = None
     app._missing_clockin_notified = False
     app._outside_shift_notified = False
     app._notified_overtime_ids = set()
     app._clockout_notifications_seen = set()
+    app._offline_capture_notified = False
+    app.config = tracker.config
     app._on_notification = lambda *_args, **_kwargs: None
     app._sync_missing_clockin_state = lambda **_kwargs: None
     app.tracker = tracker
@@ -304,6 +314,122 @@ def test_unreachable_state_clears_clock_in_without_a_session(tmp_path) -> None:
     TrayApp._apply_attendance_clock(app, None, False)
 
     assert tracker.clocked_in is False
+
+
+# ---------------------------------------------------------------------------
+# Five minutes offline stops recording
+# ---------------------------------------------------------------------------
+
+
+def test_policy_requires_a_recent_server_contact() -> None:
+    now = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
+    reachable = evaluate_capture_policy(
+        now,
+        tracking_enabled=True,
+        tracker_allowed=True,
+        remote_session_active=True,
+        server_reachable=True,
+    )
+    assert reachable.capture_allowed is True
+
+    offline = evaluate_capture_policy(
+        now,
+        tracking_enabled=True,
+        tracker_allowed=True,
+        remote_session_active=True,
+        server_reachable=False,
+    )
+    assert offline.capture_allowed is False
+
+
+def test_five_minutes_offline_stops_recording(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=_attendance_state(),
+        attendance_age=OFFLINE_CAPTURE_CUTOFF_SECONDS + 1,
+        hello_age=OFFLINE_CAPTURE_CUTOFF_SECONDS + 1,
+    )
+
+    app._evaluate_capture_eligibility()
+    assert tracker.server_eligible is False
+
+    tracker.set_clocked_in(True)
+    tracker._tick()
+    assert tracker.capture_allowed is False
+    assert _events(db) == []
+
+
+def test_a_contact_inside_the_cutoff_keeps_recording(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=_attendance_state(),
+        attendance_age=OFFLINE_CAPTURE_CUTOFF_SECONDS - 1,
+    )
+
+    app._evaluate_capture_eligibility()
+    assert tracker.server_eligible is True
+
+    tracker.set_clocked_in(True)
+    tracker._tick()
+    assert len(_events(db)) == 1
+
+
+def test_a_connected_hub_counts_as_reachable(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        signalr_status="connected",
+    )
+
+    app._evaluate_capture_eligibility()
+    assert tracker.server_eligible is True
+
+    tracker.set_clocked_in(True)
+    tracker._tick()
+    assert len(_events(db)) == 1
+
+
+def test_offline_stop_is_announced_once_per_outage(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, _db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=_attendance_state(),
+        attendance_age=OFFLINE_CAPTURE_CUTOFF_SECONDS + 1,
+        hello_age=OFFLINE_CAPTURE_CUTOFF_SECONDS + 1,
+    )
+    notifications: list[tuple[str, str]] = []
+    app._on_notification = lambda message, title: notifications.append((message, title))
+
+    app._evaluate_capture_eligibility()
+    app._evaluate_capture_eligibility()
+    assert len(notifications) == 1
+    assert notifications[0][1] == "Recording Stopped"
+    assert "5 minutes" in notifications[0][0]
+
+    # Back online: nothing is announced, and the notice re-arms.
+    app._attendance_state_received_monotonic = time.monotonic()
+    app._attendance_state_status = "ready"
+    app._evaluate_capture_eligibility()
+    assert len(notifications) == 1
+
+    # A second outage is its own notice.
+    app._attendance_state_received_monotonic = (
+        time.monotonic() - OFFLINE_CAPTURE_CUTOFF_SECONDS - 1
+    )
+    app._evaluate_capture_eligibility()
+    assert len(notifications) == 2
 
 
 # ---------------------------------------------------------------------------

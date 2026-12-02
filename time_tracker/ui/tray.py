@@ -31,6 +31,7 @@ from time_tracker.core.missing_clockin_state import (
 )
 from time_tracker.core.remote_capture import RemoteSegmentCollector
 from time_tracker.core.remote_eligibility import (
+    OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
     shift_window,
 )
@@ -287,6 +288,9 @@ class TrayApp:
         self._outside_shift_notified: bool = False
         self._was_connected_to_server: bool = False
         self._connection_lost_notified: bool = False
+        #: One-shot notice that recording stopped because the Server has been
+        #: unreachable for `OFFLINE_CAPTURE_CUTOFF_SECONDS`.
+        self._offline_capture_notified: bool = False
         self._notified_overtime_ids: set[str] = set()
         self._notified_overtime_decisions: set[tuple[str, str]] = set()
         self._remote_sync_failed: bool = False
@@ -1224,6 +1228,17 @@ class TrayApp:
             and getattr(hub_session, "is_open", False)
             and getattr(hub_session, "attendance_id", None)
         )
+        # "Offline" is the Desktop's own observation: no successful /state or
+        # Hello within the cutoff, and no live hub. A connected hub counts as
+        # reachable because it is the same Server over the same token.
+        last_contact = max(attendance_received or 0.0, hello_received or 0.0)
+        server_reachable = bool(
+            getattr(self, "_signalr_status", "disconnected") == "connected"
+            or (
+                last_contact > 0
+                and now_monotonic - last_contact <= OFFLINE_CAPTURE_CUTOFF_SECONDS
+            )
+        )
         policy = evaluate_capture_policy(
             datetime.now(timezone.utc),
             shift_start_utc=start,
@@ -1248,6 +1263,7 @@ class TrayApp:
                 else False
             ),
             remote_session_active=remote_session_active,
+            server_reachable=server_reachable,
             tracker_allowed=getattr(
                 self.tracker,
                 "remote_session_collection_allowed",
@@ -1275,6 +1291,12 @@ class TrayApp:
         self.tracker.set_server_eligible(policy.capture_allowed)
         self.tracker.set_server_tracking_enabled(policy.tracking_enabled)
         self.tracker.set_server_app_tracking_enabled(policy.app_tracking_enabled)
+        self._notify_offline_capture_stop(
+            remote_session_active=remote_session_active,
+            tracking_enabled=policy.tracking_enabled,
+            tracker_allowed=policy.tracker_allowed,
+            server_reachable=server_reachable,
+        )
         self._apply_attendance_clock(attendance_state, attendance_is_authoritative)
         self._notify_eligibility_transitions(
             hello_is_authoritative=hello_is_authoritative,
@@ -1331,6 +1353,43 @@ class TrayApp:
                         t("notif_overtime_active", self.config.language, request_id=ot_id),
                         t("notif_overtime_active_title", self.config.language),
                     )
+
+    def _notify_offline_capture_stop(
+        self,
+        *,
+        remote_session_active: bool,
+        tracking_enabled: bool,
+        tracker_allowed: bool,
+        server_reachable: bool,
+    ) -> None:
+        """Tell the employee once when the offline cutoff stops recording.
+
+        A device that has been offline for five minutes stops on its own, but
+        the session is still open and the Server cannot be reached to explain
+        why the total froze — so the tray says it, once per outage.
+        """
+        stopped_by_offline = bool(
+            remote_session_active
+            and tracking_enabled
+            and tracker_allowed
+            and not server_reachable
+        )
+        with self._server_state_lock:
+            should_notify = stopped_by_offline and not self._offline_capture_notified
+            if should_notify:
+                self._offline_capture_notified = True
+            elif not stopped_by_offline:
+                self._offline_capture_notified = False
+        if not should_notify:
+            return
+        self._on_notification(
+            t(
+                "notif_offline_capture_stopped",
+                self.config.language,
+                minutes=OFFLINE_CAPTURE_CUTOFF_SECONDS // 60,
+            ),
+            t("notif_offline_capture_stopped_title", self.config.language),
+        )
 
     @staticmethod
     def _local_date_of_utc(value: str) -> date | None:
