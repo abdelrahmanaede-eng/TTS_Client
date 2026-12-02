@@ -95,6 +95,14 @@ REMOTE_SYNC_INTERVAL_SECONDS = 30
 ELIGIBILITY_POLL_SECONDS = 60
 HELLO_REFRESH_SECONDS = 600
 SERVER_AUTHORITY_MAX_AGE_SECONDS = 150
+#: How often the tray re-reads the Server's worked total for today. The number
+#: only has to cover the gap the local database cannot see (a reinstall, a
+#: repaired profile, a day captured on another machine), so it is deliberately
+#: slow: the local live total keeps running in between.
+TODAY_TOTAL_SYNC_SECONDS = 300
+#: Floor between two Server total reads, so a burst of clock-in/clock-out
+#: events cannot turn into a burst of dashboard calls.
+TODAY_TOTAL_SYNC_MIN_GAP_SECONDS = 30
 
 ICON_COLOR_MAP = {
     "Active": ("icon_active.png", "#28a745"),
@@ -116,6 +124,50 @@ def _is_auto_clockout(close_reason: str | None) -> bool:
         return False
     normalized = "".join(ch for ch in str(close_reason).lower() if ch.isalnum())
     return normalized in _AUTO_CLOCKOUT_REASONS
+
+
+def _worked_seconds_from_payload(source: Any) -> int | None:
+    """Return a worked-time value from one dashboard mapping, in seconds."""
+    if not isinstance(source, dict):
+        return None
+    for key in ("worked_seconds", "workedSeconds"):
+        raw = source.get(key)
+        if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw >= 0:
+            return int(round(float(raw)))
+    # ``dashboard/client`` reports the day in hours, which is the figure the
+    # Visual Dashboard prints as "Worked Time".
+    raw_hours = source.get("worked_hours")
+    if isinstance(raw_hours, (int, float)) and not isinstance(raw_hours, bool) and raw_hours >= 0:
+        return int(round(float(raw_hours) * 3600))
+    return None
+
+
+def _server_worked_seconds_for_day(dashboard: Any, day: date) -> int | None:
+    """Read the Server's worked total (seconds) for ``day`` from a dashboard DTO.
+
+    The day entry is authoritative. The root payload repeats the *selected* day
+    only, so it is used just when it does not describe a different date.
+    """
+    if dashboard is None:
+        return None
+    day_key = day.isoformat()
+    # Accept both the parsed DTO and the raw payload mapping.
+    payload: Any = dashboard if isinstance(dashboard, dict) else getattr(dashboard, "payload", None)
+    days = getattr(dashboard, "days", None)
+    if not isinstance(days, dict) and isinstance(payload, dict):
+        raw_days = payload.get("days")
+        days = raw_days if isinstance(raw_days, dict) else None
+
+    row = days.get(day_key) if isinstance(days, dict) else None
+    seconds = _worked_seconds_from_payload(row)
+    if seconds is not None:
+        return seconds
+
+    if isinstance(payload, dict):
+        selected = payload.get("selected_date")
+        if selected is None or selected == day_key:
+            return _worked_seconds_from_payload(payload)
+    return None
 
 
 def get_asset_path(filename: str) -> Path:
@@ -194,6 +246,13 @@ class TrayApp:
         self._remote_sync_thread: threading.Thread | None = None
         self._eligibility_watch_stop_event = threading.Event()
         self._eligibility_watch_thread: threading.Thread | None = None
+        # Server-backed "Today total": the local database is not the whole day
+        # after a reinstall, so the Server's figure is re-read periodically.
+        self._today_total_sync_stop_event = threading.Event()
+        self._today_total_sync_thread: threading.Thread | None = None
+        self._today_total_sync_in_progress = False
+        self._today_total_sync_last_monotonic = 0.0
+        self._today_total_sync_day: date | None = None
         self._remote_collector = RemoteSegmentCollector(
             db, grace_seconds=int(getattr(config, "grace_period_seconds", 180) or 180)
         )
@@ -1307,6 +1366,10 @@ class TrayApp:
                         self._on_notification(message, title)
         self.tracker.set_clocked_in(clocked_in)
         self.tracker.set_session_today(session_today)
+        if session_today and getattr(self, "_today_total_sync_stop_event", None) is not None:
+            # The local database may be missing part of the day (reinstall,
+            # repaired profile), so the Server's worked total fills the gap.
+            self._maybe_sync_today_total()
 
     def _start_eligibility_watch(self) -> None:
         with self._server_state_lock:
@@ -1334,6 +1397,100 @@ class TrayApp:
                         self._start_server_request(load_hello=True)
             if self._eligibility_watch_stop_event.wait(ELIGIBILITY_POLL_SECONDS):
                 break
+
+    # ------------------------------------------------------------------
+    # Today total (Server-backed floor)
+    # ------------------------------------------------------------------
+    def _start_today_total_sync(self) -> None:
+        if self.api_client is None:
+            return
+        with self._server_state_lock:
+            if self._today_total_sync_thread is not None and self._today_total_sync_thread.is_alive():
+                return
+            self._today_total_sync_stop_event.clear()
+            self._today_total_sync_thread = threading.Thread(
+                target=self._today_total_sync_worker,
+                args=(),
+                name="TrackerTodayTotalSync",
+                daemon=True,
+            )
+            self._today_total_sync_thread.start()
+
+    def _today_total_sync_worker(self) -> None:
+        while not self._today_total_sync_stop_event.wait(TODAY_TOTAL_SYNC_SECONDS):
+            self._maybe_sync_today_total()
+
+    def _maybe_sync_today_total(self, force: bool = False) -> None:
+        """Refresh the Server's worked total for today when it is worth a call.
+
+        Only an attendance day has a total to show, and the figure only matters
+        while the local database may be missing part of the day. The call is
+        rate limited so the eligibility poll (every minute) and clock events do
+        not turn into a stream of dashboard requests.
+        """
+        if self.api_client is None:
+            return
+        if not self.tracker.session_today:
+            return
+        now_monotonic = time.monotonic()
+        today = self.tracker.current_date
+        with self._server_state_lock:
+            if self._today_total_sync_in_progress:
+                return
+            last = self._today_total_sync_last_monotonic
+            if last and (now_monotonic - last) < TODAY_TOTAL_SYNC_MIN_GAP_SECONDS:
+                return
+            if (
+                not force
+                and self._today_total_sync_day == today
+                and last
+                and (now_monotonic - last) < TODAY_TOTAL_SYNC_SECONDS
+            ):
+                return
+            self._today_total_sync_in_progress = True
+        threading.Thread(
+            target=self._today_total_sync_once,
+            args=(),
+            name="TrackerTodayTotalFetch",
+            daemon=True,
+        ).start()
+
+    def _today_total_sync_once(self) -> None:
+        api_client = self.api_client
+        today = self.tracker.current_date
+        try:
+            if api_client is None:
+                return
+            dashboard = api_client.get_client_dashboard(today)
+            seconds = _server_worked_seconds_for_day(dashboard, today)
+            if seconds is None:
+                logger.debug("Server today total is unavailable for %s.", today.isoformat())
+                return
+            self.tracker.set_server_today_worked_seconds(seconds, today)
+            logger.debug("Server today total for %s: %ds.", today.isoformat(), seconds)
+        except TrackerReauthenticationRequired as exc:
+            logger.warning("Today total needs sign-in again: %s", exc.code)
+        except TrackerApiError as exc:
+            log_throttled(
+                logger,
+                logging.WARNING,
+                "today_total_sync",
+                "Could not read the Server today total (status=%s, code=%s): %s",
+                exc.status_code,
+                exc.code,
+                exc.message,
+            )
+        except RuntimeError as exc:
+            # The tracker command bus is shutting down (app exit); the total
+            # cannot be applied any more and nothing needs reporting.
+            logger.debug("Today total was not applied: %s", exc)
+        except Exception:
+            logger.exception("Unexpected failure reading the Server today total.")
+        finally:
+            with self._server_state_lock:
+                self._today_total_sync_in_progress = False
+                self._today_total_sync_last_monotonic = time.monotonic()
+                self._today_total_sync_day = today
 
     # ------------------------------------------------------------------
     # Remote Work Segments and durable upload
@@ -2394,6 +2551,7 @@ class TrayApp:
         logger.info("TrayApp starting event loop.")
         self._start_eligibility_watch()
         self._start_remote_sync()
+        self._start_today_total_sync()
         if self.api_client is not None:
             self._start_server_request(load_hello=True)
         try:
@@ -2402,5 +2560,6 @@ class TrayApp:
             self._server_poll_stop_event.set()
             self._remote_sync_stop_event.set()
             self._eligibility_watch_stop_event.set()
+            self._today_total_sync_stop_event.set()
             if self.signalr_client is not None:
                 self.signalr_client.stop()

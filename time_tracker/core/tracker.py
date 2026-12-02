@@ -320,6 +320,12 @@ class ActivityTracker:
         # the employee started a tracked work session.
         self._clocked_in: bool = False
         self._session_today: bool = False
+        # Server-owned worked total for the current day. It is the floor of the
+        # tray total, so a machine that lost its local SQLite history (repair,
+        # reinstall, profile reset) still shows the day the Server already
+        # recorded instead of 0.
+        self._server_today_worked_seconds: int | None = None
+        self._server_today_worked_date: date | None = None
 
         # Local pause and reminders
         self._pause_until_ts: int | None = None
@@ -372,6 +378,11 @@ class ActivityTracker:
         return self._current_status
 
     @property
+    def current_date(self) -> date:
+        """The tracker's current local day (its own clock, not the process clock)."""
+        return self._current_date
+
+    @property
     def today_metrics(self) -> DayMetrics | None:
         return self._today_metrics
 
@@ -411,11 +422,26 @@ class ActivityTracker:
         to accumulate, so the total stays 0 even when Server shift eligibility
         allowed activity capture. After clock-out the captured day keeps its
         finalized total.
+
+        The Server's own worked total for the day is used as a floor: the local
+        database only knows what this installation captured, so a fresh install
+        (or a repaired profile) would otherwise show 0 for a day the Server
+        already has. The local value still wins when it is ahead, because the
+        live total runs ahead of the Server's periodic recomputation.
         """
         if not self._session_today:
             return 0
         metrics = self._today_metrics
-        return metrics.worked_seconds if metrics else 0
+        local_seconds = metrics.worked_seconds if metrics else 0
+        server_seconds = self._server_today_worked_seconds
+        if server_seconds is not None and server_seconds > local_seconds:
+            return server_seconds
+        return local_seconds
+
+    @property
+    def server_today_worked_seconds(self) -> int | None:
+        """Server-reported worked seconds for today, or ``None`` when unknown."""
+        return self._server_today_worked_seconds
 
     @property
     def today_worked_formatted(self) -> str:
@@ -568,6 +594,35 @@ class ActivityTracker:
             self._clear_pause()
             self._reset_presence_cycle()
         self._refresh_metrics(force=True)
+
+    @_command
+    def set_server_today_worked_seconds(self, seconds: int | None, day: date | None = None) -> None:
+        """Apply the Server's worked total for ``day`` (``None`` clears it).
+
+        The tray total is a display of the day's work, and the Server owns the
+        day. A local database only holds what this installation captured, so
+        after a reinstall the Server's total is the only source that still knows
+        about the morning session. ``day`` defaults to the tracker's own current
+        date; a value for any other day is ignored rather than carried over.
+        """
+        today = self._now_dt_fn().date()
+        target = day or today
+        value: int | None = None
+        if seconds is not None and target == today:
+            try:
+                value = max(0, int(seconds))
+            except (TypeError, ValueError):
+                value = None
+        stored_date = today if value is not None else None
+        if value == self._server_today_worked_seconds and stored_date == self._server_today_worked_date:
+            return
+        self._server_today_worked_seconds = value
+        self._server_today_worked_date = stored_date
+        if self.on_state_change:
+            try:
+                self.on_state_change()
+            except Exception as exc:
+                logger.error("Error in on_state_change: %s", exc)
 
     @_command
     def set_remote_work_session_active(self, active: bool) -> None:
@@ -887,6 +942,10 @@ class ActivityTracker:
             # pause state or presence check before the Server reports again.
             self._clocked_in = False
             self._session_today = False
+            # The Server total belongs to the finished day; yesterday's figure
+            # must never seed the new day's tray total.
+            self._server_today_worked_seconds = None
+            self._server_today_worked_date = None
             self._clear_pause()
             self._reset_presence_cycle(now_time_wall)
             open_ot = self.db.get_open_session("overtime")

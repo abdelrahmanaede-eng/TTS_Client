@@ -1100,3 +1100,46 @@ Closed break sessions are uploaded through the existing Outbox machinery.
 - The Server can compute break budgets and "break time exceeded" warnings from
   real data; until employees update their Desktop, the Server simply sees no
   client-reported breaks (same as today).
+
+## 41. The tray "Today total" is floored by the Server's day total (2026-12-02)
+
+### Observation
+
+An employee clocked in, worked, then uninstalled and reinstalled the Desktop.
+The Visual Dashboard still showed the day (it reads
+`GET /api/Attendance/tracker/dashboard/client`), but the tray's today total
+read **0**: the total is computed from the local SQLite day, and a reinstall
+starts from an empty database. The Server had the morning; the machine did not.
+
+### Decision
+
+The Server's worked total for the day is a **floor** under the local total.
+
+1. **`ActivityTracker.set_server_today_worked_seconds(seconds, day)`** stores
+   the Server figure for the tracker's own current day only. A value for any
+   other day is dropped, and the day-change path clears it, so yesterday's
+   figure can never seed a new day.
+2. **`today_total_seconds` returns `max(local, server)`** while an attendance
+   session exists today, and still 0 without one. The local value keeps the
+   display live (it runs ahead of the Server's periodic recomputation); the
+   Server value covers whatever the local database never saw.
+3. **The tray re-reads it at most every 5 minutes** (`TODAY_TOTAL_SYNC_SECONDS`,
+   30 s hard floor between calls), triggered from the attendance-clock mirror
+   that already runs on the 60 s eligibility poll, plus a slow background
+   worker. `dashboard/client` is the heaviest endpoint the Desktop calls, so
+   the cadence is deliberately slow: the local total fills the gaps.
+4. **The figure comes from the dashboard's own payload** (`worked_hours` of the
+   selected day), which is exactly the number the Visual Dashboard prints as
+   "Worked Time" — not a re-aggregation of timeline segments, which would be a
+   second, subtly different rule.
+
+### Consequences
+
+- A fresh install (or a repaired profile) shows the day within one eligibility
+  poll instead of 0, and the tray agrees with the dashboard.
+- The total never drops when the Server figure is stale and lower than the live
+  local capture.
+- One extra `dashboard/client` call per 5 minutes while a day is open; none
+  before clock-in and none after the day is closed and the app idles.
+- `tests/test_today_total_sync.py` pins the floor, the day scoping, the payload
+  parsing and the rate limit.
