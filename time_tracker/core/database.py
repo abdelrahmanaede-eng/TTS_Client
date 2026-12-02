@@ -197,10 +197,18 @@ def get_backups_dir() -> Path:
     """Return the backup directory, with a fallback chain for restricted environments.
 
     Priority:
+    0. ``TIMETRACKER_BACKUPS_DIR`` (explicit override: a locked-down PC, a
+       portable install, or a test run that must not touch the user's Documents)
     1. %USERPROFILE%\\Documents\\TimeTracker\\Backups  (default, standard user path)
     2. %LOCALAPPDATA%\\TimeTracker\\Backups            (AppData — always writable)
     3. %TEMP%\\TimeTracker\\Backups                    (last resort temp folder)
     """
+    override = os.environ.get("TIMETRACKER_BACKUPS_DIR", "").strip()
+    if override:
+        try:
+            return Path(override).expanduser()
+        except (OSError, ValueError):
+            logger.warning("Ignoring an unusable TIMETRACKER_BACKUPS_DIR: %r", override)
     candidates = [
         Path.home() / "Documents" / "TimeTracker" / "Backups",
         get_app_dir() / "Backups",
