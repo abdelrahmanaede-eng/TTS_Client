@@ -326,6 +326,27 @@ class TrackerHoliday:
 
 
 @dataclass(frozen=True)
+class TrackerDayStatus:
+    """One entry of ``Hello.days``: a work date and its finality metadata.
+
+    The Server publishes the recent work dates with ``isFinal``, ``finalAtUtc``
+    and ``resultVersion`` so a client that was offline can tell which days
+    became official while it was away and which ones changed afterwards.
+    """
+
+    work_date: str
+    is_final: bool
+    final_at_utc: str | None
+    result_version: int | str | None
+
+    def same_version_as(self, other: "TrackerDayStatus") -> bool:
+        return (
+            self.is_final == other.is_final
+            and str(self.result_version) == str(other.result_version)
+        )
+
+
+@dataclass(frozen=True)
 class TrackerHelloData:
     session: TrackerWorkSession | None
     settings: TrackerServerSettings | None
@@ -342,6 +363,9 @@ class TrackerHelloData:
     # no_schedule or unavailable. None when a shift is present. Forward-compatible:
     # older servers omit the field.
     shift_reason: str | None = None
+    #: Recent work dates with their finality metadata (``Hello.days``). Empty
+    #: when the Server omits the field, which keeps the previous behaviour.
+    days: tuple[TrackerDayStatus, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -848,7 +872,51 @@ def parse_hello(payload: Any) -> TrackerHelloData:
         final_at_utc=_optional_utc(data.get("finalAtUtc"), "Hello response finalAtUtc"),
         result_version=_optional_scalar(data.get("resultVersion")),
         shift_reason=_optional_string(data.get("shiftReason")),
+        days=_parse_hello_days(data.get("days")),
     )
+
+
+def _parse_hello_days(value: Any) -> tuple[TrackerDayStatus, ...]:
+    """Parse ``Hello.days`` leniently.
+
+    The list is an addition to the documented Hello, so a malformed entry must
+    never reject an otherwise usable Hello: unknown or broken rows are dropped
+    and logged instead of breaking sign-in and capture.
+    """
+    if value is None:
+        return ()
+    if not isinstance(value, list):
+        logger.warning("Hello response 'days' is not a list; ignoring it.")
+        return ()
+    days: list[TrackerDayStatus] = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            logger.warning("Ignoring a non-object Hello 'days' entry: %r", entry)
+            continue
+        work_date = entry.get("workDate")
+        is_final = entry.get("isFinal")
+        if not isinstance(work_date, str) or not isinstance(is_final, bool):
+            logger.warning("Ignoring an incomplete Hello 'days' entry: %r", entry)
+            continue
+        try:
+            parsed_date = date.fromisoformat(work_date)
+        except ValueError:
+            logger.warning("Ignoring a Hello 'days' entry with an invalid date: %r", work_date)
+            continue
+        if parsed_date.isoformat() != work_date:
+            logger.warning("Ignoring a Hello 'days' entry with a non-canonical date: %r", work_date)
+            continue
+        days.append(
+            TrackerDayStatus(
+                work_date=work_date,
+                is_final=is_final,
+                final_at_utc=_optional_utc(
+                    entry.get("finalAtUtc"), "Hello days finalAtUtc"
+                ),
+                result_version=_optional_scalar(entry.get("resultVersion")),
+            )
+        )
+    return tuple(days)
 
 
 def parse_session(value: Any) -> TrackerWorkSession | None:

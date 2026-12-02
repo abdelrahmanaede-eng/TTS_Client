@@ -1251,3 +1251,67 @@ Recording requires the Server to be reachable within the last **five minutes**.
   the outbox catches up.
 - `tests/test_remote_only_gate.py` pins the policy, the 300 s boundary, the
   hub-only case and the once-per-outage notice.
+
+## 44. The Server's clock-out wins over a stale hub session (2026-12-02)
+
+### Observation
+
+The 2026-12-02 TTS test report (problem 1, HIGH) found the Desktop still saying
+"you are now working remote" with a running timer a minute and a half after a
+phone clock-out. `capture_allowed` depends on `remoteSessionActive`, which is
+read **only** from the hub snapshot (`Hello.session` / `SessionChanged`), and the
+Server does not always publish `SessionChanged` when a session closes. Nothing
+else could clear that snapshot except the next `Hello` — up to ten minutes later
+— so the employee believed work was still being counted while the Server counted
+nothing.
+
+### Decision
+
+`GET /api/Attendance/state` is authoritative for "is this attendance still
+open", and it carries `clockOutAtUtc`.
+
+1. **`_reconcile_closed_remote_session`** runs inside
+   `_evaluate_capture_eligibility`, before the policy is computed, and only when
+   `/state` is authoritative (fresh, `status == ready`). An unreachable or stale
+   `/state` still never ends a session that can legitimately span days (§42).
+2. **The clock-out must belong to the session**: a matching `attendanceId`, or —
+   when the Server omits the id — a `clockOutAtUtc` that is not earlier than the
+   session's `checkInUtc`. A closed *other* attendance never touches the open
+   session.
+3. **Closing means the same path as a push**: the snapshot's session is cleared,
+   then `_sync_remote_work_snapshot(None, "state_reconcile")` flushes the
+   Segments of the finished session, clears the stored snapshot, and leaves the
+   existing one-shot clock-out notice to `_apply_attendance_clock`.
+4. **The 60 s poll is now a safety net, not the only path.** The hub stays the
+   fast path.
+
+### Related fixes from the same report
+
+- **Phone clock-in is felt at once (problem 6).** `SessionChanged` with an open
+  session starts one immediate `/state` refresh, and
+  `_sync_missing_clockin_state` treats an open hub session as a clock-in, so the
+  banner no longer waits for the once-a-minute poll.
+- **The work day carries its local date (problem 7).** `_get_current_shift_id`
+  prefers `shift.date`, then the **local** date of `startUtc`. A shift starting
+  at midnight Cairo time starts at 22:00 UTC the day before, which used to label
+  the day one day early.
+- **`Hello.days` and a closed session's reason are used (problem 8).**
+  `parse_hello` reads the optional finality list, and a finished day whose
+  `resultVersion` changed is reloaded (at most three per `Hello`), so a device
+  that was offline shows the Server's figures instead of its stale copy. A
+  closed session that arrives only with a `Hello` now reports its `closeReason`
+  once per attendance.
+- **Tests no longer write into the real Documents folder (problem 14).**
+  `get_backups_dir` honours `TIMETRACKER_BACKUPS_DIR`, and `tests/conftest.py`
+  points it at one temporary folder for the whole run.
+- **`APP_VERSION` is `1.5.2`**, so the code and the installed build agree
+  (problem 13).
+
+### Consequences
+
+- A phone clock-out stops recording on the Desktop within one poll (≤60 s), even
+  when the hub push is missing, and the tray explains why.
+- A phone clock-in switches the tray to "working remote" on the push, without a
+  full minute of "not clocked in".
+- `tests/test_tts_report_fixes.py` pins all five behaviours, including the
+  negative cases (another attendance, an unreachable `/state`, an unchanged day).

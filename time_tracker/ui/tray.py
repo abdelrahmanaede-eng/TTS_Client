@@ -104,6 +104,10 @@ TODAY_TOTAL_SYNC_SECONDS = 300
 #: Floor between two Server total reads, so a burst of clock-in/clock-out
 #: events cannot turn into a burst of dashboard calls.
 TODAY_TOTAL_SYNC_MIN_GAP_SECONDS = 30
+#: How many changed finalized days one Hello may reload. The list is a small
+#: window of recent work dates, so this only bounds a first run after a long
+#: absence; the rest refresh on a later Hello.
+MAX_HELLO_DAY_REFRESHES = 3
 
 ICON_COLOR_MAP = {
     "Active": ("icon_active.png", "#28a745"),
@@ -295,6 +299,9 @@ class TrayApp:
         self._notified_overtime_decisions: set[tuple[str, str]] = set()
         self._remote_sync_failed: bool = False
         self._official_day_timelines: dict[str, TrackerDayTimeline] = {}
+        #: Last ``(isFinal, resultVersion)`` seen per work date in ``Hello.days``,
+        #: so only a day the Server actually changed is fetched again.
+        self._seen_final_day_versions: dict[str, tuple[bool, str]] = {}
         self._server_request_in_progress = False
         self._signalr_status = "disconnected"
         self._menu_refresh_pending = False
@@ -615,9 +622,116 @@ class TrayApp:
             self._settings_received_monotonic = time.monotonic()
             self._was_connected_to_server = True
             self._connection_lost_notified = False
+        had_active_session = bool(getattr(self, "_had_active_remote_session", False))
         self._apply_server_settings(snapshot.settings)
         self._sync_remote_work_snapshot(snapshot.session, "hello")
+        self._report_closed_session_from_hello(snapshot.session, had_active_session)
+        self._apply_hello_days(snapshot.days)
         self._on_server_state_change()
+
+    def _report_closed_session_from_hello(
+        self,
+        session: TrackerWorkSession | None,
+        had_active_session: bool,
+    ) -> None:
+        """Say why a session ended when the news only arrives with a Hello.
+
+        After a restart, or a stretch offline, the first thing the Desktop hears
+        may be a *closed* session that carries ``closeReason``. Dropping that
+        reason leaves the employee with a stopped timer and no explanation, so
+        it is announced once per attendance, exactly like a pushed clock-out.
+        """
+        if session is None or getattr(session, "is_open", False):
+            return
+        close_reason = getattr(session, "close_reason", None)
+        attendance_id = str(getattr(session, "attendance_id", None) or "")
+        if not close_reason or not attendance_id:
+            return
+        if not had_active_session:
+            # Nothing was being recorded for this session on this machine, so a
+            # "recording has stopped" message would be untrue.
+            return
+        with self._server_state_lock:
+            if attendance_id in self._clockout_notifications_seen:
+                return
+            self._clockout_notifications_seen.add(attendance_id)
+        message, title = self._clockout_notification(close_reason)
+        logger.info(
+            "Hello reported a closed remote session %s (reason=%s).",
+            attendance_id,
+            close_reason,
+        )
+        self._on_notification(message, title)
+
+    def _apply_hello_days(self, days: Any) -> None:
+        """Refresh the official timeline of a finished day that changed.
+
+        ``Hello.days`` is the Server's list of recent work dates with
+        ``isFinal`` / ``resultVersion``. After an offline stretch those values
+        move (a late upload is processed, a day becomes final), and a day whose
+        version changed is reloaded so the Desktop shows the Server's figures
+        instead of its own stale copy. Only finished days are fetched, only the
+        ones that changed, and never more than a handful per Hello.
+        """
+        if not days or self.api_client is None:
+            return
+        pending: list[dict[str, Any]] = []
+        with self._server_state_lock:
+            seen = getattr(self, "_seen_final_day_versions", None)
+            if seen is None:
+                seen = {}
+                self._seen_final_day_versions = seen
+            for entry in days:
+                if not getattr(entry, "is_final", False):
+                    continue
+                work_date = str(getattr(entry, "work_date", "") or "")
+                if not work_date:
+                    continue
+                fingerprint = (True, str(getattr(entry, "result_version", None)))
+                if seen.get(work_date) == fingerprint:
+                    continue
+                seen[work_date] = fingerprint
+                pending.append(
+                    {
+                        "workDate": work_date,
+                        "finalAtUtc": getattr(entry, "final_at_utc", None),
+                        "resultVersion": getattr(entry, "result_version", None),
+                    }
+                )
+        if not pending:
+            return
+        # Newest days first: they are the ones a manager is most likely to open.
+        pending.sort(key=lambda item: str(item["workDate"]), reverse=True)
+        for payload in pending[:MAX_HELLO_DAY_REFRESHES]:
+            threading.Thread(
+                target=self._refresh_hello_day,
+                args=(payload,),
+                name="TrackerHelloDayRefresh",
+                daemon=True,
+            ).start()
+        if len(pending) > MAX_HELLO_DAY_REFRESHES:
+            logger.info(
+                "Deferred %d changed finalized day(s); they refresh on a later Hello.",
+                len(pending) - MAX_HELLO_DAY_REFRESHES,
+            )
+
+    def _refresh_hello_day(self, payload: dict[str, Any]) -> None:
+        """Reload one changed finalized day, and retry it on a later Hello if it fails.
+
+        The version is remembered as seen *before* the request, so two Hellos in
+        a row cannot start two identical fetches. A failed fetch forgets it
+        again, otherwise a single network blip would hide that day until the
+        Server happened to change its version.
+        """
+        if self._refresh_finalized_day(payload):
+            return
+        work_date = str(payload.get("workDate") or "")
+        if not work_date:
+            return
+        with self._server_state_lock:
+            seen = getattr(self, "_seen_final_day_versions", None)
+            if seen is not None:
+                seen.pop(work_date, None)
 
     def _on_signalr_session_changed(self, session: TrackerWorkSession | None) -> None:
         with self._server_state_lock:
@@ -660,6 +774,17 @@ class TrayApp:
         self._sync_remote_work_snapshot(session, "signalr")
         self._on_server_state_change()
         self._evaluate_capture_eligibility()
+        opened_session = session is not None and session.is_open and session.attendance_id
+        if opened_session:
+            # The hub is the fast path: it says a session opened, and the tray
+            # must not wait for the once-a-minute /state poll to say "working
+            # remote". One immediate refresh turns the push into authoritative
+            # attendance (banner, clock-in flag, presence authorization).
+            threading.Thread(
+                target=self._refresh_capture_authority,
+                name="TrackerSessionOpenedRefresh",
+                daemon=True,
+            ).start()
         close_reason = None
         if session is not None and session.close_reason:
             close_reason = session.close_reason
@@ -830,11 +955,11 @@ class TrayApp:
             t(title_key, language),
         )
 
-    def _refresh_finalized_day(self, payload: dict[str, Any]) -> None:
+    def _refresh_finalized_day(self, payload: dict[str, Any]) -> bool:
         api_client = self.api_client
         work_date_value = payload.get("workDate")
         if api_client is None or not isinstance(work_date_value, str):
-            return
+            return False
         try:
             work_date = date.fromisoformat(work_date_value)
             timeline = api_client.get_tracker_timeline(work_date)
@@ -852,7 +977,7 @@ class TrayApp:
                     timeline.result_version,
                     announced_version,
                 )
-                return
+                return False
             with self._server_state_lock:
                 self._official_day_timelines[work_date_value] = timeline
             logger.info(
@@ -861,6 +986,7 @@ class TrayApp:
                 timeline.final_at_utc,
                 timeline.result_version,
             )
+            return True
         except TrackerApiError as exc:
             logger.warning(
                 "Could not refresh finalized Tracker day %s (%s): %s",
@@ -872,6 +998,7 @@ class TrayApp:
             logger.warning("Ignoring invalid finalized day date %r: %s", work_date_value, exc)
         except Exception:
             logger.exception("Unexpected failure refreshing finalized Tracker day %s.", work_date_value)
+        return False
 
     def get_official_day_timeline(self, work_date: date) -> TrackerDayTimeline | None:
         """Return the most recently fetched authoritative timeline for a date."""
@@ -882,16 +1009,34 @@ class TrayApp:
     # Missing Clock-in banner / Remote Active banner (FR-04.3 & FR-05.1)
     # ------------------------------------------------------------------
     def _get_current_shift_id(self, snapshot: TrackerHelloData | None) -> str | None:
-        """Derive a stable per-shift key from the authoritative Hello snapshot."""
+        """Derive a stable per-shift key from the authoritative Hello snapshot.
+
+        The key labels the work day in the reminder, the opt-out record and the
+        signal, so it must be the *local* work date. A shift that starts at
+        midnight Cairo time starts at 22:00 UTC the day before, so taking the
+        date straight off ``startUtc`` would label the day one day early — the
+        Server's own ``shift.date`` (the local work date) wins, and the UTC
+        value is only converted as a fallback.
+        """
         if snapshot is None or snapshot.shift is None:
             return None
         shift = snapshot.shift
         shift_id = getattr(shift, "shift_id", None)
         if shift_id:
             return str(shift_id)
+        work_date = getattr(shift, "date", None)
+        if work_date:
+            try:
+                parsed_date = date.fromisoformat(str(work_date))
+            except (TypeError, ValueError):
+                parsed_date = None
+            if parsed_date is not None:
+                return parsed_date.isoformat()
         if shift.start_utc:
             try:
                 parsed = datetime.fromisoformat(shift.start_utc.replace("Z", "+00:00"))
+                if parsed.tzinfo is not None and parsed.utcoffset() is not None:
+                    return parsed.astimezone().date().isoformat()
                 return parsed.date().isoformat()
             except (TypeError, ValueError):
                 pass
@@ -1122,19 +1267,31 @@ class TrayApp:
         snapshot: TrackerHelloData | None,
         attendance_state: Any,
     ) -> None:
-        """Feed fresh Server values into the missing clock-in state machine."""
+        """Feed fresh Server values into the missing clock-in state machine.
+
+        An open session on the hub *is* a clock-in: the Server only ever sends
+        the mobile remote session there, and it cannot be open without one. So
+        the banner switches the moment ``SessionChanged`` arrives instead of
+        waiting for the next ``/state`` poll to catch up.
+        """
         if not hello_is_authoritative or not attendance_is_authoritative:
             return
         session = snapshot.session if snapshot is not None else None
+        hub_session_open = bool(
+            session is not None
+            and getattr(session, "is_open", False)
+            and getattr(session, "attendance_id", None)
+        )
+        state_attendance_id = str(getattr(attendance_state, "attendance_id", None) or "")
+        attendance_id = state_attendance_id or (
+            str(session.attendance_id) if hub_session_open else ""
+        )
         self._mc_state_machine.evaluate(
             shift_active=bool(result.shift_active),
-            attendance_active=bool(result.attendance_active),
+            attendance_active=bool(result.attendance_active) or hub_session_open,
             tracker_allowed=bool(session.tracker_allowed) if session is not None else True,
             shift_id=self._get_current_shift_id(snapshot),
-            attendance_id=(
-                str(getattr(attendance_state, "attendance_id", None) or "")
-                or None
-            ),
+            attendance_id=attendance_id or None,
             project_name=str(session.project_name) if session and session.project_name else None,
             project_id=str(session.project_id) if session and session.project_id else None,
         )
@@ -1187,6 +1344,81 @@ class TrayApp:
                 self._attendance_state_received_monotonic = time.monotonic()
         return self._evaluate_capture_eligibility()
 
+    def _reconcile_closed_remote_session(
+        self,
+        attendance_state: Any,
+        snapshot: TrackerHelloData | None,
+    ) -> bool:
+        """End a remote session the Server has already closed.
+
+        ``GET /api/Attendance/state`` is the authoritative answer for "is this
+        attendance still open", and it reports the closing time when it is not.
+        The hub is the fast path, but a ``SessionChanged`` for a clock-out is not
+        guaranteed, so a stale open session there must not keep the Desktop
+        recording — the employee would see "working remote" and a running timer
+        while the Server counts nothing.
+
+        Only a clock-out that provably belongs to the open session closes it:
+        a matching ``attendanceId``, or (when the Server omits the id) a
+        clock-out that happened after the session started. An unreachable or
+        stale ``/state`` never reaches this method, so a remote session that
+        legitimately spans days is untouched.
+        """
+        if attendance_state is None or bool(getattr(attendance_state, "attendance_active", False)):
+            return False
+        clock_out_at = getattr(attendance_state, "clock_out_at_utc", None)
+        if not clock_out_at:
+            return False
+        hub_session = getattr(snapshot, "session", None) if snapshot is not None else None
+        if not (
+            hub_session is not None
+            and getattr(hub_session, "is_open", False)
+            and getattr(hub_session, "attendance_id", None)
+        ):
+            return False
+
+        closed_id = getattr(attendance_state, "attendance_id", None)
+        if closed_id:
+            if str(closed_id) != str(hub_session.attendance_id):
+                return False
+        else:
+            clock_out = self._parse_utc_or_none(clock_out_at)
+            check_in = self._parse_utc_or_none(getattr(hub_session, "check_in_utc", None))
+            if clock_out is None or check_in is None or clock_out < check_in:
+                return False
+
+        logger.info(
+            "Server attendance %s is closed (clockOutAtUtc=%s, reason=%s); "
+            "ending the remote session the hub still reported as open.",
+            closed_id or hub_session.attendance_id,
+            clock_out_at,
+            getattr(attendance_state, "close_reason", None),
+        )
+        with self._server_state_lock:
+            if self._server_snapshot is None:
+                return False
+            self._server_snapshot = replace(self._server_snapshot, session=None)
+        # Clearing the snapshot is what stops capture; this also flushes the
+        # Segments of the finished session and clears the stored snapshot.
+        self._sync_remote_work_snapshot(None, "state_reconcile")
+        return True
+
+    @staticmethod
+    def _parse_utc_or_none(value: Any) -> datetime | None:
+        """Parse a Server UTC timestamp, returning ``None`` when unusable."""
+        if not isinstance(value, str) or not value.strip():
+            return None
+        text = value.strip()
+        if text.endswith(("Z", "z")):
+            text = text[:-1] + "+00:00"
+        try:
+            parsed = datetime.fromisoformat(text)
+        except ValueError:
+            return None
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed.astimezone(timezone.utc)
+
     def _evaluate_capture_eligibility(self) -> bool:
         """Recompute Server authorization for either launch mode."""
         with self._server_state_lock:
@@ -1218,6 +1450,15 @@ class TrayApp:
             and now_monotonic - settings_received <= HELLO_REFRESH_SECONDS * 1.5
         )
         start, end = shift_window(snapshot.shift) if hello_is_authoritative and snapshot else (None, None)
+        # A clock-out on the phone is authoritative on /state. The hub normally
+        # announces it too, but the Server does not always publish
+        # SessionChanged at a clock-out, and a missed push used to leave the
+        # Desktop saying "working remote" (and recording) until the next Hello.
+        # Reconcile first, so this evaluation already sees the closed session.
+        if attendance_is_authoritative:
+            self._reconcile_closed_remote_session(attendance_state, snapshot)
+            with self._server_state_lock:
+                snapshot = self._server_snapshot
         # The hub only ever carries the mobile remote session, so a non-null
         # open session here is the remote-only rule. It does not depend on
         # /state: that endpoint answers CLOCKED_IN for on-site and mission
@@ -1765,6 +2006,8 @@ class TrayApp:
                     self._settings_received_monotonic = time.monotonic()
             self._apply_server_settings(snapshot.settings)
             self._sync_remote_work_snapshot(snapshot.session, "hello" if load_hello else "poll")
+            if load_hello:
+                self._apply_hello_days(snapshot.days)
             if load_hello and self.signalr_client is not None:
                 self.signalr_client.start()
                 self._start_server_fallback_polling()
