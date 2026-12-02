@@ -258,6 +258,9 @@ def _eligibility_app(*, snapshot, load_state, hello_received, attendance_state, 
         remote_session_collection_allowed = True
         server_tracking_enabled = False
         server_app_tracking_enabled = False
+        # `_apply_attendance_clock` keeps a clock-in the hub still reports as
+        # open when /state is unreachable.
+        remote_work_session_active = False
         # _apply_attendance_clock reads the current value before mirroring the
         # server attendance state into it.
         clocked_in = False

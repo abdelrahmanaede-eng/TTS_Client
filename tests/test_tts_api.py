@@ -544,7 +544,10 @@ def test_get_clock_in_options_parses_dto_and_filters_remote_by_default(
     options = tts_api.TrackerApiClient(_session()).get_clock_in_options()
 
     request = captured["request"]
-    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/clock-in/options"
+    # The route is per-employee and answers 400 without ?userId=.
+    assert request.full_url == (
+        "https://apiv2.bussma.com/api/Attendance/clock-in/options?userId=employee-1"
+    )
     assert request.get_method() == "GET"
     assert request.get_header("Authorization") == "Bearer access-token"
     assert request.get_header("X-tenant") == "tenant"

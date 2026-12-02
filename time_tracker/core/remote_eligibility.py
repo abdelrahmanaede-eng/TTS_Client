@@ -1,19 +1,21 @@
 """Server eligibility rules for Desktop activity capture.
 
-Approved behavior (REMOTE_WORK_INTEGRATION_CONTRACT.md, section 3.2): after a
-manual or Windows autostart launch the Desktop may capture activity only while
-at least one authoritative Server condition is true:
+The Desktop is a **remote-only** tool (Server team, 2026-12-02): it records only
+while an open *mobile remote* session exists, and that session is only ever
+carried by the tracker hub (``Hello.session`` / ``SessionChanged``). On-site,
+mission and overtime sessions never appear there, so nothing else can authorize
+recording — not the shift, not ``GET api/Attendance/state`` (which answers
+``CLOCKED_IN`` for every kind of open session).
 
-1. the employee is inside a scheduled Server work shift;
-2. the employee has an active Mobile attendance/clock-in session;
-3. a Mobile overtime request covers the current time and is ``pending`` or
-   ``approved``.
+Shift, attendance and overtime stay in :class:`Eligibility` because the Server
+still uses them for reporting, notifications and the missing clock-in banner.
+They are deliberately *not* part of :attr:`CapturePolicy.capture_allowed`.
 
 This module is pure: it never reads local activity or local configuration and
 never invents Server values. Every input comes from the Server state supplied
-by the caller (``Hello.shift``, the current session, and overtime requests).
-A rejected/cancelled/expired request simply does not qualify, so automatic
-tracking stops on the next evaluation without any local reinterpretation.
+by the caller. A rejected/cancelled/expired request simply does not qualify, so
+automatic tracking stops on the next evaluation without any local
+reinterpretation.
 """
 
 from __future__ import annotations
@@ -103,19 +105,30 @@ class CapturePolicy:
     tracking_enabled: bool
     app_tracking_enabled: bool
     tracker_allowed: bool
+    #: An open *mobile remote* session, as carried by the tracker hub
+    #: (``Hello.session`` / ``SessionChanged``). On-site, mission and overtime
+    #: sessions are never sent there, so this flag is the whole remote-only
+    #: rule: no session, no recording.
+    remote_session_active: bool = False
 
     @property
     def capture_allowed(self) -> bool:
-        """Whether the Server permits recording for an active attendance.
+        """Whether the Server permits recording right now.
+
+        Only three conditions matter, and the session is the first of them:
+
+        * an open mobile remote session exists (the hub says so);
+        * the employee's tracking setting is on;
+        * the session's project allowed the tracker when it started.
 
         Shift and overtime windows keep their Server meaning for reporting, but
-        they never authorize recording on their own: an active attendance
-        (clock-in) is a mandatory boundary for client capture.
+        they never authorize recording — neither does a plain attendance
+        (on-site or mission) reported by ``GET api/Attendance/state``.
         """
         return (
             self.tracking_enabled
             and self.tracker_allowed
-            and self.eligibility.attendance_active
+            and self.remote_session_active
         )
 
 
@@ -131,6 +144,7 @@ def evaluate_capture_policy(
     tracking_enabled: bool = False,
     app_tracking_enabled: bool = False,
     tracker_allowed: bool = True,
+    remote_session_active: bool = False,
 ) -> CapturePolicy:
     """Combine Server eligibility and the separate collection restrictions."""
     eligibility = evaluate_capture_eligibility(
@@ -147,6 +161,7 @@ def evaluate_capture_policy(
         tracking_enabled=bool(tracking_enabled),
         app_tracking_enabled=bool(app_tracking_enabled),
         tracker_allowed=bool(tracker_allowed),
+        remote_session_active=bool(remote_session_active),
     )
 
 

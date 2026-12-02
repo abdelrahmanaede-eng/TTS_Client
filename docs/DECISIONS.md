@@ -1143,3 +1143,65 @@ The Server's worked total for the day is a **floor** under the local total.
   before clock-in and none after the day is closed and the app idles.
 - `tests/test_today_total_sync.py` pins the floor, the day scoping, the payload
   parsing and the rate limit.
+
+## 42. Recording is gated by the remote session, never by `/state` or the clock (2026-12-02)
+
+### Observation
+
+The Desktop is sold as a **remote-only** tracker, but it recorded during on-site
+and mission sessions too. The gate was `GET api/Attendance/state`:
+`attendanceId != null && clockOutAtUtc == null`. That endpoint answers
+`CLOCKED_IN` for *every* open session — on-site, remote and mission — and
+`AttendanceStateDto` has no work-type field (`isMission` covers only the mission
+case). The Server then answered `outside` / `session_not_remote`, so the data
+counted nothing, but the client still captured the employee's screen activity
+on site. Two smaller holes sat next to it:
+
+- the local day-change path cleared `clocked_in` at 00:00, so a remote session
+  that stayed open overnight stopped recording for up to one poll (60 s);
+- an unreachable `/state` for more than 150 s cleared `clocked_in` and stopped a
+  session the hub still reported as open.
+
+The Server team's answer (2026-12-02): *"Gate recording on the tracker hub
+instead. `Hello.session` and `SessionChanged` only ever carry the mobile remote
+session."* No Server change is needed.
+
+### Decision
+
+1. **`CapturePolicy.remote_session_active` is the gate.** `capture_allowed` is
+   `tracking_enabled && tracker_allowed && remote_session_active`. Shift,
+   attendance and overtime stay in `Eligibility` for the banner, notifications
+   and reporting, but they authorize nothing.
+2. **`ActivityTracker.capture_allowed` no longer reads `clocked_in`.** That flag
+   still mirrors `/state` for the tray, Pause and the presence check — it just
+   is not the recording authority. An on-site clock-in shows "clocked in" and
+   records nothing.
+3. **The session is taken from the hub snapshot** (`Hello` / `SessionChanged` /
+   the 15 s `tracker/current` fallback), not from `/state`, so a clock-out stops
+   capture on the push instead of on the next poll.
+4. **Midnight keeps an open session.** The day-change block clears the clock-in
+   flags and the day totals only when no remote session is open; with one open it
+   keeps the flags and forces a metrics refresh for the new date.
+5. **A `/state` outage no longer ends a session.** `_apply_attendance_clock`
+   leaves the last value alone while `remote_work_session_active` is true.
+6. **Settings lists remote-recordable projects only.**
+   `GET api/Attendance/clock-in/options?userId=` (per-member, already filtered on
+   `workFromHomeAllowed`) joined with the project's `trackerAllowed` from
+   `projects/by-employee`; the result is cached in `projects.remote_eligible`
+   (schema v12) so the list survives an offline refresh. The overtime picker was
+   already `workFromHomeAllowed`-only and stays that way — the Server refuses a
+   mismatch with `overtime.work_type_mismatch`.
+7. **`clock-in/options` now sends `?userId=`.** The route answers 400
+   `UserId is required.` without it; the signed-in employee id is always sent.
+
+### Consequences
+
+- On-site and mission sessions collect nothing at all, locally or on the Server.
+- A remote session that stays open past the shift end, past midnight, or through
+  a `/state` outage keeps recording — which is what the Server counts.
+- The session ending (mobile clock-out, project switch, `day_final`) stops
+  capture immediately and the existing clock-out notification is correct.
+- `trackerAllowed` remains the second gate: a prohibited session still discards
+  what it collected.
+- `tests/test_remote_only_gate.py` pins all of it; `test_attendance_boundaries`,
+  `test_autostart_gate` and `test_tts_signalr` were updated to the session rule.

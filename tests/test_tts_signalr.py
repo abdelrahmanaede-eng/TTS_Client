@@ -574,10 +574,16 @@ def test_mobile_clockout_notifies_only_after_server_confirms_capture_stopped(
     ]
 
 
-def test_mobile_session_end_does_not_claim_recording_stopped_if_shift_still_allows_it(
+def test_mobile_session_end_reports_recording_stopped_even_with_a_covering_shift(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path,
 ) -> None:
+    """A covering shift cannot keep recording alive: only the remote session can.
+
+    The Desktop is a remote-only tracker (Server decision 2026-12-02), so the
+    end of the mobile session always stops capture — even inside shift hours —
+    and the clock-out notification is therefore correct.
+    """
     from datetime import datetime, timedelta, timezone
 
     from time_tracker.ui import tray
@@ -634,10 +640,18 @@ def test_mobile_session_end_does_not_claim_recording_stopped_if_shift_still_allo
             self.target(*self.args)
 
     monkeypatch.setattr(tray.threading, "Thread", _ImmediateThread)
+    # The tray rebuild is irrelevant here; keep the Tk thread out of the test.
+    monkeypatch.setattr(tray, "dispatch_to_ui", lambda callback, *, fallback=None: None)
 
     app._on_signalr_session_changed(None)
 
-    assert notifications == []
+    clockout = [item for item in notifications if "clock-out" in item[0].lower()]
+    assert len(clockout) == 1
+    assert "recording has stopped" in clockout[0][0].lower()
+    assert clockout[0][1] == "TTS Server"
+    # The shift is still running, so the client asks for a clock-in instead of
+    # reporting "outside shift".
+    assert not any("outside your scheduled shift" in item[0].lower() for item in notifications)
 
 
 def test_logout_confirmation_does_not_block_tray_and_handles_both_answers(

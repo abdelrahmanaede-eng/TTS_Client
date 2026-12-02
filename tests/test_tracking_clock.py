@@ -86,9 +86,8 @@ def test_no_clock_in_keeps_the_today_total_at_zero(tmp_path) -> None:
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
 
-    # A Server shift/overtime window authorizes nothing without attendance:
-    # no clock-in means no recording at all.
-    tracker.set_server_eligible(True)
+    # A fresh process with no remote session: no clock-in means no recording
+    # at all, whatever the shift says.
     tracker._tick()
     assert db.get_input_events_between(0, 2_000_000_000) == []
 

@@ -92,12 +92,13 @@ def _menu_labels(app: TrayApp) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
-def _policy(eligibility: Eligibility) -> CapturePolicy:
+def _policy(eligibility: Eligibility, *, remote_session_active: bool = False) -> CapturePolicy:
     return CapturePolicy(
         eligibility=eligibility,
         tracking_enabled=True,
         app_tracking_enabled=True,
         tracker_allowed=True,
+        remote_session_active=remote_session_active,
     )
 
 
@@ -111,12 +112,22 @@ def test_overtime_eligibility_alone_cannot_authorize_capture() -> None:
     assert policy.capture_allowed is False
 
 
-def test_attendance_eligibility_authorizes_capture() -> None:
+def test_attendance_eligibility_alone_cannot_authorize_capture() -> None:
+    # GET api/Attendance/state answers CLOCKED_IN for on-site and mission
+    # sessions too, so attendance alone must never open the recording gate.
     policy = _policy(Eligibility(True, "attendance", attendance_active=True))
+    assert policy.capture_allowed is False
+
+
+def test_remote_session_authorizes_capture() -> None:
+    policy = _policy(
+        Eligibility(True, "attendance", attendance_active=True),
+        remote_session_active=True,
+    )
     assert policy.capture_allowed is True
 
 
-def test_evaluate_capture_policy_requires_attendance() -> None:
+def test_evaluate_capture_policy_requires_a_remote_session() -> None:
     now = datetime(2026, 11, 9, 10, 0, tzinfo=timezone.utc)
     shift_only = evaluate_capture_policy(
         now,
@@ -129,14 +140,47 @@ def test_evaluate_capture_policy_requires_attendance() -> None:
     assert shift_only.eligibility.shift_active is True
     assert shift_only.capture_allowed is False
 
-    clocked_in = evaluate_capture_policy(
+    # On-site / mission clock-in: /state says CLOCKED_IN, no remote session.
+    on_site = evaluate_capture_policy(
         now,
         attendance_active=True,
         tracking_enabled=True,
         app_tracking_enabled=True,
         tracker_allowed=True,
     )
-    assert clocked_in.capture_allowed is True
+    assert on_site.eligibility.attendance_active is True
+    assert on_site.capture_allowed is False
+
+    remote = evaluate_capture_policy(
+        now,
+        attendance_active=True,
+        tracking_enabled=True,
+        app_tracking_enabled=True,
+        tracker_allowed=True,
+        remote_session_active=True,
+    )
+    assert remote.capture_allowed is True
+
+    # The session does not override the employee's tracking setting or the
+    # project's tracker flag.
+    assert (
+        evaluate_capture_policy(
+            now,
+            tracking_enabled=False,
+            tracker_allowed=True,
+            remote_session_active=True,
+        ).capture_allowed
+        is False
+    )
+    assert (
+        evaluate_capture_policy(
+            now,
+            tracking_enabled=True,
+            tracker_allowed=False,
+            remote_session_active=True,
+        ).capture_allowed
+        is False
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -144,10 +188,11 @@ def test_evaluate_capture_policy_requires_attendance() -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_no_clock_in_means_no_recording_even_when_eligible(tmp_path) -> None:
+def test_no_server_authorization_means_no_recording(tmp_path) -> None:
+    # A fresh process: Hello has not answered, so no remote session is known
+    # and nothing authorizes capture.
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
-    tracker.set_server_eligible(True)
 
     tracker._tick()
 
@@ -160,11 +205,21 @@ def test_no_clock_in_means_no_recording_even_when_eligible(tmp_path) -> None:
 def test_clock_out_stops_recording_immediately(tmp_path) -> None:
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
+    tracker.set_remote_work_snapshot(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        active=True,
+        tracker_allowed=True,
+    )
     tracker.set_server_eligible(True)
     tracker.set_clocked_in(True)
     tracker._tick()
     assert len(_events(db)) == 1
 
+    # Clock-out: SessionChanged(null) — the tray clears eligibility and the
+    # clock-in flag, and the next tick records nothing.
+    tracker.set_server_eligible(False)
     tracker.set_clocked_in(False)
     clock.advance(30, with_input=True)
     tracker._tick()
@@ -175,9 +230,16 @@ def test_clock_out_stops_recording_immediately(tmp_path) -> None:
     assert len(_events(db)) == 1
 
 
-def test_recovery_cannot_revive_pause_or_capture_without_attendance(tmp_path) -> None:
+def test_recovery_cannot_revive_pause_or_capture_without_a_session(tmp_path) -> None:
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
+    tracker.set_remote_work_snapshot(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        active=True,
+        tracker_allowed=True,
+    )
     tracker.set_server_eligible(True)
     tracker.set_clocked_in(True)
     tracker._tick()
@@ -185,9 +247,9 @@ def test_recovery_cannot_revive_pause_or_capture_without_attendance(tmp_path) ->
     assert db.get_open_session("break") is not None
 
     # Simulate a restart: new tracker over the same database, with no fresh
-    # attendance state yet. The persisted pause must not allow recording.
+    # Server state yet. The persisted pause must not allow recording.
     recovered, _ = _tracker(tmp_path, clock, db)
-    recovered.set_server_eligible(True)
+    recovered.set_server_eligible(False)
     assert recovered.is_paused() is False
     recovered.set_clocked_in(False)
     assert db.get_open_session("break") is None

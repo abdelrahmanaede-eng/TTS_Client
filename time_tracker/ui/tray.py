@@ -1214,6 +1214,16 @@ class TrayApp:
             and now_monotonic - settings_received <= HELLO_REFRESH_SECONDS * 1.5
         )
         start, end = shift_window(snapshot.shift) if hello_is_authoritative and snapshot else (None, None)
+        # The hub only ever carries the mobile remote session, so a non-null
+        # open session here is the remote-only rule. It does not depend on
+        # /state: that endpoint answers CLOCKED_IN for on-site and mission
+        # sessions too, and it may be unreachable while the session stays open.
+        hub_session = getattr(snapshot, "session", None) if snapshot is not None else None
+        remote_session_active = bool(
+            hub_session is not None
+            and getattr(hub_session, "is_open", False)
+            and getattr(hub_session, "attendance_id", None)
+        )
         policy = evaluate_capture_policy(
             datetime.now(timezone.utc),
             shift_start_utc=start,
@@ -1237,6 +1247,7 @@ class TrayApp:
                 if settings_are_authoritative and snapshot and snapshot.settings
                 else False
             ),
+            remote_session_active=remote_session_active,
             tracker_allowed=getattr(
                 self.tracker,
                 "remote_session_collection_allowed",
@@ -1342,7 +1353,11 @@ class TrayApp:
         when the Server reports no attendance for today.
         """
         if not authoritative or attendance_state is None:
-            self.tracker.set_clocked_in(False)
+            # An unreachable or stale /state must not end a session the hub
+            # still reports as open: a remote session can stay open for days,
+            # and the Server counts what the client kept recording.
+            if not self.tracker.remote_work_session_active:
+                self.tracker.set_clocked_in(False)
             return
 
         was_clocked_in = self.tracker.clocked_in
@@ -1461,7 +1476,12 @@ class TrayApp:
         try:
             if api_client is None:
                 return
-            dashboard = api_client.get_client_dashboard(today)
+            # Older / stubbed clients may not expose the dashboard endpoint;
+            # the tray total then simply stays local.
+            fetch = getattr(api_client, "get_client_dashboard", None)
+            if fetch is None:
+                return
+            dashboard = fetch(today)
             seconds = _server_worked_seconds_for_day(dashboard, today)
             if seconds is None:
                 logger.debug("Server today total is unavailable for %s.", today.isoformat())

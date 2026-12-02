@@ -523,13 +523,22 @@ class ActivityTracker:
     def capture_allowed(self) -> bool:
         """Whether activity may be observed right now.
 
-        Attendance is a mandatory boundary: a Server shift or overtime window
-        authorizes nothing on its own. Collection also requires the Server
-        tracking policy, the session's ``trackerAllowed`` flag and an active
-        attendance (clock-in) captured from fresh Server state.
+        The Desktop is a remote-only tracker: it records only while an open
+        *mobile remote* session exists. That session is the only thing the
+        tracker hub sends (``Hello.session`` / ``SessionChanged``), so
+        ``_server_eligible`` — computed by the tray from the hub snapshot —
+        already carries the rule.
+
+        ``clocked_in`` is deliberately **not** part of this gate. It mirrors
+        ``GET api/Attendance/state`` for the UI, and that endpoint answers
+        ``CLOCKED_IN`` for on-site and mission sessions too, and can be
+        unreachable while a remote session stays open for days. The session is
+        the authority for recording; ``clocked_in`` only drives the tray,
+        pause and the presence check.
+
+        Collection also requires the Server tracking policy and the session's
+        ``trackerAllowed`` flag.
         """
-        if not self._clocked_in:
-            return False
         if self._remote_work_session_active and not self._remote_session_collection_allowed:
             return False
         if not self._server_tracking_enabled:
@@ -938,10 +947,19 @@ class ActivityTracker:
         today = now_dt.date()
         if today != self._current_date:
             self._current_date = today
-            # Attendance from the previous day must not leak into today's total,
-            # pause state or presence check before the Server reports again.
-            self._clocked_in = False
-            self._session_today = False
+            # A remote session is allowed to stay open past midnight for days
+            # (Server PR #185: no SessionChanged at the shift end or at 23:59),
+            # so the clock-in flags must survive the date change while it is
+            # open. Only a day that starts with no open session starts clean;
+            # otherwise the next tick would stop recording for up to one
+            # eligibility poll.
+            session_open = self._remote_work_session_active
+            if not session_open:
+                # Attendance from the previous day must not leak into today's
+                # total, pause state or presence check before the Server
+                # reports again.
+                self._clocked_in = False
+                self._session_today = False
             # The Server total belongs to the finished day; yesterday's figure
             # must never seed the new day's tray total.
             self._server_today_worked_seconds = None
@@ -954,6 +972,10 @@ class ActivityTracker:
             # Reset app cache at day boundary — a new day likely starts with a
             # different foreground window than the one cached from the previous day.
             reset_active_app_cache()
+            if session_open:
+                # The cached metrics still describe yesterday; the tray total
+                # must show the new day (0 until the first event) immediately.
+                self._refresh_metrics(force=True)
 
             # Item 1b: aggregate the finished day in the background so the
             # dashboard never reads an empty day for a day that had data.

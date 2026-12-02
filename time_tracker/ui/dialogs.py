@@ -2291,14 +2291,6 @@ def show_settings_dialog_async(
 
             proj_controls = tk.Frame(proj_body, bg=CARD)
             proj_controls.pack(fill="x", pady=(6, 0))
-            archived_cb = make_selection_widget(
-                proj_controls, "Checkbutton", text=bidi_text(t("chk_show_archived", lang), lang),
-                variable=show_archived_var, lang=lang, font=(family, 8),
-                command=_render_projects,
-                style_prefix=SELECT_STYLE, background=CARD,
-            )
-            archived_cb.pack(side="left")
-            _reg(archived_cb, "chk_show_archived")
 
             refresh_btn = tk.Button(
                 proj_controls, text=bidi_text(t("btn_refresh_projects", lang), lang),

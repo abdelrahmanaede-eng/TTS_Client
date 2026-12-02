@@ -28,7 +28,7 @@ T = TypeVar("T")
 
 # Schema version written to the schema_version table. Bump it whenever a
 # migration is added; migrations themselves stay idempotent.
-SCHEMA_VERSION = 11  # v11: `remote_client_session_outbox` uploads closed breaks to the Server (INT-002)
+SCHEMA_VERSION = 12  # v12: `projects.tracker_allowed` / `remote_eligible` (remote-only Settings list)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -71,7 +71,9 @@ CREATE TABLE IF NOT EXISTS projects (
     created_ts INTEGER,
     color TEXT,
     remote_updated_at TEXT,
-    orphaned_at INTEGER
+    orphaned_at INTEGER,
+    tracker_allowed INTEGER,
+    remote_eligible INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS remote_work_sessions (
@@ -538,6 +540,11 @@ class Database:
             ("remote_id", "TEXT"),
             ("remote_updated_at", "TEXT"),
             ("orphaned_at", "INTEGER"),
+            # v12: the two Server flags the remote-only Settings list needs.
+            # `tracker_allowed` is NULL when the Server did not say (a project
+            # cached before v12, or a build that omits the field).
+            ("tracker_allowed", "INTEGER"),
+            ("remote_eligible", "INTEGER NOT NULL DEFAULT 0"),
         ):
             if column not in columns:
                 cursor.execute(f"ALTER TABLE projects ADD COLUMN {column} {ddl}")
@@ -565,15 +572,19 @@ class Database:
                 created_ts INTEGER,
                 color TEXT,
                 remote_updated_at TEXT,
-                orphaned_at INTEGER
+                orphaned_at INTEGER,
+                tracker_allowed INTEGER,
+                remote_eligible INTEGER NOT NULL DEFAULT 0
             );
             """
         )
         conn.execute(
             """
             INSERT INTO projects_new
-                (id, remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at)
-            SELECT id, remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at
+                (id, remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at,
+                 tracker_allowed, remote_eligible)
+            SELECT id, remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at,
+                   tracker_allowed, remote_eligible
             FROM projects;
             """
         )
@@ -2089,12 +2100,17 @@ class Database:
         color: str | None = None,
         orphaned: bool = False,
         status: str | None = None,
+        tracker_allowed: bool | None = None,
     ) -> int:
         """Insert or refresh ONE Server project in the cache.
 
         The upsert key is ``remote_id`` — never the name. Legacy rows
         (``remote_id IS NULL``) are never matched, so a Server project that
         happens to share a name with an old local project stays a separate row.
+
+        ``tracker_allowed`` is the project's tracker flag (W10). ``None`` keeps
+        the stored value: an older Server build that omits the field must not
+        erase what the last one said.
         """
         clean_remote = str(remote_id).strip()
         if not clean_remote:
@@ -2103,11 +2119,12 @@ class Database:
         # `active` is the contract, but a Server build that has not deployed
         # the `Project.Active` check yet still answers `active: true` for a
         # project it archived and only flags it through `status`. Treating both
-        # signals as archived keeps the Settings list (and its "Show archived"
-        # switch) honest instead of showing a closed project as live.
+        # signals as archived keeps the Settings list honest instead of showing
+        # a closed project as live.
         closed_by_status = str(status or "").strip() in _CLOSED_PROJECT_STATUSES
         archived = 0 if (active and not closed_by_status) else 1
         orphaned_at = int(time.time()) if orphaned else None
+        tracker_value = None if tracker_allowed is None else (1 if tracker_allowed else 0)
 
         def op(conn: sqlite3.Connection) -> int:
             cursor = conn.cursor()
@@ -2115,10 +2132,11 @@ class Database:
                 """
                 UPDATE projects
                    SET name = ?, archived = ?, remote_updated_at = COALESCE(?, remote_updated_at),
-                       color = COALESCE(?, color), orphaned_at = ?
+                       color = COALESCE(?, color), orphaned_at = ?,
+                       tracker_allowed = COALESCE(?, tracker_allowed)
                  WHERE remote_id = ?
                 """,
-                (clean_name, archived, updated_at, color, orphaned_at, clean_remote),
+                (clean_name, archived, updated_at, color, orphaned_at, tracker_value, clean_remote),
             )
             if cursor.rowcount > 0:
                 row = cursor.execute(
@@ -2129,10 +2147,14 @@ class Database:
             cursor.execute(
                 """
                 INSERT INTO projects
-                    (remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                    (remote_id, name, archived, created_ts, color, remote_updated_at, orphaned_at,
+                     tracker_allowed)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 """,
-                (clean_remote, clean_name, archived, int(time.time()), color, updated_at, orphaned_at),
+                (
+                    clean_remote, clean_name, archived, int(time.time()), color, updated_at,
+                    orphaned_at, tracker_value,
+                ),
             )
             return int(cursor.lastrowid)
 
@@ -2170,6 +2192,7 @@ class Database:
             seen.append(remote_id)
             existing = self._cache_project_id(remote_id)
             active = _field(item, "active")
+            tracker_allowed = _field(item, "tracker_allowed")
             self._cache_upsert_project(
                 remote_id=remote_id,
                 name=str(_field(item, "name") or ""),
@@ -2177,12 +2200,53 @@ class Database:
                 updated_at=_field(item, "updated_at"),
                 color=_field(item, "color"),
                 status=_field(item, "status"),
+                tracker_allowed=None if tracker_allowed is None else bool(tracker_allowed),
             )
             if existing is None:
                 inserted += 1
 
         orphaned = self._mark_missing_projects_orphaned(seen)
         return {"received": len(seen), "inserted": inserted, "orphaned": orphaned}
+
+    def mark_remote_eligible_projects(self, remote_ids: list[str | int]) -> int:
+        """Record which cached Server projects can start a remote session now.
+
+        The Server owns this answer: ``GET api/Attendance/clock-in/options``
+        lists the projects the member may clock in to remotely, and a project
+        whose ``trackerAllowed`` is false can never be recorded on. Settings
+        shows only the rows flagged here, so the list matches what the phone
+        offers instead of every project the employee is a member of.
+
+        Every id not in ``remote_ids`` is cleared, so a project that stopped
+        allowing work from home (or was archived) disappears on the next
+        refresh. Legacy rows (``remote_id IS NULL``) are never touched.
+
+        Returns the number of projects currently flagged as remote-eligible.
+        """
+        eligible = {str(value).strip() for value in remote_ids if str(value).strip()}
+
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.cursor()
+            rows = cursor.execute(
+                "SELECT id, remote_id FROM projects WHERE remote_id IS NOT NULL"
+            ).fetchall()
+            on = [int(row["id"]) for row in rows if str(row["remote_id"]) in eligible]
+            off = [int(row["id"]) for row in rows if str(row["remote_id"]) not in eligible]
+            if on:
+                placeholders = ",".join("?" for _ in on)
+                cursor.execute(
+                    f"UPDATE projects SET remote_eligible = 1 WHERE id IN ({placeholders})",
+                    on,
+                )
+            if off:
+                placeholders = ",".join("?" for _ in off)
+                cursor.execute(
+                    f"UPDATE projects SET remote_eligible = 0 WHERE id IN ({placeholders})",
+                    off,
+                )
+            return len(on)
+
+        return self._execute_with_retry(op)
 
     def _cache_project_id(self, remote_id: str) -> int | None:
         clean = str(remote_id).strip()
@@ -2325,12 +2389,18 @@ class Database:
         *,
         include_legacy: bool = True,
         include_orphaned: bool = False,
+        remote_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Return cached projects ordered by name (archived rows are optional).
 
         ``archived`` keeps the pre-v10 meaning (``1`` == not active) so every
         existing reader — including the reports — keeps working unchanged.
         ``include_legacy=False`` gives the Server-only view Settings needs.
+
+        ``remote_only`` keeps only the projects the last Server refresh flagged
+        as able to start a remote session (``mark_remote_eligible_projects``).
+        That is the Settings list: the Desktop is a remote-only tracker, so a
+        project it can never record on does not belong there.
         """
         clauses: list[str] = []
         if not include_archived:
@@ -2339,6 +2409,8 @@ class Database:
             clauses.append("remote_id IS NOT NULL")
         if not include_orphaned:
             clauses.append("orphaned_at IS NULL")
+        if remote_only:
+            clauses.append("remote_eligible = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order = "ORDER BY name COLLATE NOCASE ASC, id ASC"
 
@@ -2346,7 +2418,8 @@ class Database:
             cursor = conn.cursor()
             cursor.execute(
                 "SELECT id, remote_id, name, archived, created_ts, color, "
-                f"remote_updated_at, orphaned_at FROM projects {where} {order}"
+                "remote_updated_at, orphaned_at, tracker_allowed, remote_eligible "
+                f"FROM projects {where} {order}"
             )
             return [dict(row) for row in cursor.fetchall()]
 

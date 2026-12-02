@@ -527,8 +527,30 @@ class TrackerApiClient:
     def get_clock_in_options(
         self, *, remote_only: bool = True
     ) -> list[TrackerProjectOption]:
-        """Fetch the projects the employee is allowed to clock in to (FR-01.3)."""
-        payload = self._authorized_request("GET", "/api/Attendance/clock-in/options")
+        """Fetch the projects the employee is allowed to clock in to (FR-01.3).
+
+        ``GET api/Attendance/clock-in/options?userId=`` is per-employee and
+        answers 400 ``UserId is required.`` without the id, so the signed-in
+        employee id is always sent. A non-self id would need the
+        attendance-manage permission, which this client never asks for.
+
+        With ``remote_only`` (the default) only projects whose
+        ``workFromHomeAllowed`` is true are returned: those are exactly the
+        projects a remote session can start on, which is the only kind of
+        session this client records.
+        """
+        employee_id = _optional_id(self.session.user_id)
+        if employee_id is None:
+            raise TrackerApiError(
+                None,
+                "attendance.options_missing_employee_id",
+                "The signed-in session has no employee id; clock-in options cannot be requested.",
+            )
+        payload = self._authorized_request(
+            "GET",
+            "/api/Attendance/clock-in/options?userId="
+            + urllib.parse.quote(employee_id, safe=""),
+        )
         options = parse_clock_in_options(payload)
         if remote_only:
             options = [option for option in options if option.work_from_home_allowed]
