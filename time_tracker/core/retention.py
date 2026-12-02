@@ -79,12 +79,24 @@ def day_inputs(
     db: Database,
     config: Config,
     d: date,
+    presence_check_seconds: int | None = None,
 ) -> tuple[list[int], list[Interval], list[tuple[int, str, str, int | None]]]:
-    """Return ``(events, confirm_credit_intervals, records)`` for a single day."""
+    """Return ``(events, confirm_credit_intervals, records)`` for a single day.
+
+    ``presence_check_seconds`` overrides the locally configured presence-check
+    interval with the Server-owned policy (``presenceCheckMinutes``), which is
+    what the Server caps confirmation credits at. Leaving it ``None`` keeps the
+    local configuration.
+    """
     day_start_ts, day_end_ts = get_day_boundaries(d)
     records = db.get_input_events_with_details(day_start_ts, day_end_ts)
     events = [rec[0] for rec in records]
-    credits = presence_credit_intervals(records, active_check_interval_seconds(config))
+    interval_sec = (
+        active_check_interval_seconds(config)
+        if presence_check_seconds is None
+        else max(0, int(presence_check_seconds))
+    )
+    credits = presence_credit_intervals(records, interval_sec)
     return events, credits, records
 
 
@@ -126,6 +138,25 @@ def metrics_from_summary(config: Config, d: date, summary: dict[str, Any]) -> Da
     )
 
 
+def day_attendance_windows(db: Database, d: date) -> list[Interval] | None:
+    """Attendance session windows of ``d`` (Server parity), or None when unknown.
+
+    The TTS Server computes worked time inside an attendance session only
+    (``TrackerActivityCalculator`` clips every span to the session window), so
+    the client clips to the same windows to report the same total. ``None`` —
+    no attendance snapshot for the day, or a snapshot without a usable
+    clock-in/clock-out — means "keep the day-boundary behaviour", which is what
+    offline and pre-Remote-Work days need.
+    """
+    day_start_ts, day_end_ts = get_day_boundaries(d)
+    try:
+        windows = db.get_remote_work_session_windows(day_start_ts, day_end_ts)
+    except Exception as exc:  # never let analytics fail on a snapshot query
+        logger.warning("Could not read attendance windows for %s: %s", d, exc)
+        return None
+    return windows or None
+
+
 def get_day_metrics(
     db: Database,
     config: Config,
@@ -133,11 +164,13 @@ def get_day_metrics(
     is_live: bool = False,
     now_ts: int | None = None,
     ignore_summary: bool = False,
+    presence_check_seconds: int | None = None,
 ) -> DayMetrics:
     """Day metrics for ``d``, reading ``daily_summary`` when the day was purged.
 
     ``ignore_summary`` forces a fresh calculation from raw data, which is what a
-    stale-summary rebuild needs (item 1).
+    stale-summary rebuild needs (item 1). ``presence_check_seconds`` applies the
+    Server-owned presence-check policy instead of the local one.
     """
     summary = db.get_daily_summary(d)
     # Raw data is authoritative while it exists (it carries first/last activity and
@@ -146,7 +179,7 @@ def get_day_metrics(
     if summary is not None and not ignore_summary and not day_has_raw_data(db, d):
         return metrics_from_summary(config, d, summary)
 
-    events, credits, _records = day_inputs(db, config, d)
+    events, credits, _records = day_inputs(db, config, d, presence_check_seconds)
     sessions = db.get_sessions_between(*get_day_boundaries(d))
     return calculate_day_metrics(
         target_date=d,
@@ -156,6 +189,7 @@ def get_day_metrics(
         is_live=is_live,
         now_ts=now_ts,
         confirm_credits=credits,
+        attendance_windows=day_attendance_windows(db, d),
     )
 
 
@@ -188,18 +222,26 @@ def get_day_app_usage(
     d: date,
     is_live: bool = False,
     ignore_summary: bool = False,
+    now_ts: int | None = None,
+    presence_check_seconds: int | None = None,
 ) -> list[AppUsageItem]:
     """Application usage for ``d`` (summary fallback for purged days)."""
     summary = db.get_daily_summary(d)
     if summary is not None and not ignore_summary and not day_has_raw_data(db, d):
         return app_usage_from_summary(summary)
 
-    _events, _credits, records = day_inputs(db, config, d)
+    _events, _credits, records = day_inputs(db, config, d, presence_check_seconds)
     return calculate_app_usage(
         records,
         grace_seconds=config.grace_period_seconds,
         is_live=is_live,
-        active_check_interval_sec=active_check_interval_seconds(config),
+        active_check_interval_sec=(
+            active_check_interval_seconds(config)
+            if presence_check_seconds is None
+            else max(0, int(presence_check_seconds))
+        ),
+        now_ts=now_ts,
+        attendance_windows=day_attendance_windows(db, d),
     )
 
 
@@ -515,20 +557,27 @@ def period_totals(
             # Item 5: the current day must use live values so the dashboard,
             # tray and Excel agree with each other.
             day_is_live = bool(is_live and d == date.today())
+            # Today is always bounded by "now": a strict calculation must not
+            # credit a trailing grace that has not elapsed yet.
+            day_now_ts = int(datetime.now().timestamp()) if d == date.today() else None
+            day_windows = day_attendance_windows(db, d)
             metrics = calculate_day_metrics(
                 target_date=d,
                 events=[rec[0] for rec in day_records],
                 sessions=day_sessions,
                 grace_seconds=config.grace_period_seconds,
                 is_live=day_is_live,
-                now_ts=int(datetime.now().timestamp()) if day_is_live else None,
+                now_ts=day_now_ts,
                 confirm_credits=credits,
+                attendance_windows=day_windows,
             )
             app_items = calculate_app_usage(
                 day_records,
                 grace_seconds=config.grace_period_seconds,
                 is_live=day_is_live,
                 active_check_interval_sec=interval_sec,
+                now_ts=day_now_ts,
+                attendance_windows=day_windows,
             )
 
         totals.worked_sec += metrics.worked_seconds

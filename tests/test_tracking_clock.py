@@ -105,6 +105,9 @@ def test_clock_in_shows_the_authoritative_today_total(tmp_path) -> None:
     tracker.set_server_eligible(True)
     tracker.set_clocked_in(True)
     tracker._tick()
+    # The trailing grace is credited as it elapses (Server parity), so the total
+    # only becomes visible once some of that grace has actually passed.
+    clock.advance(60.0)
     tracker._refresh_metrics(force=True)
 
     assert tracker.clocked_in is True
@@ -194,6 +197,7 @@ def test_day_change_resets_the_clock_state_and_total(tmp_path) -> None:
     tracker.set_server_eligible(True)
     tracker.set_clocked_in(True)
     tracker._tick()
+    clock.advance(30.0)  # still 23:59, but the grace has partly elapsed
     tracker._refresh_metrics(force=True)
     assert tracker.today_total_seconds > 0
 
@@ -233,6 +237,8 @@ def test_stale_attendance_clears_clock_in_but_keeps_the_day_total(tmp_path) -> N
     tracker.set_server_eligible(True)
     tracker.set_clocked_in(True)
     tracker._tick()
+    clock.advance(60.0)
+    tracker._refresh_metrics(force=True)
 
     app = object.__new__(TrayApp)
     app.tracker = tracker

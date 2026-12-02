@@ -249,16 +249,21 @@ class TestLiveComparison(unittest.TestCase):
             db = Database(Path(tmp) / "live.db")
             cfg = Config()
             today = date.today()
-            # Events a few minutes ago: a live calculation adds the trailing grace.
+            # Events a few minutes ago: the live view credits the part of the
+            # trailing grace that has already elapsed.
             now_ts = int(datetime.now().timestamp())
             db.record_input_event(now_ts - 120)
             db.record_input_event(now_ts - 60)
 
             live = build_comparison(db, cfg, today=today, is_live=True)
             strict = build_comparison(db, cfg, today=today, is_live=False)
-            self.assertGreaterEqual(
-                live["week"]["current"]["worked_sec"], strict["week"]["current"]["worked_sec"]
-            )
+            live_worked = live["week"]["current"]["worked_sec"]
+            strict_worked = strict["week"]["current"]["worked_sec"]
+            self.assertGreater(live_worked, 0)
+            # Today is bounded by "now" in both paths (Server parity), so the two
+            # calculations can only differ by the seconds elapsed between them —
+            # never by a full future grace period.
+            self.assertLessEqual(abs(live_worked - strict_worked), 5)
 
 
 if __name__ == "__main__":

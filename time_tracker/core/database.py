@@ -208,6 +208,12 @@ def get_backups_dir() -> Path:
     return resolve_writable_dir(candidates, fallback)
 
 
+#: Server project ``status`` values that mean "this project no longer takes
+#: attendance". Mirrors ``time_tracker.system.tts_api.CLOSED_PROJECT_STATUSES``
+#: (kept here so the DB layer never imports the HTTP layer).
+_CLOSED_PROJECT_STATUSES: frozenset[str] = frozenset({"ProjectArchived", "ProjectEnded"})
+
+
 class Database:
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = str(db_path or get_default_db_path())
@@ -215,6 +221,9 @@ class Database:
         # PRAGMA journal_mode is persistent in the file, so it only has to be set
         # once per database instead of on every statement (P1-3).
         self._wal_enabled = False
+        # Parsed attendance snapshots for worked-time parity with the Server.
+        # Invalidated whenever a snapshot is saved or closed.
+        self._remote_session_spans_cache: list[tuple[int, int | None, bool]] | None = None
         # Item 3: never migrate an existing database without a copy of it.
         self._backup_before_migration()
         self._init_db()
@@ -908,6 +917,7 @@ class Database:
             )
 
         self._execute_with_retry(op)
+        self._remote_session_spans_cache = None
 
     def clear_active_remote_work_sessions(self, *, source: str) -> None:
         """Mark server snapshots as closed; keep historical snapshots for audit/reconciliation."""
@@ -928,6 +938,7 @@ class Database:
             )
 
         self._execute_with_retry(op)
+        self._remote_session_spans_cache = None
 
     def get_remote_work_session_tracker_allowed(self, attendance_id: str) -> bool | None:
         """Return the persisted trackerAllowed snapshot, or None if unknown."""
@@ -961,6 +972,72 @@ class Database:
             return dict(row) if row is not None else None
 
         return self._execute_with_retry(op)
+
+    def get_remote_work_session_windows(self, start_ts: int, end_ts: int) -> list[tuple[int, int]]:
+        """Attendance session windows (clock-in → clock-out/now) overlapping a range.
+
+        The TTS Server only counts activity inside an attendance session, so the
+        client needs the same span to report the same worked total. An open
+        session is bounded by "now"; a closed session without a usable
+        ``check_out_utc`` is skipped rather than guessed. Callers treat an empty
+        result as "unknown" and keep the day-boundary behaviour.
+
+        The parsed snapshots are cached per connection lifetime: this is called
+        on every metrics refresh (and once per day in reports), while the table
+        only changes when the Server reports a new session. Open sessions are
+        still bounded by the current time on every call, so a live total keeps
+        growing.
+        """
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        windows: list[tuple[int, int]] = []
+        for start, end, is_open in self._remote_work_session_spans():
+            resolved_end = end if end is not None else (now_ts if is_open else None)
+            if resolved_end is None or resolved_end <= start:
+                continue
+            if start < end_ts and resolved_end > start_ts:
+                windows.append((max(start, start_ts), min(resolved_end, end_ts)))
+        return windows
+
+    def _remote_work_session_spans(self) -> list[tuple[int, int | None, bool]]:
+        """Cached ``(check_in_ts, check_out_ts|None, is_open)`` snapshots."""
+        cached = self._remote_session_spans_cache
+        if cached is not None:
+            return cached
+
+        def parse_utc(value: Any) -> int | None:
+            text = str(value or "").strip()
+            if not text:
+                return None
+            if text.endswith(("Z", "z")):
+                text = text[:-1] + "+00:00"
+            try:
+                parsed = datetime.fromisoformat(text)
+            except ValueError:
+                return None
+            if parsed.tzinfo is None:
+                parsed = parsed.replace(tzinfo=timezone.utc)
+            return int(parsed.timestamp())
+
+        def op(conn: sqlite3.Connection) -> list[tuple[int, int | None, bool]]:
+            rows = conn.execute(
+                """
+                SELECT check_in_utc, check_out_utc, is_open
+                FROM remote_work_sessions
+                WHERE check_in_utc IS NOT NULL
+                ORDER BY check_in_utc
+                """
+            ).fetchall()
+            spans: list[tuple[int, int | None, bool]] = []
+            for row in rows:
+                start = parse_utc(row["check_in_utc"])
+                if start is None:
+                    continue
+                spans.append((start, parse_utc(row["check_out_utc"]), bool(int(row["is_open"]))))
+            return spans
+
+        spans = self._execute_with_retry(op)
+        self._remote_session_spans_cache = spans
+        return spans
 
     def save_remote_activity_segment(
         self,
@@ -2011,6 +2088,7 @@ class Database:
         updated_at: str | None = None,
         color: str | None = None,
         orphaned: bool = False,
+        status: str | None = None,
     ) -> int:
         """Insert or refresh ONE Server project in the cache.
 
@@ -2022,7 +2100,13 @@ class Database:
         if not clean_remote:
             raise ValueError("remote_id must not be empty")
         clean_name = (name or "").strip() or f"Project #{clean_remote}"
-        archived = 0 if active else 1
+        # `active` is the contract, but a Server build that has not deployed
+        # the `Project.Active` check yet still answers `active: true` for a
+        # project it archived and only flags it through `status`. Treating both
+        # signals as archived keeps the Settings list (and its "Show archived"
+        # switch) honest instead of showing a closed project as live.
+        closed_by_status = str(status or "").strip() in _CLOSED_PROJECT_STATUSES
+        archived = 0 if (active and not closed_by_status) else 1
         orphaned_at = int(time.time()) if orphaned else None
 
         def op(conn: sqlite3.Connection) -> int:
@@ -2092,6 +2176,7 @@ class Database:
                 active=True if active is None else bool(active),
                 updated_at=_field(item, "updated_at"),
                 color=_field(item, "color"),
+                status=_field(item, "status"),
             )
             if existing is None:
                 inserted += 1

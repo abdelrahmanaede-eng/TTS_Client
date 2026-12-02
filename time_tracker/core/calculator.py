@@ -28,15 +28,23 @@ def calculate_event_contributions(
     grace_seconds: int = 180,
     is_live: bool = False,
     last_event_cap: int | None = None,
+    now_ts: int | None = None,
 ) -> list[int]:
     """Calculate the contribution of each sorted input event.
 
     Rules (Section 4):
     For events i_1 .. i_n:
     - If k < n - 1: min(G, i_{k+1} - i_k)
-    - If k == n - 1 (last event): ``G`` when ``is_live``, otherwise
+    - If k == n - 1 (last event): min(G, now - i_n) when the caller passes
+      ``now_ts``, otherwise ``G`` when ``is_live``, otherwise
       ``last_event_cap`` when the caller knows how much of the day is left
       (day-close tail, B12), otherwise 0 (strict raw-event rule).
+
+    ``now_ts`` is the parity rule with the Server: its
+    ``TrackerActivityCalculator`` closes the last span at the session window end
+    (``now`` for an open session), so the trailing grace can never be credited
+    before it has actually elapsed. Without it the live view runs up to one
+    grace period ahead of the clock and draws a block that ends in the future.
     """
     if not events:
         return []
@@ -49,6 +57,9 @@ def calculate_event_contributions(
         if k < n - 1:
             diff = sorted_events[k + 1] - sorted_events[k]
             contributions.append(max(0, min(grace_seconds, diff)))
+        elif now_ts is not None:
+            elapsed = max(0, int(now_ts) - sorted_events[k])
+            contributions.append(min(max(0, grace_seconds), elapsed))
         elif is_live:
             contributions.append(grace_seconds)
         elif last_event_cap is not None:
@@ -64,6 +75,7 @@ def events_to_active_intervals(
     grace_seconds: int = 180,
     is_live: bool = False,
     last_event_cap: int | None = None,
+    now_ts: int | None = None,
 ) -> list[Interval]:
     """Convert input event timestamps into disjoint active intervals [start, end]."""
     if not events:
@@ -71,7 +83,7 @@ def events_to_active_intervals(
 
     sorted_events = sorted(events)
     contributions = calculate_event_contributions(
-        sorted_events, grace_seconds, is_live=is_live, last_event_cap=last_event_cap
+        sorted_events, grace_seconds, is_live=is_live, last_event_cap=last_event_cap, now_ts=now_ts
     )
     raw_intervals: list[Interval] = []
 
@@ -202,6 +214,8 @@ def event_contributions_with_credits(
     grace_seconds: int = 180,
     is_live: bool = False,
     active_check_interval_sec: int = 0,
+    now_ts: int | None = None,
+    attendance_windows: Sequence[Interval] | None = None,
 ) -> list[tuple[int, str, int | None, str, str | None]]:
     """Return ``(seconds, app, project_id, source, remote_project_id)`` per event.
 
@@ -218,11 +232,24 @@ def event_contributions_with_credits(
 
     The trailing ``remote_project_id`` is the Server's project id when the
     event was recorded during a Remote Work session, else ``None``.
+
+    ``now_ts`` and ``attendance_windows`` mirror
+    :func:`calculate_day_metrics`: the live tail never runs past ``now`` and
+    every span is clipped to the attendance session, so per-application totals
+    stay consistent with the worked total.
     """
     norm = normalize_event_records(records)
     n = len(norm)
     if n == 0:
         return []
+
+    windows = merge_intervals(list(attendance_windows)) if attendance_windows else None
+
+    def clip(span: tuple[int, int]) -> list[Interval]:
+        """Split ``span`` so only the parts inside an attendance window survive."""
+        if windows is None:
+            return [span] if span[1] > span[0] else []
+        return [(s, e) for s, e in intersect_intervals([span], windows) if e > s]
 
     results: dict[int, int] = {k: 0 for k in range(n)}
 
@@ -231,10 +258,12 @@ def event_contributions_with_credits(
     for k, (ts, _app, _source, _project_id, _remote_id) in enumerate(norm):
         if k < n - 1:
             end = ts + max(0, min(grace_seconds, norm[k + 1][0] - ts))
+        elif now_ts is not None:
+            end = ts + min(max(0, grace_seconds), max(0, int(now_ts) - ts))
         else:
             end = ts + (grace_seconds if is_live else 0)
-        if end > ts:
-            regular_spans.append((ts, end, k))
+        for span_start, span_end in clip((ts, end)):
+            regular_spans.append((span_start, span_end, k))
 
     # Confirmation credits, anchored at the last timestamp strictly earlier than
     # the confirmation (a same-second click may already be persisted as input).
@@ -253,7 +282,8 @@ def event_contributions_with_credits(
                 continue
             end = min(ts, anchor + credit_cap)
             if end > anchor:
-                credit_spans.append((anchor, end, k))
+                for span_start, span_end in clip((anchor, end)):
+                    credit_spans.append((span_start, span_end, k))
 
     # Regular spans never overlap each other (each is capped at the gap to the next
     # event), so they can be merged once and credited in full. Only confirmation
@@ -432,6 +462,8 @@ def calculate_app_usage(
     grace_seconds: int = 180,
     is_live: bool = False,
     active_check_interval_sec: int = 0,
+    now_ts: int | None = None,
+    attendance_windows: Sequence[Interval] | None = None,
 ) -> list[AppUsageItem]:
     """Calculate the active duration spent on each foreground application.
 
@@ -449,6 +481,8 @@ def calculate_app_usage(
         grace_seconds=grace_seconds,
         is_live=is_live,
         active_check_interval_sec=active_check_interval_sec,
+        now_ts=now_ts,
+        attendance_windows=attendance_windows,
     ):
         app_seconds[app_name] = app_seconds.get(app_name, 0) + contrib
 
@@ -642,6 +676,7 @@ def calculate_day_metrics(
     is_live: bool = False,
     now_ts: int | None = None,
     confirm_credits: Sequence[Interval] = (),
+    attendance_windows: Sequence[Interval] | None = None,
 ) -> DayMetrics:
     """Calculate locally observed activity metrics without inferring a schedule.
 
@@ -649,9 +684,18 @@ def calculate_day_metrics(
     calculated on the client. ``confirm_credits`` holds intervals already credited by confirmed presence
     checks (see :func:`presence_credit_intervals`).  They are merged with the
     normal active intervals and with meetings, so no time is counted twice.
+
+    ``attendance_windows`` are the Server attendance sessions of the day
+    (clock-in → clock-out, or clock-in → now for an open session). When they are
+    known, observed activity is clipped to them exactly like the Server's
+    ``TrackerActivityCalculator`` does, so the tray total and the authoritative
+    dashboard are computed over the same span. ``None`` means "not known"
+    (offline day, historical data, or a day without any attendance snapshot) and
+    leaves the day-boundary behaviour untouched.
     """
     day_start_ts, day_end_ts = get_day_boundaries(target_date)
     day_name = target_date.strftime("%a")
+    current_ts = now_ts or int(datetime.now().timestamp())
 
     # 1. Filter events on this day
     day_events = sorted([e for e in events if day_start_ts <= e < day_end_ts])
@@ -665,8 +709,16 @@ def calculate_day_metrics(
     last_event_cap: int | None = None
     if not is_live and day_events:
         last_event_cap = max(0, min(grace_seconds, day_end_ts - day_events[-1]))
+        if now_ts is not None:
+            # B12's day-close tail must not invent time that has not happened
+            # yet when the day being calculated is today.
+            last_event_cap = max(0, min(last_event_cap, current_ts - day_events[-1]))
     active_intervals = events_to_active_intervals(
-        day_events, grace_seconds, is_live=is_live, last_event_cap=last_event_cap
+        day_events,
+        grace_seconds,
+        is_live=is_live,
+        last_event_cap=last_event_cap,
+        now_ts=current_ts if is_live else None,
     )
     if confirm_credits:
         day_credits = clip_intervals(list(confirm_credits), day_start_ts, day_end_ts)
@@ -674,7 +726,6 @@ def calculate_day_metrics(
     active_intervals = clip_intervals(active_intervals, day_start_ts, day_end_ts)
 
     # 2. Extract and clip meetings, overtime, and break sessions
-    current_ts = now_ts or int(datetime.now().timestamp())
     meeting_raw: list[Interval] = []
     overtime_raw: list[Interval] = []
     break_raw: list[Interval] = []
@@ -696,6 +747,15 @@ def calculate_day_metrics(
     meeting_intervals = merge_intervals(meeting_raw)
     overtime_intervals = merge_intervals(overtime_raw)
     break_intervals = merge_intervals(break_raw)
+
+    # Server parity: everything the Server counts lives inside an attendance
+    # session window, so observed activity outside it is not worked time there
+    # and must not be worked time here either.
+    if attendance_windows:
+        windows = clip_intervals(merge_intervals(list(attendance_windows)), day_start_ts, day_end_ts)
+        if windows:
+            active_intervals = intersect_intervals(active_intervals, windows)
+            meeting_intervals = intersect_intervals(meeting_intervals, windows)
 
     meeting_seconds = total_duration_seconds(meeting_intervals)
 

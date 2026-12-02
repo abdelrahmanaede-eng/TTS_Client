@@ -301,11 +301,12 @@ class TestTrackerPresenceCredit(unittest.TestCase):
         self.env.advance(20.0, generate_input=True)
         self.popup_calls[0]["on_confirmed"]()
 
-        # Live metrics add the trailing grace of the newest event on top of the
-        # credited gap, which D5 caps at 5 minutes: 300 s + 180 s live grace.
+        # Live metrics credit the gap (capped at 5 minutes by D5) and only the
+        # part of the newest event's trailing grace that has actually elapsed —
+        # the Server closes the last span at "now", so nothing future is added.
         metrics = self.tracker.today_metrics
         assert metrics is not None
-        self.assertEqual(metrics.worked_seconds, 300 + 180)
+        self.assertEqual(metrics.worked_seconds, 300)
 
         # A completed (strict) calculation of the day credits exactly the gap.
         records = self.db.get_input_events_with_sources(0, 2_000_000_000)

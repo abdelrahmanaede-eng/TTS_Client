@@ -1279,14 +1279,29 @@ class ActivityTracker:
 
         if force or self._today_metrics is None or (now_wall - self._metrics_ts) >= self.DAY_METRICS_MAX_AGE:
             # App usage and today's metrics include confirmed-presence credits so
-            # the whole idle gap the user confirmed counts as active.
-            self._today_app_usage = get_day_app_usage(self.db, self.config, today, is_live=True)
+            # the whole idle gap the user confirmed counts as active. The credit
+            # cap is the Server-owned presence-check policy when it is known,
+            # because that is exactly what the Server caps it at.
+            server_presence_sec = (
+                self._server_presence_check_minutes * 60
+                if self._server_presence_check_minutes is not None
+                else None
+            )
+            self._today_app_usage = get_day_app_usage(
+                self.db,
+                self.config,
+                today,
+                is_live=True,
+                now_ts=int(now_wall),
+                presence_check_seconds=server_presence_sec,
+            )
             self._today_metrics = get_day_metrics(
                 self.db,
                 self.config,
                 today,
                 is_live=True,
                 now_ts=int(now_wall),
+                presence_check_seconds=server_presence_sec,
             )
             self._metrics_ts = now_wall
             changed = True
