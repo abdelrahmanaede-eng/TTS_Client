@@ -1470,15 +1470,17 @@ function fmtDateTime(value) {
     ' · ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
 }
 // Server durations arrive as "2h 09m"; only the units are localised, and the
-// Arabic form is wrapped in Unicode isolates so bidi never scrambles it.
+// Arabic form is wrapped in a right-to-left isolate. An LTR isolate (U+2066)
+// looks safer but is wrong here: it gives the run an LTR base, so the two
+// Arabic units are reordered around the digits and "2 س 35 د" renders as
+// "2 د 35 س" (minutes first). RLI (U+2067) keeps the hour on the right.
 function fmtDur(value) {
-  if (value === null || value === undefined || value === '') return '0h 00m';
-  const s = String(value);
+  const s = (value === null || value === undefined || value === '') ? '0h 00m' : String(value);
   const m = s.match(/(\d+)\s*h\s*(\d+)\s*m/);
   if (LANG !== 'ar') return m ? (m[1] + 'h ' + m[2] + 'm') : s;
-  if (m) return '\u2066' + m[1] + ' ' + t('unit.hShort') + ' ' + m[2] + ' ' + t('unit.mShort') + '\u2069';
+  if (m) return '\u2067' + m[1] + ' ' + t('unit.hShort') + ' ' + m[2] + ' ' + t('unit.mShort') + '\u2069';
   const m2 = s.match(/(\d+)\s*min/);
-  if (m2) return '\u2066' + m2[1] + ' ' + t('unit.min') + '\u2069';
+  if (m2) return '\u2067' + m2[1] + ' ' + t('unit.min') + '\u2069';
   return s;
 }
 
@@ -2453,9 +2455,10 @@ function localDateStr(d) {
 
 function formatOfficialMinutes(minutes) {
   const value = Number(minutes || 0);
-  const hours = Math.floor(value / 60);
-  const mins = value % 60;
-  return hours + t('unit.hShort') + ' ' + pad2(mins) + t('unit.mShort');
+  // Reuse the shared duration formatter so the Official tab localises and
+  // isolates the units exactly like the rest of the dashboard ("2 س 35 د",
+  // not "2س 35د" and never "2 د 35 س").
+  return fmtDur(hoursToHM(value / 60));
 }
 
 function officialNum(value) {

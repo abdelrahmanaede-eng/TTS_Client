@@ -546,5 +546,45 @@ class TestTimelineBlockStyling(unittest.TestCase):
             )
 
 
+class TestArabicDurationBidi(unittest.TestCase):
+    """Arabic durations must keep the hour on the right of its own unit.
+
+    The formatter used to wrap "2 س 35 د" in a LEFT-to-right isolate (U+2066),
+    which gives the run an LTR base: the two Arabic units were then reordered
+    around the digits and the card read "2 د 35 س" (minutes next to the hour).
+    The Arabic form must use a RIGHT-to-left isolate (U+2067).
+    """
+
+    def setUp(self):
+        from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
+
+        self.template = DASHBOARD_TEMPLATE
+
+    def test_arabic_duration_uses_a_right_to_left_isolate(self):
+        self.assertIn("\\u2067", self.template, "Arabic durations need an RLI isolate")
+        self.assertNotIn(
+            "\\u2066",
+            self.template,
+            "an LTR isolate scrambles the Arabic hour/minute units",
+        )
+
+    def test_official_minutes_reuse_the_shared_formatter(self):
+        self.assertIn("return fmtDur(hoursToHM(value / 60));", self.template)
+
+    def test_arabic_units_follow_their_own_numbers(self):
+        """The logical string is hour, then its unit, then minutes, then unit."""
+        start = self.template.index("function fmtDur(value)")
+        body = self.template[start:start + 900]
+        self.assertIn(
+            "m[1] + ' ' + t('unit.hShort') + ' ' + m[2] + ' ' + t('unit.mShort')",
+            body,
+        )
+
+    def test_missing_value_is_localised_not_hardcoded_english(self):
+        start = self.template.index("function fmtDur(value)")
+        body = self.template[start:start + 900]
+        self.assertNotIn("return '0h 00m';", body)
+
+
 if __name__ == "__main__":
     unittest.main()
