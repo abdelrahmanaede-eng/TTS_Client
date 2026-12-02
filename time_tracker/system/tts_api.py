@@ -115,6 +115,10 @@ class TrackerWorkSession:
     check_in_utc: str | None
     is_open: bool
     tracker_allowed: bool
+    #: Why the Server closed the session (``autoClockOut``, ``mobileClockOut``,
+    #: ``projectSwitch``, ``adminOverride``, ``dayFinal``). ``None`` when the
+    #: Server does not say, which keeps the previous client behaviour.
+    close_reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -133,6 +137,8 @@ class TrackerAttendanceState:
     can_clock_in_with_overtime: bool
     overtime_request_id: str | None
     evaluated_at_utc: str | None
+    #: Same rationale as :attr:`TrackerWorkSession.close_reason`.
+    close_reason: str | None = None
 
     @property
     def attendance_active(self) -> bool:
@@ -829,6 +835,7 @@ def parse_session(value: Any) -> TrackerWorkSession | None:
         check_in_utc=check_in_utc,
         is_open=is_open,
         tracker_allowed=tracker_allowed,
+        close_reason=_optional_string(data.get("closeReason")),
     )
 
 
@@ -860,6 +867,7 @@ def parse_attendance_state(payload: Any) -> TrackerAttendanceState:
         can_clock_in_with_overtime=_required_bool(data, "canClockInWithOvertime"),
         overtime_request_id=_required_id(data, "overtimeRequestId"),
         evaluated_at_utc=evaluated_at,
+        close_reason=_optional_string(data.get("closeReason")),
     )
 
 

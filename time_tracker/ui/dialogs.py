@@ -2142,17 +2142,6 @@ def show_settings_dialog_async(
                     return
 
                 _set_proj_status(t("projects_refreshing", lang))
-
-            def refresh_from_server() -> None:
-                """Pull the Server project list and rewrite the local cache."""
-                if db is None:
-                    return
-                if api_client is None:
-                    _set_proj_status(t("projects_offline", lang), "#b45309")
-                    load_projects_from_cache()
-                    return
-
-                _set_proj_status(t("projects_refreshing", lang))
                 try:
                     refresh_btn.config(state="disabled")
                 except Exception:

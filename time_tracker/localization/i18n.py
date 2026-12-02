@@ -74,6 +74,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_stretch": "You have been active for 2 hours straight! Take a 2-minute stretch.",
         "notif_remote_clockout": "The TTS Server confirmed your mobile clock-out. Activity recording has stopped.",
         "notif_remote_clockout_title": "TTS Server",
+        "notif_auto_clockout": "The TTS Server ended your session automatically because the connection was lost. Activity recording has stopped and your data is saved locally.",
+        "notif_auto_clockout_title": "Auto Clock-out",
         "notif_missing_clockin": "You opened TTS during your shift without clocking in. Please clock in on the mobile app.",
         "notif_missing_clockin_title": "Missing Clock-in",
         "notif_remote_active": "You are now working Remote on project: {project}.",
@@ -348,6 +350,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_stretch": "لقد عملت لمدة ساعتين متواصلتين! خذ دقيقتين راحة وتمدد.",
         "notif_remote_clockout": "أكد خادم TTS تسجيل خروجك من الهاتف. تم إيقاف تسجيل النشاط.",
         "notif_remote_clockout_title": "خادم TTS",
+        "notif_auto_clockout": "أنهى خادم TTS جلستك تلقائياً بسبب انقطاع الاتصال. تم إيقاف تسجيل النشاط، وبياناتك محفوظة محلياً.",
+        "notif_auto_clockout_title": "تسجيل خروج تلقائي",
         "notif_missing_clockin": "لقد فتحت برنامج TTS أثناء الشيفت بدون تسجيل حضور. يُرجى عمل Clock-in من تطبيق الهاتف.",
         "notif_missing_clockin_title": "تنبيه عدم تسجيل الحضور",
         "notif_remote_active": "أنت الآن تعمل Remote على مشروع: {project}.",
@@ -614,6 +618,11 @@ TRANSLATIONS["en"].update({
     "remote_ot_project_change_blocked": (
         "You cannot change the project while an overtime session is active; stop overtime first."
     ),
+    "overtime.project_switch_blocked": (
+        "You cannot switch to another project while a session is active. "
+        "Clock out of {project} first, then clock in again on the other project."
+    ),
+    "notif_project_switch_blocked_title": "Project change blocked",
     "remote_ot_started": "Remote overtime started on {project}. Activity tracking is active.",
     "remote_ot_stopped": "Overtime stopped and clocked out. Your activity was uploaded.",
     "remote_ot_not_signed_in": "Sign in to the ERP server before starting overtime.",
@@ -658,6 +667,11 @@ TRANSLATIONS["ar"].update({
     "remote_ot_project_change_blocked": (
         "لا يمكن تغيير المشروع أثناء جلسة وقت إضافي نشطة؛ أوقف الوقت الإضافي أولًا."
     ),
+    "overtime.project_switch_blocked": (
+        "لا يمكن الانتقال لمشروع آخر أثناء جلسة نشطة. اعمل Clock-out من {project} أولًا، "
+        "ثم اعمل Clock-in من جديد على المشروع الآخر."
+    ),
+    "notif_project_switch_blocked_title": "تغيير المشروع مرفوض",
     "remote_ot_started": "تم بدء الوقت الإضافي عن بُعد على مشروع {project}. التتبع نشط الآن.",
     "remote_ot_stopped": "تم إيقاف الوقت الإضافي وتسجيل الخروج. تم رفع نشاطك.",
     "remote_ot_not_signed_in": "سجّل الدخول إلى سيرفر ERP قبل بدء الوقت الإضافي.",

@@ -103,6 +103,20 @@ ICON_COLOR_MAP = {
 }
 
 
+#: ``closeReason`` values the Server may send when it closes a session by itself
+#: (FR-08 / FR-17.5). Compared leniently so ``autoClockOut``, ``auto_clock_out``
+#: and ``auto-clock-out`` are all understood.
+_AUTO_CLOCKOUT_REASONS = frozenset({"autoclockout", "missedclockout"})
+
+
+def _is_auto_clockout(close_reason: str | None) -> bool:
+    """True when the Server closed the session without the employee asking."""
+    if not close_reason:
+        return False
+    normalized = "".join(ch for ch in str(close_reason).lower() if ch.isalnum())
+    return normalized in _AUTO_CLOCKOUT_REASONS
+
+
 def get_asset_path(filename: str) -> Path:
     return get_app_root() / "assets" / filename
 
@@ -580,10 +594,15 @@ class TrayApp:
         self._sync_remote_work_snapshot(session, "signalr")
         self._on_server_state_change()
         self._evaluate_capture_eligibility()
+        close_reason = None
+        if session is not None and session.close_reason:
+            close_reason = session.close_reason
+        elif closed_session is not None and closed_session.close_reason:
+            close_reason = closed_session.close_reason
         if clockout_attendance_id is not None and was_capturing:
             threading.Thread(
                 target=self._confirm_remote_clockout,
-                args=(clockout_attendance_id, was_capturing),
+                args=(clockout_attendance_id, was_capturing, close_reason),
                 name="TrackerClockoutConfirmation",
                 daemon=True,
             ).start()
@@ -592,6 +611,7 @@ class TrayApp:
         self,
         attendance_id: str,
         was_capturing: bool,
+        close_reason: str | None = None,
     ) -> None:
         """Notify only after Server attendance confirms clock-out and capture stops."""
         capture_allowed = self._refresh_capture_authority()
@@ -616,7 +636,17 @@ class TrayApp:
                 return
             self._clockout_notifications_seen.add(attendance_id)
 
-        self._on_notification(
+        message, title = self._clockout_notification(close_reason)
+        self._on_notification(message, title)
+
+    def _clockout_notification(self, close_reason: str | None) -> tuple[str, str]:
+        """FR-17.5: an automatic close gets its own wording, not the mobile one."""
+        if _is_auto_clockout(close_reason):
+            return (
+                t("notif_auto_clockout", self.config.language),
+                t("notif_auto_clockout_title", self.config.language),
+            )
+        return (
             t("notif_remote_clockout", self.config.language),
             t("notif_remote_clockout_title", self.config.language),
         )
@@ -1242,10 +1272,10 @@ class TrayApp:
                         if not already_seen:
                             self._clockout_notifications_seen.add(att_key)
                     if not already_seen:
-                        self._on_notification(
-                            t("notif_remote_clockout", self.config.language),
-                            t("notif_remote_clockout_title", self.config.language),
+                        message, title = self._clockout_notification(
+                            getattr(attendance_state, "close_reason", None)
                         )
+                        self._on_notification(message, title)
         self.tracker.set_clocked_in(clocked_in)
         self.tracker.set_session_today(session_today)
 
@@ -1688,6 +1718,35 @@ class TrayApp:
             logger.debug("Could not read the active remote project label", exc_info=True)
         return t("menu_project_none", self.config.language)
 
+    def _active_session_project(self) -> tuple[str | None, str | None]:
+        """Return ``(project_id, project_name)`` of the session in progress.
+
+        The fresh Server snapshot wins; the local Remote Work cache is the
+        fallback used while the snapshot is still loading, so the project-change
+        guard (FR-09.5) never silently allows a switch.
+        """
+        with self._server_state_lock:
+            snapshot = self._server_snapshot
+        session = snapshot.session if snapshot is not None else None
+        if session is not None and session.is_open:
+            return (
+                str(session.project_id) if session.project_id is not None else None,
+                str(session.project_name) if session.project_name else None,
+            )
+        try:
+            active_remote = self.db.get_active_remote_work_session()
+        except Exception:
+            logger.debug("Could not read the active remote session", exc_info=True)
+            active_remote = None
+        if active_remote:
+            project_id = active_remote.get("project_id")
+            project_name = active_remote.get("project_name")
+            return (
+                str(project_id) if project_id is not None else None,
+                str(project_name) if project_name else None,
+            )
+        return (None, None)
+
     def _overtime_error_message(self, exc: TrackerApiError) -> str:
         lang = self.config.language
         code = str(exc.code or "")
@@ -1799,6 +1858,20 @@ class TrayApp:
         lang = self.config.language
         if api_client is None:
             report_error(t("remote_ot_not_signed_in", lang))
+            return
+        # FR-09.5: switching projects requires a Clock-out first. The Desktop has
+        # no project switcher, so picking a different project here is the only
+        # way a switch can be attempted during an active session — say so plainly
+        # instead of letting the Server answer with a generic conflict.
+        current_project_id, current_project_name = self._active_session_project()
+        if current_project_id is not None and str(option.project_id) != current_project_id:
+            message = t(
+                "overtime.project_switch_blocked",
+                lang,
+                project=current_project_name or t("menu_project_none", lang),
+            )
+            self._on_notification(message, t("notif_project_switch_blocked_title", lang))
+            report_error(message)
             return
         try:
             if pending_request_id:

@@ -17,6 +17,7 @@ from time_tracker.system.tts_api import (
     TrackerServerSettings,
     TrackerShift,
     TrackerWorkSession,
+    parse_session,
 )
 from time_tracker.ui.tray import TrayApp
 
@@ -154,6 +155,64 @@ def test_tray_emits_remote_active_and_clockout_fallback_notifications(tmp_path: 
             t("notif_remote_clockout_title", "en"),
         )
     ]
+
+
+def test_tray_auto_clockout_notification_is_distinct_from_mobile_clockout(tmp_path: Path) -> None:
+    """FR-17.5: a Server-side automatic close must not read as a mobile clock-out."""
+    tray, tracker, notifications = _make_tray(tmp_path)
+    tracker.set_clocked_in(True)
+    tray._apply_attendance_clock(
+        TrackerAttendanceState(
+            state="clocked_out",
+            attendance_id="att-99",
+            clock_out_at_utc=_iso_offset(-5),
+            can_clock_in_with_overtime=False,
+            overtime_request_id=None,
+            evaluated_at_utc=_iso_offset(0),
+            close_reason="autoClockOut",
+        ),
+        authoritative=True,
+    )
+    assert notifications == [
+        (t("notif_auto_clockout", "en"), t("notif_auto_clockout_title", "en"))
+    ]
+
+    # A close the Server does not explain keeps the previous mobile wording.
+    tracker.set_clocked_in(True)
+    notifications.clear()
+    tray._apply_attendance_clock(
+        TrackerAttendanceState(
+            state="clocked_out",
+            attendance_id="att-100",
+            clock_out_at_utc=_iso_offset(-1),
+            can_clock_in_with_overtime=False,
+            overtime_request_id=None,
+            evaluated_at_utc=_iso_offset(0),
+        ),
+        authoritative=True,
+    )
+    assert notifications == [
+        (t("notif_remote_clockout", "en"), t("notif_remote_clockout_title", "en"))
+    ]
+
+
+def test_parse_session_reads_optional_close_reason_and_stays_backward_compatible() -> None:
+    payload = {
+        "attendanceId": 10,
+        "projectId": 25,
+        "projectName": "ERP Project",
+        "checkInUtc": "2026-11-26T08:00:00Z",
+        "open": False,
+        "trackerAllowed": True,
+        "closeReason": "autoClockOut",
+    }
+    parsed = parse_session(payload)
+    assert parsed is not None and parsed.close_reason == "autoClockOut"
+
+    legacy = dict(payload)
+    legacy.pop("closeReason")
+    parsed_legacy = parse_session(legacy)
+    assert parsed_legacy is not None and parsed_legacy.close_reason is None
 
 
 def test_tray_emits_missing_clockin_outside_shift_and_overtime_notifications(tmp_path: Path) -> None:
