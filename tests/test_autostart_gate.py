@@ -292,6 +292,9 @@ def _eligibility_app(*, snapshot, load_state, hello_received, attendance_state, 
     app._attendance_state_received_monotonic = attendance_received
     app._settings_received_monotonic = hello_received
     app._last_eligibility_reason = None
+    # Eligibility resolves the work window through the remote-only switch, so
+    # the partial app needs the same config attribute the real one has.
+    app.config = SimpleNamespace(remote_only_projects=True)
     app.tracker = _Tracker()
     return app
 

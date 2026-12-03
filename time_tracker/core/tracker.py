@@ -49,6 +49,29 @@ CLOCK_STATE_NOT_STARTED = "not_started"
 CLOCK_STATE_IN = "in"
 CLOCK_STATE_OUT = "out"
 
+#: Presence-check cadence bounds. ``0`` in the Server payload means "not
+#: configured" and falls back to ``DEFAULT_PRESENCE_CEILING_MINUTES``; the
+#: Desktop may pick anything from 1 minute up to the Server's value.
+MIN_PRESENCE_CHECK_MINUTES = 1
+MAX_PRESENCE_CHECK_MINUTES = 60
+DEFAULT_PRESENCE_CEILING_MINUTES = 3
+
+
+def _clamp_minutes(value: Any, *, allow_zero: bool = False) -> int:
+    """Clamp a configured interval to the accepted minute range.
+
+    Never raises: a hand-edited ``config.json`` must not stop the tracker from
+    running, it only loses the value. ``allow_zero`` keeps ``0`` (a meaningful
+    "off / follow the organization") instead of forcing it up to 1.
+    """
+    try:
+        minutes = int(value)
+    except (TypeError, ValueError):
+        return 0 if allow_zero else MIN_PRESENCE_CHECK_MINUTES
+    if minutes <= 0:
+        return 0 if allow_zero else MIN_PRESENCE_CHECK_MINUTES
+    return min(MAX_PRESENCE_CHECK_MINUTES, minutes)
+
 
 def _command(method):
     """Execute a tracker method on the single command-bus owner thread.
@@ -311,6 +334,9 @@ class ActivityTracker:
         self._active_check_popup_showing: bool = False
         self._active_check_popup_started_ts: float = 0.0
         self._active_check_idle_mode: bool = False
+        #: Last effective cadence written to the log, so a change (Server
+        #: settings push or a saved override) is announced exactly once.
+        self._logged_presence_minutes: int | None = None
 
         # Day state (from the tracker's own clock, not the process wall clock).
         self._current_date: date = self._now_dt_fn().date()
@@ -672,11 +698,13 @@ class ActivityTracker:
 
     @_command
     def set_server_presence_check_minutes(self, minutes: int | None) -> None:
-        """Apply the Server-configured presence-check cadence.
+        """Apply the Server-configured presence-check ceiling.
 
-        ``None`` restores the local config fallback (no Server snapshot yet).
-        ``0`` is the Server's way of disabling the presence prompt, so it is
-        stored as-is instead of falling back — the Server owns this policy.
+        ``None`` means no Server snapshot yet (the offline fallback applies).
+        ``0`` is the Server's "not configured" answer, not "off": it falls back
+        to ``DEFAULT_PRESENCE_CEILING_MINUTES`` so the employee still gets the
+        prompt. Turning the prompt off is the local ``active_check_enabled``
+        switch, never a Server zero.
         """
         if minutes is None:
             self._server_presence_check_minutes = None
@@ -686,18 +714,75 @@ class ActivityTracker:
         except (TypeError, ValueError):
             self._server_presence_check_minutes = None
             return
-        self._server_presence_check_minutes = max(0, min(60, value))
+        self._server_presence_check_minutes = max(0, min(MAX_PRESENCE_CHECK_MINUTES, value))
+
+    @property
+    def presence_check_ceiling_minutes(self) -> int:
+        """Largest interval the Desktop may use: the Server's value, or 3.
+
+        The ceiling is what the Server credits per confirmation, so it is also
+        the most the prompt may wait — and the most the employee may choose.
+        A Server ``0`` (not configured) or a missing snapshot uses the default,
+        never "unlimited": an interval of hours would let one confirmation
+        credit a whole day.
+        """
+        server = self._server_presence_check_minutes
+        if server is None or server <= 0:
+            return DEFAULT_PRESENCE_CEILING_MINUTES
+        return max(MIN_PRESENCE_CHECK_MINUTES, min(MAX_PRESENCE_CHECK_MINUTES, server))
 
     @property
     def presence_check_minutes(self) -> int:
-        """Effective presence-check interval in minutes; ``0`` disables the prompt."""
-        if self._server_presence_check_minutes is not None:
-            return self._server_presence_check_minutes
-        return max(1, min(60, int(getattr(self.config, "active_check_interval_min", 3))))
+        """Effective presence-check interval in minutes (always 1..ceiling).
+
+        The interval is the employee's choice clamped to
+        ``presence_check_ceiling_minutes``:
+
+        * ``presenceCheckMinutes`` from the Server is the ceiling (and the
+          credit cap per confirmation), so the Desktop can never ask *later*
+          than it — the time between the last confirmation and the Server cap
+          would be silently discarded.
+        * ``presence_check_override_min`` is the Desktop's choice: anything
+          from 1 minute up to the ceiling. ``0`` means "follow the Server".
+        * ``active_check_interval_min`` is the offline fallback used before the
+          first Server snapshot arrives.
+        """
+        ceiling = self.presence_check_ceiling_minutes
+        if self._server_presence_check_minutes is None:
+            # No snapshot yet: the local fallback, still bounded by 1..60.
+            return _clamp_minutes(getattr(self.config, "active_check_interval_min", 3)) or ceiling
+        override = _clamp_minutes(
+            getattr(self.config, "presence_check_override_min", 0), allow_zero=True
+        )
+        if override <= 0:
+            return ceiling
+        return max(MIN_PRESENCE_CHECK_MINUTES, min(ceiling, override))
+
+    def _log_presence_cadence(self) -> None:
+        """Log the effective cadence once per change (Server value + choice).
+
+        The prompt interval is the product of two sources, so a single line
+        that names both is what makes "why did it wait three minutes?" answerable
+        from the log instead of guesswork.
+        """
+        effective = self.presence_check_minutes
+        if effective == self._logged_presence_minutes:
+            return
+        self._logged_presence_minutes = effective
+        override = getattr(self.config, "presence_check_override_min", 0)
+        server = self._server_presence_check_minutes
+        logger.info(
+            "Presence check: every %s min (organization=%s, ceiling=%s, desktop choice=%s, offline fallback=%s).",
+            effective,
+            server if server is not None else "n/a",
+            self.presence_check_ceiling_minutes,
+            override if override else "follow",
+            getattr(self.config, "active_check_interval_min", 3),
+        )
 
     @property
     def server_presence_check_minutes(self) -> int | None:
-        """Raw Server value, or ``None`` when the local config still applies."""
+        """Raw Server value, or ``None`` when no snapshot has arrived yet."""
         return self._server_presence_check_minutes
 
     def _effective_app_name(self) -> str:
@@ -1135,6 +1220,7 @@ class ActivityTracker:
 
     def _evaluate_active_check(self, now_time_wall: float) -> None:
         """Evaluate whether to prompt user with Cattr-style 'Are you active?' presence check."""
+        self._log_presence_cadence()
         if not self.capture_allowed or not self._clocked_in:
             # Capture eligibility (a Server shift or overtime window) is not a
             # clock-in. Without an authoritative attendance session there is no
@@ -1146,12 +1232,14 @@ class ActivityTracker:
             self._active_check_idle_mode = False
             return
 
-        # The Server owns the cadence (``presenceCheckMinutes``): the interval
-        # must match what the Server will credit per confirmation, otherwise an
-        # employee is credited less than the time they actually stayed present.
-        # ``0`` means the Server disabled the prompt for this employee.
+        # The cadence comes from ``presence_check_minutes``: the Server's
+        # ``presenceCheckMinutes`` is the ceiling (it is also the credit cap per
+        # confirmation) and the employee's choice may only be shorter, so the
+        # prompt can arrive sooner but never later than what the Server credits.
+        # The prompt is turned off by ``active_check_enabled``, never by the
+        # interval itself.
         interval_min = self.presence_check_minutes
-        if interval_min <= 0:
+        if interval_min <= 0:  # defensive: the property never returns 0
             self._active_check_cycle_start_ts = now_time_wall
             self._active_check_idle_mode = False
             return
@@ -1361,10 +1449,11 @@ class ActivityTracker:
         if force or self._today_metrics is None or (now_wall - self._metrics_ts) >= self.DAY_METRICS_MAX_AGE:
             # App usage and today's metrics include confirmed-presence credits so
             # the whole idle gap the user confirmed counts as active. The credit
-            # cap is the Server-owned presence-check policy when it is known,
-            # because that is exactly what the Server caps it at.
+            # cap is the Server-owned presence-check ceiling when a snapshot is
+            # known, because that is exactly what the Server caps it at; a Server
+            # ``0`` means "not configured" and uses the same 3-minute default.
             server_presence_sec = (
-                self._server_presence_check_minutes * 60
+                self.presence_check_ceiling_minutes * 60
                 if self._server_presence_check_minutes is not None
                 else None
             )

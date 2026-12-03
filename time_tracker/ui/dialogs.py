@@ -1821,11 +1821,11 @@ def show_settings_dialog_async(
     in) the section falls back to the last cached list and says so, rather than
     offering any way to create a project locally.
 
-    ``server_presence_check_minutes`` is the Server-owned presence cadence. When
-    present it is displayed read-only, because the Server also caps how much
-    time it credits per confirmation: letting the employee pick a different
-    interval locally would only make them lose time. It stays editable as a
-    fallback for the window before the first Server snapshot arrives.
+    ``server_presence_check_minutes`` is the Server-owned presence ceiling. It
+    is also the most time the Server credits per confirmation, so the interval
+    field offers 1..that value: the employee may be asked sooner, never later,
+    and never below one minute. A Server value of ``0`` means "not configured"
+    and falls back to the 3-minute default rather than disabling the prompt.
 
     Layout: a fixed navy header, one scrollable column of white cards (one per
     topic), and a fixed action bar. Cards are plain frames with a 1px border
@@ -2099,26 +2099,42 @@ def show_settings_dialog_async(
 
             tk.Frame(feats_body, bg=BORDER, height=1).pack(fill="x", pady=(9, 9))
 
-            # Active check interval. The Server owns this cadence once a
-            # snapshot arrives (it also caps the credit per confirmation), so
-            # the widget is shown read-only instead of silently ignoring edits.
-            server_owns_interval = server_presence_check_minutes is not None
-            interval_var = tk.StringVar(
-                value=str(
-                    int(server_presence_check_minutes)
-                    if server_owns_interval
-                    else int(getattr(config, "active_check_interval_min", 3))
-                )
+            # Active check interval. The Server's value is the ceiling — it is
+            # also the credit cap per confirmation — so the field offers 1..that
+            # value and nothing outside it: a longer interval would let one
+            # confirmation credit a whole day, and below 1 minute the prompt
+            # would ask while the employee is still typing.
+            # A Server 0 means "not configured" and falls back to 3 minutes.
+            server_value = (
+                int(server_presence_check_minutes)
+                if server_presence_check_minutes is not None
+                else None
             )
+            if server_value is None:
+                # No snapshot yet: the local fallback owns the cadence.
+                interval_ceiling = 60
+                fallback_interval = int(getattr(config, "active_check_interval_min", 3))
+            elif server_value > 0:
+                interval_ceiling = max(1, min(60, server_value))
+                fallback_interval = interval_ceiling
+            else:
+                interval_ceiling = 3
+                fallback_interval = 3
+            stored_choice = int(getattr(config, "presence_check_override_min", 0) or 0)
+            if stored_choice > 0:
+                shown_interval = max(1, min(interval_ceiling, stored_choice))
+            else:
+                shown_interval = max(1, min(interval_ceiling, fallback_interval))
+            interval_var = tk.StringVar(value=str(shown_interval))
             _spin(
                 feats_body,
-                "lbl_active_check_interval_server" if server_owns_interval
-                else "lbl_active_check_interval",
-                interval_var, 1, 60, width=4, unit_key="unit_minutes",
-                state="disabled" if server_owns_interval else "normal",
+                "lbl_active_check_interval",
+                interval_var, 1, interval_ceiling, width=4, unit_key="unit_minutes",
             )
-            if server_owns_interval:
-                _hint(feats_body, "hint_active_check_server")
+            if server_value is not None and server_value > 0:
+                _hint(feats_body, "hint_active_check_server", minutes=interval_ceiling)
+            elif server_value == 0:
+                _hint(feats_body, "hint_active_check_default", minutes=interval_ceiling)
 
             # ── 4. Data & retention ───────────────────────────────────
             retention_var = tk.StringVar(value=str(getattr(config, "retention_days", 90)))
@@ -2180,6 +2196,16 @@ def show_settings_dialog_async(
 
             proj_status_state: dict[str, Any] = {"key": "", "fmt": {}, "color": MUTED}
 
+            # Remote-only mode (2026-12-03): the Desktop is a remote tool, so a
+            # project the employee works on site is neither listed nor used for
+            # a remote session or an overtime request. The switch is here so
+            # "every project" stays one click away, without a config edit.
+            remote_only_var = tk.BooleanVar(
+                value=bool(getattr(config, "remote_only_projects", True))
+            )
+            _check(proj_body, "chk_remote_only", remote_only_var)
+            _hint(proj_body, "chk_remote_only_hint")
+
             def _set_proj_status(key: str, color: str = MUTED, **fmt: Any) -> None:
                 proj_status_state.update(key=key, fmt=fmt, color=color)
                 try:
@@ -2233,6 +2259,14 @@ def show_settings_dialog_async(
                 except Exception:
                     pass
 
+                #: Names of the projects the Server returned but whose desktop
+                #: tracker is off (`Project.TrackerAllowed`), so the empty list
+                #: can explain itself instead of blaming the connection.
+                tracker_off_projects: list[str] = []
+                #: Names of the projects dropped because the employee works them
+                #: on site while remote-only mode is on.
+                on_site_projects: list[str] = []
+
                 def finish(result: tuple[bool, str | None]) -> None:
                     ok, error = result
                     load_projects_from_cache()
@@ -2251,6 +2285,23 @@ def show_settings_dialog_async(
                                 pass
                         return
                     cached = len(projects_state)
+                    if cached == 0 and tracker_off_projects:
+                        # The Server answered, but every project it returned has
+                        # the desktop tracker switched off: that is a project
+                        # setting, not a connection problem, so say so instead of
+                        # the generic "no project allows remote recording".
+                        _set_proj_status(
+                            "projects_tracker_off", "#b45309",
+                            projects="، ".join(tracker_off_projects) if lang == "ar" else ", ".join(tracker_off_projects),
+                        )
+                        return
+                    if cached == 0 and on_site_projects:
+                        # Remote-only mode hid every project the Server offered.
+                        _set_proj_status(
+                            "projects_no_remote", "#b45309",
+                            projects="، ".join(on_site_projects) if lang == "ar" else ", ".join(on_site_projects),
+                        )
+                        return
                     _set_proj_status("projects_synced", "#047857", count=cached)
 
                 def worker() -> None:
@@ -2262,17 +2313,48 @@ def show_settings_dialog_async(
                         # Which projects can start a remote session *today* is
                         # the Server's answer, not a local guess: the clock-in
                         # options are per-member and already drop the projects
-                        # where work from home is switched off.
-                        options = api_client.get_clock_in_options(remote_only=True)
+                        # where work from home is switched off. Remote-only
+                        # mode then drops the projects worked on site — fetched
+                        # unfiltered here so the empty list can name them.
+                        options = api_client.get_clock_in_options(
+                            remote_only=True,
+                            exclude_on_site=False,
+                        )
+                        if remote_only_var.get():
+                            on_site_projects[:] = [
+                                str(option.name) for option in options if option.is_on_site
+                            ]
+                            options = [
+                                option for option in options if not option.is_on_site
+                            ]
+                        else:
+                            on_site_projects[:] = []
                         tracker_flag = {
                             str(project.project_id): project.tracker_allowed
                             for project in remote
                         }
-                        eligible = [
-                            option.project_id
-                            for option in options
-                            if tracker_flag.get(str(option.project_id)) is not False
-                        ]
+
+                        def _tracker_allowed(option: Any) -> bool | None:
+                            """The project's TTS switch: options first, list second.
+
+                            ``clock-in/options`` carries ``trackerAllowed``
+                            (``Project.TrackerAllowed``, TTS-11) so the answer
+                            no longer depends on a second endpoint; the
+                            by-employee list stays as the fallback for Servers
+                            that do not send it yet.
+                            """
+                            if option.tracker_allowed is not None:
+                                return option.tracker_allowed
+                            return tracker_flag.get(str(option.project_id))
+
+                        eligible: list[int] = []
+                        blocked: list[str] = []
+                        for option in options:
+                            if _tracker_allowed(option) is False:
+                                blocked.append(str(option.name))
+                                continue
+                            eligible.append(option.project_id)
+                        tracker_off_projects[:] = blocked
                         db.mark_remote_eligible_projects(eligible)
                         outcome: tuple[bool, str | None] = (True, None)
                     except Exception as exc:  # network, auth, parse, DB
@@ -2328,16 +2410,13 @@ def show_settings_dialog_async(
             actions.pack(fill="x", padx=18, pady=11)
 
             def save_all() -> None:
-                if server_owns_interval:
-                    # The Server owns the cadence; keep the local fallback as-is
-                    # instead of persisting a read-only display value (which may
-                    # legitimately be 0 = "prompt disabled").
-                    act_int = int(getattr(config, "active_check_interval_min", 3))
-                else:
-                    try:
-                        act_int = max(1, min(60, int(interval_var.get().strip())))
-                    except ValueError:
-                        act_int = 3
+                try:
+                    act_int = max(1, min(interval_ceiling, int(interval_var.get().strip())))
+                except ValueError:
+                    act_int = max(1, min(interval_ceiling, shown_interval))
+                # The field is both the offline fallback and the desktop
+                # choice: what the employee sees is what the prompt uses.
+                override_int = act_int
                 try:
                     retention_val = max(0, int(retention_var.get().strip()))
                 except ValueError:
@@ -2360,12 +2439,14 @@ def show_settings_dialog_async(
                     retention_days=retention_val,
                     active_check_enabled=active_check_var.get(),
                     active_check_interval_min=act_int,
+                    presence_check_override_min=override_int,
                     update_source_path=update_entry.get().strip(),
                     backup_keep_count=backup_keep_val,
                     enable_dashboard_server=getattr(config, "enable_dashboard_server", True),
                     log_level=getattr(config, "log_level", "INFO"),
                     required_update_publisher=getattr(config, "required_update_publisher", ""),
                     dashboard_theme=theme_var.get(),
+                    remote_only_projects=remote_only_var.get(),
                 )
                 updated_cfg.save()
                 root.destroy()

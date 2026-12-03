@@ -61,6 +61,11 @@ Latest verified result: **521 passed** (2026-12-01).
 1. Clock out while recording.
 2. Confirm recording stops immediately and the finalized local total remains visible for the attendance session.
 3. Confirm Pause/Resume are unavailable and no popup appears afterwards.
+4. While the shift window is still open, confirm the green **"You are now working Remote"** banner
+   closes at the clock-out (its duration must stop with it), the log shows
+   `MC State: REMOTE_ACTIVE -> CLOCKED_OUT`, and no "you opened TTS without clocking in" banner
+   replaces it.
+5. Clock in again later in the same shift and confirm the banner returns and time is recorded.
 
 ### E. Targets and raw-data access
 1. Open Settings and confirm there is no Daily/Weekly/Monthly target field.
@@ -69,19 +74,23 @@ Latest verified result: **521 passed** (2026-12-01).
 4. Confirm the tray summary and the dashboard show no Target, Progress, or Remaining figure.
 5. Confirm the client produces no Excel/CSV/PDF report of its own — official exports come from the Server.
 
-### F. Active-presence cadence (Server-owned)
+### F. Active-presence cadence (Server ceiling, desktop override)
 1. Sign in and clock in. Confirm the "Are you still working?" prompt appears after
-   `presenceCheckMinutes` minutes of continuous activity — **not** after the local
-   `active_check_interval_min` value.
+   `presenceCheckMinutes` minutes of *no input* — not after the local
+   `active_check_interval_min` value. The log line
+   `Presence check: every N min (organization=…, desktop override=follow, …)` confirms it.
 2. Ask the Server admin to change `presenceCheckMinutes` for this employee, then change *any*
    setting so a `SettingsChanged` event arrives. Confirm the next prompt follows the new interval
    without restarting the client.
-3. Set `presenceCheckMinutes` to `0` and trigger `SettingsChanged`. Confirm no prompt appears for
-   the rest of the session.
-4. While the Server supplies a value, open **Settings** and confirm the check interval is shown
-   read-only with a "managed by your organization" hint, and that saving the dialog does not
-   reset it.
-5. Disconnect from the Server so no settings arrive, restart the client and confirm the local
+3. Open **Settings**, set the check interval to `1`, save, and stay away from the keyboard for
+   one minute. Confirm the prompt arrives after ~1 min, and that the log now says
+   `every 1 min (organization=3, ceiling=3, desktop choice=1, …)`.
+4. Confirm the field refuses a value above the Server's (`presenceCheckMinutes`) and below `1`:
+   with the Server at 3, the spinbox offers 1, 2 and 3 only.
+5. Set `presenceCheckMinutes` to `0` and trigger `SettingsChanged`. Confirm the field now offers
+   1–3, the hint says the default applies, and the prompt still arrives (a Server 0 is "not
+   configured", not "off"). Turning the prompt off stays the local "Presence check" checkbox.
+6. Disconnect from the Server so no settings arrive, restart the client and confirm the local
    fallback (`active_check_interval_min`, default 3) drives the prompt again.
 
 ### G. Second instance

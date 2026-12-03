@@ -50,6 +50,10 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "retention_days": 90,
     "active_check_enabled": True,
     "active_check_interval_min": 3,
+    #: Desktop override for the presence prompt. ``0`` = follow the
+    #: organization's ``presenceCheckMinutes``; a positive value asks the
+    #: employee sooner (never later, see ``tracker.presence_check_minutes``).
+    "presence_check_override_min": 0,
     "update_source_path": DEFAULT_UPDATE_SOURCE,
     # SEC-02: when set, the updater requires a valid Authenticode signature
     # whose subject contains this publisher string. Empty = hash-only trust
@@ -60,6 +64,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "log_level": DEFAULT_LOG_LEVEL,
     # Dashboard palette chosen in Settings: light | dark | warm.
     "dashboard_theme": DEFAULT_DASHBOARD_THEME,
+    # Remote-only mode: only projects worked remotely are listed and used.
+    "remote_only_projects": True,
 }
 
 
@@ -153,6 +159,11 @@ class Config:
     retention_days: int = 90
     active_check_enabled: bool = True
     active_check_interval_min: int = 3
+    #: Desktop override for the presence-check cadence. ``0`` means "follow the
+    #: organization's ``presenceCheckMinutes``"; a positive value asks the
+    #: employee *sooner* than that ceiling. It can never ask later, because the
+    #: Server credits at most ``presenceCheckMinutes`` per confirmation.
+    presence_check_override_min: int = 0
     update_source_path: str = DEFAULT_UPDATE_SOURCE
     required_update_publisher: str = ""
     backup_keep_count: int = 8
@@ -161,6 +172,12 @@ class Config:
     log_level: str = DEFAULT_LOG_LEVEL
     # Dashboard palette: "light", "dark" or "warm".
     dashboard_theme: str = DEFAULT_DASHBOARD_THEME
+    #: Remote-only mode (2026-12-03): the Desktop lists and uses only projects
+    #: whose plan is worked remotely, so a project the employee works on site is
+    #: never offered, never picked for overtime and never recorded against.
+    #: Off means "every project the Server offers", which is what the Desktop
+    #: did before this switch existed.
+    remote_only_projects: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -171,6 +188,19 @@ class Config:
         target_path.parent.mkdir(parents=True, exist_ok=True)
         with open(target_path, "w", encoding="utf-8") as f:
             json.dump(self.to_dict(), f, indent=2, ensure_ascii=False)
+
+
+def _int_or_zero(value: Any) -> int:
+    """Best-effort int for an optional numeric key; ``0`` when unusable.
+
+    Used for settings where ``0`` is a meaningful value ("follow the
+    organization"), so a missing or corrupt entry must not raise or silently
+    become ``1``.
+    """
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
 
 
 def is_valid_config(data: Any) -> bool:
@@ -225,12 +255,19 @@ def load_config(path: Path | None = None) -> Config:
             retention_days=max(0, int(merged.get("retention_days", 90))),
             active_check_enabled=bool(merged.get("active_check_enabled", True)),
             active_check_interval_min=max(1, min(60, int(merged.get("active_check_interval_min", 3)))),
+            # 0 is meaningful here ("follow the organization"), so it is kept
+            # instead of being clamped up to 1.
+            presence_check_override_min=max(0, min(60, _int_or_zero(merged.get("presence_check_override_min", 0)))),
             update_source_path=str(merged.get("update_source_path") or DEFAULT_UPDATE_SOURCE).strip(),
             required_update_publisher=str(merged.get("required_update_publisher") or "").strip(),
             backup_keep_count=max(1, min(52, int(merged.get("backup_keep_count", 8)))),
             enable_dashboard_server=bool(merged.get("enable_dashboard_server", True)),
             log_level=normalize_log_level(merged.get("log_level", DEFAULT_LOG_LEVEL)),
             dashboard_theme=normalize_dashboard_theme(merged.get("dashboard_theme", DEFAULT_DASHBOARD_THEME)),
+            # Absent key means "on": the Desktop is a remote-only tool, so an
+            # existing config that never chose must not start listing on-site
+            # projects. A stored ``false`` is the explicit opt-out.
+            remote_only_projects=bool(merged.get("remote_only_projects", True)),
         )
         if {
             "work_start",

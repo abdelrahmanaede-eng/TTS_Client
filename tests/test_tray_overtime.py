@@ -206,10 +206,21 @@ def test_dialog_receives_only_remote_projects_and_pending_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, api, _ = _make_tray(tmp_path)
-    api.get_clock_in_options.return_value = [
+    offered = [
         OPTION,
-        TrackerProjectOption(456, "Office", "on_site", False, False, True, None, None),
+        TrackerProjectOption(456, "Office", "on_site", False, True, False, None, None),
     ]
+
+    def fake_options(*, remote_only: bool = True, exclude_on_site: bool = False):
+        """Emulate the real client: work-from-home first, then remote-only."""
+        options = list(offered)
+        if remote_only:
+            options = [option for option in options if option.work_from_home_allowed]
+        if exclude_on_site:
+            options = [option for option in options if not option.is_on_site]
+        return options
+
+    api.get_clock_in_options.side_effect = fake_options
     state = TrackerAttendanceState(
         state="CLOCKED_OUT",
         attendance_id=None,
@@ -231,10 +242,36 @@ def test_dialog_receives_only_remote_projects_and_pending_request(
     app._prepare_remote_overtime_dialog()
 
     assert len(calls) == 1
-    # The API client itself applies the documented workFromHomeAllowed filter.
-    api.get_clock_in_options.assert_called_once_with()
-    assert [option.project_id for option in calls[0]["options"]] == [123, 456]
+    # Remote-only mode: the on-site project is never offered for overtime, even
+    # though the Server accepts a remote clock-in on it.
+    api.get_clock_in_options.assert_called_once_with(exclude_on_site=True)
+    assert [option.project_id for option in calls[0]["options"]] == [123]
     assert calls[0]["pending_overtime_request_id"] == "789"
+
+
+def test_overtime_says_why_when_remote_only_leaves_no_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, api, _ = _make_tray(tmp_path)
+    api.get_clock_in_options.return_value = []
+    shown: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_info_dialog_async",
+        lambda title, message, **kwargs: shown.append((title, message)),
+    )
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_overtime_dialog_async",
+        lambda *a, **k: pytest.fail("the picker must not open with no project"),
+    )
+    app._refresh_capture_authority = lambda: True  # type: ignore[method-assign]
+
+    app._prepare_remote_overtime_dialog()
+
+    assert shown == [
+        (t("remote_ot_error_title", "en"), t("overtime.work_type_mismatch", "en"))
+    ]
 
 
 def test_stop_overtime_sequence_flush_clock_out_upload_and_cache_clear(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

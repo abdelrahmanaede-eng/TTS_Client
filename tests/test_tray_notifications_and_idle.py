@@ -103,7 +103,7 @@ def test_server_presence_check_minutes_wired_to_tracker(tmp_path: Path) -> None:
     )
     assert tracker.presence_check_minutes == 10
 
-    # SettingsChanged applies the new cadence without a restart.
+    # SettingsChanged applies the new ceiling without a restart.
     tray._on_signalr_settings_changed(
         TrackerServerSettings(
             tracking_enabled=True,
@@ -112,7 +112,9 @@ def test_server_presence_check_minutes_wired_to_tracker(tmp_path: Path) -> None:
             presence_check_minutes=0,
         )
     )
-    assert tracker.presence_check_minutes == 0
+    # ``0`` is the Server's "not configured": the 3-minute default applies, not
+    # "no prompt" (turning the prompt off is the local switch).
+    assert tracker.presence_check_minutes == 3
 
     # Losing the Server snapshot restores the local fallback.
     tray._apply_server_settings(None)

@@ -269,6 +269,32 @@ Presents a folder picker to select the directory containing employee `TimeReport
 
 The `What's changed` sections below are **historical release notes**: their test counts and build sizes describe those specific releases, not the current state (see *Current status* above).
 
+## What's changed in 1.5.2
+
+- **The presence prompt follows the interval you set, inside the Server's limit.** 1.4.8 made the
+  cadence Server-owned and turned the Settings field read-only, which left the desktop value
+  unreachable: the prompt kept arriving after the organization's default three minutes even when
+  the employee had set one. The field is editable again and offers **1 to `presenceCheckMinutes`**
+  minutes — the Server's value is both the ceiling and the credit cap per confirmation, so a longer
+  interval (hours) would let one confirmation credit a whole day, and below one minute the prompt
+  would ask while the employee is still typing. Saving stores the choice in
+  `presence_check_override_min` (`0` = follow the Server). A Server `0` now means **"not
+  configured"** and falls back to the 3-minute default instead of switching the prompt off; the
+  local "Presence check" switch is the only way to turn it off.
+- **The cadence is logged once per change:**
+  `Presence check: every N min (organization=…, desktop override=…, offline fallback=…)`, so a
+  prompt that arrives at the wrong moment can be explained from the log instead of guessed at.
+- **Clocking out closes the "You are now working Remote" banner.** A clock-out inside the shift
+  window used to look exactly like "never clocked in": the state machine went
+  `REMOTE_ACTIVE → MISSING_CLOCKIN_PROMPTED`, and the banner-creation path reuses an existing
+  banner instead of replacing it, so the green success banner (with a duration that kept
+  counting) stayed on screen. `MCState.CLOCKED_OUT` now ends the session, and leaving
+  `REMOTE_ACTIVE` always closes the banner first. Capture had already stopped at the clock-out.
+- Tests: 4 new cases in `tests/test_tracker.py` (override shortens, override cannot lengthen,
+  Server `0` wins, override ignored while offline) and 3 in
+  `tests/test_missing_clockin_integration.py` (clock-out today, yesterday's clock-out still
+  prompts, leaving `REMOTE_ACTIVE` closes the banner); 697 tests pass.
+
 ## What's changed in 1.4.8
 
 - **The Server now owns the presence-check cadence.** `presenceCheckMinutes` was parsed from

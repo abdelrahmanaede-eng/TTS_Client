@@ -3,4 +3,8 @@ Pillow==12.3.0
 openpyxl==3.1.5
 pyinstaller==6.22.3
 tzlocal==5.4.5
+# IANA time-zone data for `zoneinfo` on Windows: the attendance plan arrives as
+# local wall-clock times in the plan's zone (Africa/Cairo), and Windows has no
+# system tz database to resolve them.
+tzdata==2026.6
 signalrcore==1.1.0

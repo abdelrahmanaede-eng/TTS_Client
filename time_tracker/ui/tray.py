@@ -33,7 +33,7 @@ from time_tracker.core.remote_capture import RemoteSegmentCollector
 from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
-    shift_window,
+    resolve_shift_window,
 )
 from time_tracker.core.remote_upload import RemoteUploader
 from time_tracker.ui.dialogs import (
@@ -279,6 +279,14 @@ class TrayApp:
         self._attendance_state_received_monotonic: float | None = None
         self._clockout_notifications_seen: set[str] = set()
         self._notified_remote_active_ids: set[str] = set()
+        #: Remote sessions already reported as "the project's desktop tracker is
+        #: off", so the employee hears it once per session instead of every poll.
+        self._notified_tracker_off_ids: set[str] = set()
+        #: Per-project attendance plans (``GET projects/attendance-plans/me``).
+        #: ``Hello.shift`` is one shift for the whole employee, so on an account
+        #: with an on-site project it answers with that project's hours. The
+        #: remote-only Desktop takes its work day from here instead.
+        self._remote_plans: tuple[Any, ...] = ()
         self._missing_clockin_notified: bool = False  # kept for compatibility
         # FR-04.3 & FR-05.1 — Missing Clock-in state machine and banner
         self._mc_state_machine = MissingClockinStateMachine(
@@ -603,7 +611,8 @@ class TrayApp:
         """Apply server-owned tracking, app-tracking, and idle threshold policies."""
         self.tracker.set_server_tracking_enabled(bool(settings and settings.tracking_enabled))
         self.tracker.set_server_app_tracking_enabled(bool(settings and settings.app_tracking))
-        # The Server owns the presence cadence; 0 disables the prompt.
+        # The Server owns the presence ceiling; 0 means "not configured" and
+        # falls back to the 3-minute default (the local switch turns it off).
         self.tracker.set_server_presence_check_minutes(
             getattr(settings, "presence_check_minutes", None) if settings is not None else None
         )
@@ -874,6 +883,21 @@ class TrayApp:
                     self._remote_collector.discard(str(session.attendance_id))
                 except Exception as exc:
                     logger.warning("Could not discard prohibited Remote Work evidence: %s", exc)
+                # A remote session is open but the project's desktop tracker is
+                # off (`Project.TrackerAllowed`, snapshotted at session start),
+                # so nothing is recorded. Say it once: silence here reads as
+                # "the app is working" while every minute goes uncounted.
+                att_id = str(session.attendance_id)
+                with self._server_state_lock:
+                    told = att_id in self._notified_tracker_off_ids
+                    if not told:
+                        self._notified_tracker_off_ids.add(att_id)
+                if not told:
+                    project_label = session.project_name or t("menu_project_none", self.config.language)
+                    self._on_notification(
+                        t("notif_tracker_off", self.config.language, project=project_label),
+                        t("notif_tracker_off_title", self.config.language),
+                    )
             else:
                 att_id = str(session.attendance_id)
                 with self._server_state_lock:
@@ -1061,6 +1085,17 @@ class TrayApp:
             project_name,
         )
 
+        # The success banner describes a session that just ended. Close it
+        # before any other state paints: the warning path reuses an existing
+        # banner instead of replacing it, so a stale "You are now working
+        # Remote" (with a duration that keeps ticking) would otherwise stay on
+        # screen after a clock-out.
+        if old_state in (MCState.REMOTE_ACTIVE, MCState.TRACKING) and new_state not in (
+            MCState.REMOTE_ACTIVE,
+            MCState.TRACKING,
+        ):
+            dispatch_to_ui(self._close_mc_banner)
+
         if new_state == MCState.MISSING_CLOCKIN_PROMPTED:
             if self._mc_toast_shown_for_shift != shift_id:
                 self._mc_toast_shown_for_shift = shift_id
@@ -1093,7 +1128,7 @@ class TrayApp:
             # The Remote Active toast is already owned by
             # _sync_remote_work_snapshot(); emitting it here too would fire on
             # unrelated session-change events and duplicate the notification.
-        elif new_state in (MCState.SHIFT_ENDED, MCState.IDLE):
+        elif new_state in (MCState.SHIFT_ENDED, MCState.IDLE, MCState.CLOCKED_OUT):
             dispatch_to_ui(self._close_mc_banner)
             self._mc_toast_shown_for_shift = None
 
@@ -1286,14 +1321,27 @@ class TrayApp:
         attendance_id = state_attendance_id or (
             str(session.attendance_id) if hub_session_open else ""
         )
+        attendance_active = bool(result.attendance_active) or hub_session_open
+        # A clock-out leaves the shift window open with no attendance, which is
+        # indistinguishable from "never clocked in" unless /state is read for
+        # the closing time. Without this the employee who just clocked out is
+        # asked to clock in again, and the Remote Active banner has no reason
+        # to close.
+        clock_out_at = getattr(attendance_state, "clock_out_at_utc", None) if attendance_state else None
+        clocked_out = bool(
+            not attendance_active
+            and clock_out_at
+            and self._local_date_of_utc(str(clock_out_at)) == datetime.now().date()
+        )
         self._mc_state_machine.evaluate(
             shift_active=bool(result.shift_active),
-            attendance_active=bool(result.attendance_active) or hub_session_open,
+            attendance_active=attendance_active,
             tracker_allowed=bool(session.tracker_allowed) if session is not None else True,
             shift_id=self._get_current_shift_id(snapshot),
             attendance_id=attendance_id or None,
             project_name=str(session.project_name) if session and session.project_name else None,
             project_id=str(session.project_id) if session and session.project_id else None,
+            clocked_out=clocked_out,
         )
 
     def _refresh_capture_authority(self) -> bool:
@@ -1419,6 +1467,27 @@ class TrayApp:
             return None
         return parsed.astimezone(timezone.utc)
 
+    def _refresh_remote_plans(self, api_client: Any) -> None:
+        """Cache the per-project attendance plans; never fails the Hello load.
+
+        The plans only refine *when* the remote work day is. If the endpoint is
+        missing or fails, the Desktop keeps the Server's single shift, which is
+        what it used before this existed.
+        """
+        try:
+            plans = tuple(api_client.get_my_attendance_plans())
+        except Exception as exc:
+            log_throttled(
+                logger,
+                logging.INFO,
+                "tts_attendance_plans",
+                "Could not load the attendance plans: %s",
+                exc,
+            )
+            return
+        with self._server_state_lock:
+            self._remote_plans = plans
+
     def _evaluate_capture_eligibility(self) -> bool:
         """Recompute Server authorization for either launch mode."""
         with self._server_state_lock:
@@ -1429,6 +1498,7 @@ class TrayApp:
             attendance_status = self._attendance_state_status
             attendance_received = self._attendance_state_received_monotonic
             settings_received = getattr(self, "_settings_received_monotonic", None)
+            remote_plans = getattr(self, "_remote_plans", ())
         now_monotonic = time.monotonic()
         hello_is_authoritative = (
             snapshot is not None
@@ -1449,7 +1519,19 @@ class TrayApp:
             and settings_received is not None
             and now_monotonic - settings_received <= HELLO_REFRESH_SECONDS * 1.5
         )
-        start, end = shift_window(snapshot.shift) if hello_is_authoritative and snapshot else (None, None)
+        if hello_is_authoritative and snapshot:
+            # Remote-only: the work day is the remote project's own plan, not
+            # the Server's single employee-wide shift (which can be the on-site
+            # project's hours on the same account). See resolve_shift_window.
+            config = getattr(self, "config", None)
+            start, end = resolve_shift_window(
+                snapshot.shift,
+                remote_plans,
+                datetime.now(timezone.utc),
+                remote_only=bool(getattr(config, "remote_only_projects", True)),
+            )
+        else:
+            start, end = (None, None)
         # A clock-out on the phone is authoritative on /state. The hub normally
         # announces it too, but the Server does not always publish
         # SessionChanged at a clock-out, and a missed push used to leave the
@@ -2005,6 +2087,8 @@ class TrayApp:
                     self._hello_received_monotonic = time.monotonic()
                     self._settings_received_monotonic = time.monotonic()
             self._apply_server_settings(snapshot.settings)
+            if load_hello:
+                self._refresh_remote_plans(api_client)
             self._sync_remote_work_snapshot(snapshot.session, "hello" if load_hello else "poll")
             if load_hello:
                 self._apply_hello_days(snapshot.days)
@@ -2305,7 +2389,12 @@ class TrayApp:
             )
             return
         try:
-            options = api_client.get_clock_in_options()
+            # Remote-only mode: an on-site project is not offered here, so the
+            # overtime request can only be filed against a project the employee
+            # actually works remotely.
+            options = api_client.get_clock_in_options(
+                exclude_on_site=self.config.remote_only_projects
+            )
         except TrackerApiError as exc:
             logger.warning("Could not load remote clock-in options (%s): %s", exc.code, exc.message)
             show_info_dialog_async(
@@ -2320,6 +2409,17 @@ class TrayApp:
             show_info_dialog_async(
                 t("remote_ot_error_title", lang),
                 t("overtime.generic", lang, code="unexpected", message=str(exc)),
+                lang=lang,
+                is_success=False,
+            )
+            return
+
+        if not options:
+            # Remote-only mode left nothing to file against. Say why instead of
+            # opening a project picker with no project in it.
+            show_info_dialog_async(
+                t("remote_ot_error_title", lang),
+                t("overtime.work_type_mismatch", lang),
                 lang=lang,
                 is_success=False,
             )

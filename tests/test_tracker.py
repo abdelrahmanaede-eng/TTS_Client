@@ -241,17 +241,17 @@ class TestTrackerActiveCheck(unittest.TestCase):
         self.assertEqual(self.tracker.presence_check_minutes, 3)
 
     def test_server_presence_check_minutes_overrides_local_interval(self) -> None:
-        """The Server cadence wins over the local (user-editable) config value.
+        """With no desktop override the Server cadence is the interval.
 
         The Server credits at most ``presenceCheckMinutes * 60`` seconds per
-        confirmation, so prompting on a shorter local interval silently loses
-        the employee time between the last confirmation and the Server cap.
+        confirmation, so prompting later than it silently loses the employee
+        time between the last confirmation and the Server cap.
         """
         self.tracker.set_server_presence_check_minutes(5)
         self.assertEqual(self.tracker.presence_check_minutes, 5)
 
         self.tracker._tick()
-        # 4 minutes: past the local 3-minute interval, short of the Server 5.
+        # 4 minutes: past the local 3-minute fallback, short of the Server 5.
         self.env.advance(240.0, generate_input=False)
         self.tracker._tick()
         self.assertEqual(len(self.popup_calls), 0)
@@ -261,22 +261,98 @@ class TestTrackerActiveCheck(unittest.TestCase):
         self.tracker._tick()
         self.assertEqual(len(self.popup_calls), 1)
 
-    def test_server_presence_check_minutes_zero_disables_popup(self) -> None:
-        """``0`` is the Server's "disable the presence prompt" signal."""
-        self.tracker.set_server_presence_check_minutes(0)
-        self.assertEqual(self.tracker.presence_check_minutes, 0)
+    def test_desktop_override_shortens_the_server_cadence(self) -> None:
+        """The employee may be asked sooner than the organization's interval."""
+        self.tracker.set_server_presence_check_minutes(3)
+        self.tracker.set_config(
+            Config(
+                grace_period_seconds=180,
+                active_check_enabled=True,
+                active_check_interval_min=1,
+                presence_check_override_min=1,
+            )
+        )
+        self.assertEqual(self.tracker.presence_check_minutes, 1)
 
         self.tracker._tick()
-        self.env.advance(1800.0, generate_input=False)
+        # 60 s of no input is enough: the popup follows the setting, not 3 min.
+        self.env.advance(60.0, generate_input=False)
+        self.tracker._tick()
+        self.assertEqual(len(self.popup_calls), 1)
+
+    def test_desktop_override_cannot_lengthen_the_server_cadence(self) -> None:
+        """Asking later than the Server's credit cap would discard confirmed time."""
+        self.tracker.set_server_presence_check_minutes(3)
+        self.tracker.set_config(
+            Config(
+                grace_period_seconds=180,
+                active_check_enabled=True,
+                active_check_interval_min=10,
+                presence_check_override_min=10,
+            )
+        )
+        self.assertEqual(self.tracker.presence_check_minutes, 3)
+
+    def test_server_zero_keeps_a_shorter_choice_valid(self) -> None:
+        """A "not configured" Server still bounds the choice at the default 3."""
+        self.tracker.set_server_presence_check_minutes(0)
+        self.tracker.set_config(
+            Config(
+                grace_period_seconds=180,
+                active_check_enabled=True,
+                active_check_interval_min=1,
+                presence_check_override_min=1,
+            )
+        )
+        assert self.tracker.presence_check_ceiling_minutes == 3
+        assert self.tracker.presence_check_minutes == 1
+
+        # ...and a stored 10 is clamped to the same ceiling.
+        self.tracker.set_config(
+            Config(
+                grace_period_seconds=180,
+                active_check_enabled=True,
+                active_check_interval_min=10,
+                presence_check_override_min=10,
+            )
+        )
+        assert self.tracker.presence_check_minutes == 3
+
+    def test_override_is_ignored_while_offline(self) -> None:
+        """Before the first Server snapshot the offline fallback drives the prompt."""
+        self.tracker.set_server_presence_check_minutes(None)
+        self.tracker.set_config(
+            Config(
+                grace_period_seconds=180,
+                active_check_enabled=True,
+                active_check_interval_min=2,
+                presence_check_override_min=1,
+            )
+        )
+        self.assertEqual(self.tracker.presence_check_minutes, 2)
+
+    def test_server_presence_check_minutes_zero_uses_the_default(self) -> None:
+        """``0`` is the Server's "not configured", not "turn the prompt off"."""
+        self.tracker.set_server_presence_check_minutes(0)
+        assert self.tracker.presence_check_ceiling_minutes == 3
+        assert self.tracker.presence_check_minutes == 3
+
+        self.tracker._tick()
+        self.env.advance(120.0, generate_input=False)
         self.tracker._tick()
         self.assertEqual(len(self.popup_calls), 0)
+
+        self.env.advance(60.0, generate_input=False)
+        self.tracker._tick()
+        self.assertEqual(len(self.popup_calls), 1)
 
     def test_server_presence_check_minutes_clamped_and_cleared(self) -> None:
         """Out-of-range and non-numeric values never crash the tracker."""
         self.tracker.set_server_presence_check_minutes(999)
         self.assertEqual(self.tracker.presence_check_minutes, 60)
+        # Negative and zero both mean "not configured" -> the 3-minute default.
         self.tracker.set_server_presence_check_minutes(-5)
-        self.assertEqual(self.tracker.presence_check_minutes, 0)
+        self.assertEqual(self.tracker.presence_check_minutes, 3)
         self.tracker.set_server_presence_check_minutes("abc")  # type: ignore[arg-type]
         self.assertEqual(self.tracker.presence_check_minutes, 3)
 

@@ -8,6 +8,7 @@ States:
   MISSING_CLOCKIN_RETRY_PENDING → verifying after the Retry button
   REMOTE_ACTIVE                → attendance_active=True, tracking may start
   TRACKING                     → alias of REMOTE_ACTIVE (tracking in progress)
+  CLOCKED_OUT                  → the attendance of this shift was clocked out today
   SHIFT_ENDED                  → the shift window has finished
 
 Pure state machine: it never calls the Server and never draws UI. ``TrayApp``
@@ -35,6 +36,11 @@ class MCState(str, Enum):
     MISSING_CLOCKIN_RETRY_PENDING = "MISSING_CLOCKIN_RETRY_PENDING"
     REMOTE_ACTIVE = "REMOTE_ACTIVE"
     TRACKING = "TRACKING"
+    #: The Server reports today's attendance as closed (clocked out). The shift
+    #: may still be running, but there is nothing to ask the employee to do:
+    #: falling back to MISSING_CLOCKIN_PROMPTED here would tell someone who just
+    #: clocked out that they never clocked in.
+    CLOCKED_OUT = "CLOCKED_OUT"
     SHIFT_ENDED = "SHIFT_ENDED"
 
 
@@ -93,8 +99,15 @@ class MissingClockinStateMachine:
         attendance_id: str | None = None,
         project_name: str | None = None,
         project_id: str | None = None,
+        clocked_out: bool = False,
     ) -> MCState:
-        """Recompute the state from one fresh Server snapshot."""
+        """Recompute the state from one fresh Server snapshot.
+
+        ``clocked_out`` says the Server reports today's attendance as closed.
+        Without it a clock-out during an active shift looks exactly like a shift
+        with no attendance at all, and the employee who just finished is asked to
+        clock in again.
+        """
         with self._lock:
             old_state = self._state
             new_state = self._compute_state(
@@ -104,6 +117,7 @@ class MissingClockinStateMachine:
                 shift_id=shift_id,
                 attendance_id=attendance_id,
                 project_name=project_name,
+                clocked_out=clocked_out,
             )
             if new_state == old_state:
                 return self._state
@@ -116,6 +130,7 @@ class MissingClockinStateMachine:
                 "attendance_id": attendance_id,
                 "project_name": project_name,
                 "project_id": project_id,
+                "clocked_out": clocked_out,
             }
             logger.info(
                 "MissingClockin: %s -> %s (shift_active=%s, attendance_active=%s)",
@@ -219,6 +234,7 @@ class MissingClockinStateMachine:
         shift_id: str | None,
         attendance_id: str | None,
         project_name: str | None,
+        clocked_out: bool = False,
     ) -> MCState:
         if not shift_active:
             if self._state in (
@@ -228,7 +244,12 @@ class MissingClockinStateMachine:
             ):
                 self.clear_opt_out()
                 return MCState.SHIFT_ENDED
-            if self._state in (MCState.REMOTE_ACTIVE, MCState.TRACKING, MCState.SHIFT_ENDED):
+            if self._state in (
+                MCState.REMOTE_ACTIVE,
+                MCState.TRACKING,
+                MCState.CLOCKED_OUT,
+                MCState.SHIFT_ENDED,
+            ):
                 return MCState.SHIFT_ENDED
             return MCState.IDLE
 
@@ -241,6 +262,12 @@ class MissingClockinStateMachine:
                     started_at_utc=datetime.now(timezone.utc).isoformat(),
                 )
             return MCState.REMOTE_ACTIVE
+
+        # A clock-out of today's attendance ends the session; the shift window
+        # may still be open, but asking for a clock-in now would be wrong.
+        if clocked_out:
+            self._remote_active = None
+            return MCState.CLOCKED_OUT
 
         # E4: a restricted session has a different path; never show the banner.
         if not tracker_allowed:

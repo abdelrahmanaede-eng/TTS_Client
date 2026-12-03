@@ -1,6 +1,7 @@
 # Build outputs
 dist/
 build/
+dist_build_*/
 *.egg-info/
 
 # Python caches

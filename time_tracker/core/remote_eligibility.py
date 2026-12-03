@@ -21,7 +21,7 @@ reinterpretation.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, time, timedelta, timezone
 from typing import Iterable, Sequence
 
 SHIFT_REASON = "shift"
@@ -250,3 +250,171 @@ def evaluate_capture_eligibility(
         overtime_active=overtime_active,
         overtime_request_id=overtime_request_id,
     )
+
+
+# ---------------------------------------------------------------------------
+# The remote work day, taken from the employee's own attendance plan
+# ---------------------------------------------------------------------------
+#
+# ``Hello.shift`` is one shift for the whole employee. On an account that holds
+# both an on-site project and a remote one the Server answers with whichever
+# project it picked — in the 2026-12-03 field report, the on-site project's
+# 09:30-17:30 while the remote plan runs 14:00-17:00. A remote-only Desktop
+# that shows "you are inside your shift, clock in" at 13:40 is therefore
+# nagging about a work day that is not the employee's.
+#
+# ``GET api/projects/attendance-plans/me`` answers per project, in the plan's
+# own time zone. These helpers turn that into the same ``(start_utc, end_utc)``
+# pair the caller already uses, so nothing downstream changes shape.
+
+_WEEKDAY_INDEX = {
+    "monday": 1,
+    "tuesday": 2,
+    "wednesday": 3,
+    "thursday": 4,
+    "friday": 5,
+    "saturday": 6,
+    "sunday": 0,
+}
+
+
+def _zone(time_zone_id: object):
+    """Return a tzinfo for a Server time-zone id, or ``None`` when unusable."""
+    name = str(time_zone_id or "").strip()
+    if not name:
+        return None
+    try:
+        from zoneinfo import ZoneInfo
+
+        return ZoneInfo(name)
+    except Exception:
+        return None
+
+
+def _parse_clock(value: object):
+    """Parse a Server "HH:MM:SS" wall-clock string into a ``time``."""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    parts = text.split(":")
+    if len(parts) < 2:
+        return None
+    try:
+        hour = int(parts[0])
+        minute = int(parts[1])
+        second = int(parts[2]) if len(parts) > 2 else 0
+    except (TypeError, ValueError):
+        return None
+    if not (0 <= hour <= 23 and 0 <= minute <= 59 and 0 <= second <= 59):
+        return None
+    return time(hour=hour, minute=minute, second=second)
+
+
+def plan_shift_window(
+    plan: object | None, now_utc: datetime
+) -> tuple[datetime | None, datetime | None]:
+    """Today's ``(startUtc, endUtc)`` for one attendance plan.
+
+    ``(None, None)`` means "no work day now": a day off, a plan without usable
+    clock times, or an unusable time zone. The caller treats that exactly like
+    an inactive shift, so an off day never raises the missing clock-in banner.
+
+    A plan that ends before it starts is a night shift: the window runs into the
+    next local day instead of collapsing to zero length.
+    """
+    now = as_utc(now_utc)
+    if plan is None or now is None:
+        return None, None
+
+    tz = _zone(getattr(plan, "time_zone_id", None))
+    local_now = now.astimezone(tz) if tz is not None else now
+    local_tz = tz if tz is not None else timezone.utc
+
+    entry = None
+    # Server dayIndex is Sunday=0..Saturday=6; Python weekday() is Monday=0.
+    server_day_index = (local_now.weekday() + 1) % 7
+    for day in getattr(plan, "week", ()) or ():
+        if getattr(day, "day_index", None) == server_day_index:
+            entry = day
+            break
+
+    if entry is None:
+        # No weekly grid: fall back to the plan's own clock times, and to the
+        # named working days when the plan lists them.
+        working_days = {
+            str(day).strip().casefold() for day in (getattr(plan, "working_days", ()) or ())
+        }
+        if working_days:
+            today_name = local_now.strftime("%A").casefold()
+            if today_name not in working_days:
+                return None, None
+        start_clock = _parse_clock(getattr(plan, "clock_in", None))
+        end_clock = _parse_clock(getattr(plan, "clock_out", None))
+    else:
+        if not getattr(entry, "is_working_day", False):
+            return None, None
+        start_clock = _parse_clock(getattr(entry, "clock_in", None)) or _parse_clock(
+            getattr(plan, "clock_in", None)
+        )
+        end_clock = _parse_clock(getattr(entry, "clock_out", None)) or _parse_clock(
+            getattr(plan, "clock_out", None)
+        )
+
+    if start_clock is None or end_clock is None:
+        return None, None
+
+    start_local = datetime.combine(local_now.date(), start_clock, tzinfo=local_tz)
+    end_local = datetime.combine(local_now.date(), end_clock, tzinfo=local_tz)
+    if end_local <= start_local:
+        end_local += timedelta(days=1)
+    return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
+
+
+def select_remote_plan(plans: Iterable[object] | None, now_utc: datetime) -> object | None:
+    """Pick the plan the Desktop should follow: a remote one.
+
+    A plan whose window covers ``now`` wins, so two remote projects never fight
+    over the banner. With none covering now the first remote plan is returned,
+    which keeps the window computation deterministic (and yields "no work day"
+    when today is a day off).
+    """
+    remote = [
+        plan
+        for plan in (plans or ())
+        if str(getattr(plan, "work_type", "") or "").strip().casefold() == "remote"
+    ]
+    if not remote:
+        return None
+    now = as_utc(now_utc)
+    if now is not None:
+        for plan in remote:
+            start, end = plan_shift_window(plan, now)
+            if start is not None and end is not None and start <= now < end:
+                return plan
+    return remote[0]
+
+
+def resolve_shift_window(
+    shift: object | None,
+    plans: Iterable[object] | None,
+    now_utc: datetime,
+    *,
+    remote_only: bool,
+) -> tuple[datetime | None, datetime | None]:
+    """The work-day window the Desktop follows.
+
+    Remote-only mode takes it from the employee's **remote** attendance plan.
+    ``Hello.shift`` is one shift for the whole employee, so on an account that
+    also holds an on-site project it answers with that project's hours — the
+    2026-12-03 field report saw 09:30-17:30 while the remote plan runs
+    14:00-17:00, which made the Desktop ask for a clock-in before the remote
+    work day had begun.
+
+    The Server shift stays the fallback when no remote plan is known, so a
+    failed or older plans endpoint never silences the reminder entirely.
+    """
+    if remote_only:
+        plan = select_remote_plan(plans, now_utc)
+        if plan is not None:
+            return plan_shift_window(plan, now_utc)
+    return shift_window(shift)

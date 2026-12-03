@@ -186,6 +186,68 @@ class TrackerProjectOption:
     wfh_request_id: int | None
     pending_wfh_request_id: int | None
     wfh_request_allowed_now: bool = False
+    #: ``Project.TrackerAllowed`` — the project admin's switch for the desktop
+    #: time tracker (TTS-11). Off means the Desktop may never record here, no
+    #: matter what the session says. ``None`` when the Server does not send it.
+    tracker_allowed: bool | None = None
+
+    @property
+    def is_on_site(self) -> bool:
+        """True when this project is worked at the site, not remotely.
+
+        ``workType`` is the member's plan on the project (``remote`` or
+        ``on_site``); ``flexibleOnSite`` marks a flexible plan that still works
+        at the site. Remote-only mode drops both, so a project the employee
+        attends in person is never offered for a remote session.
+        """
+        if self.flexible_on_site:
+            return True
+        return str(self.work_type or "").strip().casefold() == "on_site"
+
+
+@dataclass(frozen=True)
+class TrackerPlanDay:
+    """One day of an attendance plan's week (``GET projects/attendance-plans/me``).
+
+    ``clock_in``/``clock_out`` are local wall-clock times in the plan's
+    ``time_zone_id`` ("14:00:00"), not UTC: the Server sends the plan as the
+    employee reads it, and converting it is the client's job.
+    """
+
+    day: str | None
+    day_index: int | None
+    status: str | None
+    is_working_day: bool
+    clock_in: str | None
+    clock_out: str | None
+
+
+@dataclass(frozen=True)
+class TrackerAttendancePlan:
+    """The employee's attendance plan on one project.
+
+    ``Hello.shift`` is a single shift for the whole employee, so on an account
+    with an on-site project and a remote one it answers with whichever project
+    the Server picked — not with the shift of the project this client records.
+    This is the per-project answer, and the only one that can say *when the
+    remote work day is*.
+    """
+
+    project_id: str
+    project_name: str | None
+    time_zone_id: str | None
+    work_type: str
+    tracker_allowed: bool | None
+    plan_name: str | None
+    plan_type: str | None
+    clock_in: str | None
+    clock_out: str | None
+    working_days: tuple[str, ...]
+    week: tuple[TrackerPlanDay, ...] = ()
+
+    @property
+    def is_remote(self) -> bool:
+        return str(self.work_type or "").strip().casefold() == "remote"
 
 
 @dataclass(frozen=True)
@@ -549,7 +611,7 @@ class TrackerApiClient:
         return parse_projects(payload)
 
     def get_clock_in_options(
-        self, *, remote_only: bool = True
+        self, *, remote_only: bool = True, exclude_on_site: bool = False
     ) -> list[TrackerProjectOption]:
         """Fetch the projects the employee is allowed to clock in to (FR-01.3).
 
@@ -562,6 +624,12 @@ class TrackerApiClient:
         ``workFromHomeAllowed`` is true are returned: those are exactly the
         projects a remote session can start on, which is the only kind of
         session this client records.
+
+        ``exclude_on_site`` drops the projects the employee works on at the
+        site (``workType`` = ``on_site``, or a flexible plan that is still
+        on site). The Server accepts a remote clock-in on such a project since
+        2026-12-02, but a remote-only Desktop must not offer it: the employee
+        would be clocking in remotely to a project they attend in person.
         """
         employee_id = _optional_id(self.session.user_id)
         if employee_id is None:
@@ -578,7 +646,22 @@ class TrackerApiClient:
         options = parse_clock_in_options(payload)
         if remote_only:
             options = [option for option in options if option.work_from_home_allowed]
+        if exclude_on_site:
+            options = [option for option in options if not option.is_on_site]
         return options
+
+    def get_my_attendance_plans(self) -> list[TrackerAttendancePlan]:
+        """The employee's attendance plan per project, with today's window.
+
+        ``Hello.shift`` is one shift for the whole employee, so it answers with
+        whichever project the Server picked. This is the per-project answer the
+        remote-only Desktop needs to know *when its own work day is*.
+        """
+        payload = self._authorized_request(
+            "GET",
+            "/api/projects/attendance-plans/me",
+        )
+        return parse_attendance_plans(payload)
 
     def create_overtime_request(
         self, project_id: int, reason: str
@@ -1063,9 +1146,16 @@ def parse_clock_in_options(payload: Any) -> list[TrackerProjectOption]:
     if isinstance(payload, list):
         raw_options: Any = payload
     elif isinstance(payload, dict):
-        # Some Server versions wrap a collection response in an envelope.
+        # The Server wraps the collection in ``ClockInOptionsDto``: the array is
+        # ``projects`` (``requiresProjectSelection``, ``pendingProjectRequest``
+        # and friends sit beside it). ``items``/``data``/``result`` stay as a
+        # forward-compatible fallback for older or enveloped builds.
         raw_options = next(
-            (payload[key] for key in ("items", "options", "data", "result") if isinstance(payload.get(key), list)),
+            (
+                payload[key]
+                for key in ("projects", "items", "options", "data", "result")
+                if isinstance(payload.get(key), list)
+            ),
             None,
         )
     else:
@@ -1090,9 +1180,71 @@ def parse_clock_in_options(payload: Any) -> list[TrackerProjectOption]:
                 wfh_request_id=_optional_int(data.get("wfhRequestId")),
                 pending_wfh_request_id=_optional_int(data.get("pendingWfhRequestId")),
                 wfh_request_allowed_now=_optional_bool(data.get("wfhRequestAllowedNow")) or False,
+                tracker_allowed=_optional_bool(data.get("trackerAllowed")),
             )
         )
     return options
+
+
+def parse_attendance_plans(payload: Any) -> list[TrackerAttendancePlan]:
+    """Parse ``GET api/projects/attendance-plans/me``.
+
+    The Server wraps the list in ``{data, totalCount}``. A plan without a
+    ``projectId`` cannot be matched to a project, so it is skipped rather than
+    failing the whole read: the plan window only refines the banner, it must
+    never stop the client from working.
+    """
+    if isinstance(payload, list):
+        raw: Any = payload
+    elif isinstance(payload, dict):
+        raw = next(
+            (payload[key] for key in ("data", "items", "result") if isinstance(payload.get(key), list)),
+            None,
+        )
+    else:
+        raw = None
+    if not isinstance(raw, list):
+        raise _invalid_response("Attendance plans response must be a list.")
+
+    plans: list[TrackerAttendancePlan] = []
+    for value in raw:
+        if not isinstance(value, dict):
+            continue
+        project_id = _optional_id(value.get("projectId"))
+        if project_id is None:
+            continue
+        week: list[TrackerPlanDay] = []
+        for entry in value.get("week") or ():
+            if not isinstance(entry, dict):
+                continue
+            week.append(
+                TrackerPlanDay(
+                    day=_optional_string(entry.get("day")),
+                    day_index=_optional_int(entry.get("dayIndex")),
+                    status=_optional_string(entry.get("status")),
+                    is_working_day=bool(entry.get("isWorkingDay")),
+                    clock_in=_optional_string(entry.get("clockIn")),
+                    clock_out=_optional_string(entry.get("clockOut")),
+                )
+            )
+        plans.append(
+            TrackerAttendancePlan(
+                project_id=project_id,
+                project_name=_optional_string(value.get("projectName")),
+                time_zone_id=_optional_string(value.get("timeZoneId")),
+                work_type=_optional_string(value.get("workType")) or "",
+                tracker_allowed=_optional_bool(value.get("trackerAllowed")),
+                plan_name=_optional_string(value.get("planName")),
+                plan_type=_optional_string(value.get("planType")),
+                clock_in=_optional_string(value.get("clockIn")),
+                clock_out=_optional_string(value.get("clockOut")),
+                working_days=tuple(
+                    str(day) for day in (value.get("workingDays") or ()) if isinstance(day, str)
+                ),
+                week=tuple(week),
+            )
+        )
+    return plans
 
 
 def parse_overtime_request(payload: Any) -> TrackerOvertimeRequest:

@@ -573,6 +573,90 @@ def test_get_clock_in_options_can_return_every_project(
     assert [option.project_id for option in options] == [123, 456]
 
 
+#: A remote project and an on-site project that both allow work from home, which
+#: is the live shape for the demo tenant (2026-12-03): the Server accepts a
+#: remote clock-in on the on-site project too, so ``remote_only`` alone keeps
+#: both and only ``exclude_on_site`` separates them.
+_REMOTE_AND_ON_SITE = [
+    {
+        "projectId": 15,
+        "name": "ai model",
+        "workType": "remote",
+        "isFlexible": False,
+        "workFromHomeAllowed": True,
+        "flexibleOnSite": False,
+        "wfhRequestId": None,
+        "pendingWfhRequestId": None,
+        "wfhRequestAllowedNow": False,
+        "trackerAllowed": False,
+    },
+    {
+        "projectId": 13,
+        "name": "AI TEAM",
+        "workType": "on_site",
+        "isFlexible": False,
+        "workFromHomeAllowed": True,
+        "flexibleOnSite": False,
+        "wfhRequestId": None,
+        "pendingWfhRequestId": None,
+        "wfhRequestAllowedNow": False,
+        "trackerAllowed": False,
+    },
+]
+
+
+def test_remote_only_alone_keeps_an_on_site_project_that_allows_work_from_home(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Server accepts a remote clock-in there, so it is not filtered out."""
+    _capture(monkeypatch, _REMOTE_AND_ON_SITE)
+
+    options = tts_api.TrackerApiClient(_session()).get_clock_in_options()
+
+    assert [option.project_id for option in options] == [15, 13]
+
+
+def test_exclude_on_site_drops_the_project_worked_at_the_site(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Remote-only mode: an on-site project is never offered to the Desktop."""
+    _capture(monkeypatch, _REMOTE_AND_ON_SITE)
+
+    options = tts_api.TrackerApiClient(_session()).get_clock_in_options(
+        exclude_on_site=True
+    )
+
+    assert [option.project_id for option in options] == [15]
+    assert options[0].name == "ai model"
+
+
+def test_is_on_site_covers_the_plan_and_the_flexible_on_site_flag() -> None:
+    def option(**overrides: object) -> tts_api.TrackerProjectOption:
+        values: dict[str, object] = {
+            "project_id": 1,
+            "name": "p",
+            "work_type": "remote",
+            "is_flexible": False,
+            "work_from_home_allowed": True,
+            "flexible_on_site": False,
+            "wfh_request_id": None,
+            "pending_wfh_request_id": None,
+        }
+        values.update(overrides)
+        return tts_api.TrackerProjectOption(**values)  # type: ignore[arg-type]
+
+    assert option().is_on_site is False
+    assert option(work_type="on_site").is_on_site is True
+    assert option(work_type="ON_SITE").is_on_site is True
+    assert option(work_type=" on_site ").is_on_site is True
+    # A flexible plan that still works at the site is on site.
+    assert option(is_flexible=True, flexible_on_site=True).is_on_site is True
+    # A flexible plan that is not tied to the site is not.
+    assert option(is_flexible=True, flexible_on_site=False).is_on_site is False
+    # A Server that sends no work type at all is not read as on site.
+    assert option(work_type="").is_on_site is False
+
+
 def test_create_overtime_request_sends_documented_payload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

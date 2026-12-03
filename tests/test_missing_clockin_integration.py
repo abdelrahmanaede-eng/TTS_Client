@@ -284,3 +284,59 @@ def test_opt_out_confirmation_persists_for_shift(
     captured["confirmed"]()
     assert app._mc_state_machine.state == MCState.MISSING_CLOCKIN_OPTED_OUT
     assert (tmp_path / "opt.json").exists()
+
+
+# ── Clock-out must end the session, not look like a missing clock-in ────────
+
+def test_clock_out_today_moves_to_clocked_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A clock-out inside the shift window is not a "never clocked in"."""
+    app, notifications, _ui_calls = _make_tray(tmp_path, monkeypatch)
+    snapshot = _active_shift_snapshot()
+    clock_out_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=False, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id="900", clock_out_at_utc=clock_out_at),
+    )
+
+    assert app._mc_state_machine.state == MCState.CLOCKED_OUT
+    assert notifications == [], "clocking out must not ask the employee to clock in"
+
+
+def test_yesterdays_clock_out_still_prompts_today(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Yesterday's closed attendance must not silence today's missing clock-in."""
+    app, _notifications, _ui_calls = _make_tray(tmp_path, monkeypatch)
+    snapshot = _active_shift_snapshot()
+    yesterday = (datetime.now(timezone.utc) - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=False, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id="899", clock_out_at_utc=yesterday),
+    )
+
+    assert app._mc_state_machine.state == MCState.MISSING_CLOCKIN_PROMPTED
+
+
+def test_leaving_remote_active_closes_the_banner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The green "working Remote" banner must not survive the clock-out."""
+    app, _notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+
+    app._on_mc_state_changed(
+        MCState.REMOTE_ACTIVE,
+        MCState.CLOCKED_OUT,
+        {"shift_id": "2026-12-03", "project_name": None, "attendance_id": "900"},
+    )
+
+    assert app._close_mc_banner in ui_calls

@@ -176,7 +176,8 @@ Every persisted setting is listed here. `GET`/defaults live in `config.py` (`DEF
 | `enable_retention_cleanup` | bool | `true` | Aggregate + purge old `input_events`. |
 | `retention_days` | int | `90` | Days of raw events kept; `0` keeps everything forever. |
 | `active_check_enabled` | bool | `true` | Show the Cattr-style "Are you active?" presence check. |
-| `active_check_interval_min` | int | `3` | Idle interval (1–60 min) before the check appears; also the maximum confirm credit. |
+| `active_check_interval_min` | int | `3` | Offline fallback cadence (1–60 min) used before the first Server settings snapshot. |
+| `presence_check_override_min` | int | `0` | The employee's interval: `0` = follow the Server, otherwise clamped to `1..presenceCheckMinutes`. |
 | `update_source_path` | string | `""` | Local folder or UNC share containing `version.json` + installer; empty disables updates. |
 | `log_level` | `"DEBUG"`…`"CRITICAL"` | `"INFO"` | File/console verbosity. Invalid values fall back to `INFO`; `--verbose` on the command line wins for one support session. |
 
@@ -246,7 +247,10 @@ In traditional trailing-grace tracking models, if a user steps away from their c
 ### Architecture & Behavior
 1. **Configurable Settings**:
    - `active_check_enabled` (default `True`): toggleable in the Settings window.
-   - `active_check_interval_min` (default `3` minutes, range `1-60`): editable in Settings and applied live without restart.
+   - The cadence comes from the Server's `presenceCheckMinutes` (the ceiling and
+     the credit cap); `presence_check_override_min` may shorten it, never lengthen
+     it (§48). Before the first snapshot, `active_check_interval_min` (default `3`,
+     range `1-60`) is the offline fallback. All are applied live without restart.
    - Fully localized with English and Arabic translations.
 2. **Interval Evaluation**:
    - Every interval, the tracker queries `GetLastInputInfo` idle time.
@@ -1361,3 +1365,296 @@ Server has a break budget that deducts break time from worked time.
   the time is not worked time, and nothing about it is announced as a break.
 - If the Server later reintroduces breaks for a different work mode (on-site),
   it must key that on the session type, not on this client's pause rows.
+
+---
+
+## 46. The Projects list reads `ClockInOptionsDto.projects`; the tracker switch is the gate (2026-12-03)
+
+### Observation
+
+Field report from the demo tenant: **Settings → Projects** showed
+*"Server unavailable; showing the last known remote list. (Clock-in options
+response must be a list.)"* on an account that had a project and an open remote
+session. Two separate faults sat behind that one line.
+
+1. `parse_clock_in_options` accepted a bare array or an envelope keyed
+   `items` / `options` / `data` / `result`. The Server answers with
+   `ClockInOptionsDto`, whose array is **`projects`**, beside
+   `requiresProjectSelection`, `hasPendingProjectRequest` and
+   `pendingProjectRequest` (`AttendanceController.GetClockInOptions`). Every
+   live response therefore raised `TrackerApiError`, the refresh worker
+   aborted, and the panel fell back to its cache — forever empty.
+2. The remote filter joined `clock-in/options` with `trackerAllowed` from
+   `GET api/projects/by-employee/{me}`. That second call is fine, but the
+   Server already sends `trackerAllowed` on **each option**
+   (`ClockInProjectOptionDto.TrackerAllowed`, TTS-11), so the panel depended on
+   two endpoints where one was enough.
+
+### The rule this exposed
+
+The employee read the situation as "my project is on site, so the tracker
+should still work remotely". The Server says otherwise, and the Desktop already
+followed it:
+
+- **`workType` (`on_site` / `remote`) does not gate recording.** Since
+  2026-12-02 a remote clock-in is accepted on an on-site project as an
+  *unplanned remote* session, any day and any hour, with no work-from-home
+  request (`docs/tts-client-remote-sessions-only-handoff.md` §2).
+- **`Project.TrackerAllowed` is the gate**, and it is **off by default**
+  (`Projects.Domain/Project.cs`: "Set by the project admin; off by default, and
+  then the mobile app is the only way"). It is snapshotted on the session at
+  clock-in (`TrackerAllowedAtStart ?? project.TrackerAllowed ?? false`), and
+  the upload path refuses every segment and event with `TrackerNotAllowed`
+  while the project flag is off.
+- So an open remote session on a project with the tracker off is a **silent
+  no-op**: `capture_allowed` is false, collected evidence is discarded, and
+  before this change nothing told the employee why.
+
+### Changes made here
+
+- `parse_clock_in_options` reads `projects` first and keeps the older keys as a
+  fallback; a response with no collection is still an error.
+- `TrackerProjectOption.tracker_allowed` parses `trackerAllowed`
+  (`None` when the Server omits it, so an older Server is never read as "off").
+- The Projects panel resolves the flag from the option first and the
+  by-employee list second, and when the Server answered but every project is
+  excluded, the status line names them (`projects_tracker_off`) instead of the
+  generic "no project allows remote recording".
+- `TrayApp` raises `notif_tracker_off` **once per attendance session** when a
+  remote session is open and `session.trackerAllowed` is false, so the silence
+  is explained at the moment it starts costing time.
+- `tests/test_clock_in_options_parse.py` pins the live envelope shape, the
+  `trackerAllowed` read, the `None` fallback, the bare-array form and the
+  missing-collection error.
+
+### Consequences
+
+- The Projects list now reflects the Server on the first refresh instead of
+  reporting a connection failure.
+- A project with the desktop tracker off is visibly the reason nothing is
+  recorded; the fix is a Server-side setting the employee cannot make:
+  `PUT api/projects/{id}` with `trackerAllowed: true` (`ProjectsManage`), or
+  `PUT api/Attendance/{attendanceId}/tracker-allowed` for one open session
+  (`AttendanceManage`, refused once the day is final).
+- Flipping only the session flag is not enough on its own: the upload path
+  checks the project flag, so the project setting has to be on as well.
+
+---
+
+## 47. Remote-only mode: an on-site project is never listed or used (2026-12-03)
+
+### Observation
+
+The same account is a member of two projects: **"ai model"** with
+`workType = remote`, and **"AI TEAM"** with `workType = on_site` (a geofenced
+office project). `clock-in/options` returns both, because the Server has
+accepted a remote clock-in on an on-site project since 2026-12-02
+(*unplanned remote*, §46). The employee works remotely and wants the Desktop to
+behave that way: the on-site project should not be listed, should not be picked
+for a remote overtime request, and should not be offered as a place to record.
+
+### Decision
+
+Add `remote_only_projects` (default **on**) and filter at the two places the
+Desktop consumes clock-in options:
+
+1. **Projects section** — options whose `workType` is `on_site`, or whose plan is
+   flexible but still on site (`flexibleOnSite`), are dropped before the
+   eligibility flags are written, so `list_projects(remote_only=True)` cannot
+   surface them either.
+2. **Remote overtime** — the same filter runs before the project picker, so an
+   overtime request can only name a project the employee works remotely. With
+   nothing left, the picker does not open and the tray says why
+   (`overtime.work_type_mismatch`).
+
+`TrackerProjectOption.is_on_site` is the single predicate, so both call sites
+agree. The flag lives in `config.json` and has a checkbox in the Projects
+section (*"Remote-only: hide and ignore the projects I work on site"*), because
+the same employee expects to switch to "every project" later without editing a
+file.
+
+### What this is not
+
+It is not a Server rule and not a recording rule. The Server still accepts a
+remote clock-in on an on-site project, and `Hello.session` still carries it; the
+Desktop simply stops *offering* that project. Capture is unchanged: it follows
+`session` and `session.trackerAllowed` (§42, §46).
+
+### Consequences
+
+- With `remote_only_projects` on and every assigned project on site, the list is
+  empty and says so (`projects_no_remote`, naming the projects) instead of the
+  generic "no project allows remote recording".
+- An employee who genuinely works on site on some days must switch the mode off
+  to see that project; the mode is a client preference, not a permission.
+- The missing-clock-in banner is still driven by the Server's `Hello.shift`,
+  which is the employee's single shift and not per project: it can still fire
+  for an on-site project's window while remote-only mode hides that project.
+  Changing that needs a Server-side per-project shift, not a client filter.
+
+
+
+---
+
+## 48. The presence prompt reads the setting, inside the Server's limit (2026-12-03)
+
+### Observation
+
+The presence cadence was made Server-owned in 1.4.8 (`presenceCheckMinutes`) and
+the Settings field became read-only. That fixed a real credit mismatch, but it
+also made the desktop value unreachable: an employee who wanted to be asked
+every minute kept getting the prompt after the organization's default three,
+with no way to shorten it from the app. The interval was effectively "3 minutes,
+fixed", which is exactly what the field stopped saying.
+
+### Decision
+
+1. **The Server's value is the ceiling, not the answer.** `presenceCheckMinutes`
+   is also the most time the Server credits per confirmation, so it bounds the
+   interval from above — a value in hours would let one confirmation credit a
+   whole day. It is not the only legal value.
+2. **The employee chooses 1 … ceiling.** `presence_check_override_min` (new,
+   `config.json`, `0` = follow the Server) is applied as
+   `clamp(choice, 1, ceiling)`. Below one minute the prompt would fire while the
+   employee is still typing, so 1 is the floor; the Server's value is the roof.
+   Asking sooner credits the same total in smaller pieces, so it cannot
+   over-credit.
+3. **The Settings field is editable again, and bounded.** The spinbox offers
+   `1..presenceCheckMinutes` (not `1..60`), opens on the current effective value,
+   and the hint states the allowed range. Saving stores the choice in
+   `presence_check_override_min` (and in `active_check_interval_min`, the offline
+   fallback), so what the employee sees is what the prompt uses.
+4. **A Server `0` means "not configured", not "off".** It falls back to the
+   3-minute default (`DEFAULT_PRESENCE_CEILING_MINUTES`), and the field then
+   offers `1..3`. Turning the prompt off is the local `active_check_enabled`
+   switch, never a Server zero — a zero would otherwise stop asking everybody
+   silently.
+5. **The credit cap follows the same ceiling**, so a Server `0` credits at most
+   3 minutes per confirmation instead of 0.
+6. **The cadence is logged once per change.**
+   `Presence check: every N min (organization=…, ceiling=…, desktop choice=…,
+   offline fallback=…)` makes "why did it wait three minutes?" answerable from
+   the log instead of guesswork.
+
+### What this is not
+
+It is not a change to the credit rule: `presence_credit_intervals()` still caps
+each confirmation at the Server's `presenceCheckMinutes` (§13). Only the moment
+the question is asked moved.
+
+### Consequences
+
+- The prompt appears after the configured minutes of *no input*, measured on the
+  Windows idle timer — not after N minutes of the app being open.
+- The prompt only exists inside an authoritative Server clock-in (§12): a shift
+  or overtime window alone never asks, and neither does an offline session.
+- Tests: 5 cases in `tests/test_tracker.py` (choice shortens, choice cannot
+  lengthen, Server `0` uses the 3-minute default, `0` still bounds a stored
+  choice, choice ignored while offline).
+
+---
+
+## 49. The remote work day comes from the remote plan, not `Hello.shift` (2026-12-03)
+
+### Observation
+
+Field test on the demo account, which holds an on-site project (`AI TEAM`,
+09:30-17:30) and a remote one (`ai model`, plan "Abdo", 14:00-17:00, Sunday to
+Thursday). At 13:43 the Desktop raised **"You opened TTS without clocking in"**
+even though the remote work day had not started, and it would have gone quiet at
+17:00 only because the *office* shift ended — not because the remote day did.
+
+`Hello.shift` is **one shift for the whole employee**. With two projects the
+Server answers with whichever it picked (here the on-site one), so a remote-only
+Desktop was showing a reminder built from another project's hours. The rest of
+the remote-only work (DECISIONS §47) already hid the on-site project from the
+lists; the work day was the last thing still coming from it.
+
+### Decision
+
+Take the work-day window from `GET api/projects/attendance-plans/me`, which
+answers **per project** and in the plan's own time zone:
+
+- `plan_shift_window(plan, now)` converts the day's `clockIn`/`clockOut`
+  (local wall clock, e.g. `14:00:00`) into a UTC `(start, end)` for today, using
+  the plan's `timeZoneId`; a day off, a missing clock time or an unusable zone
+  yields `(None, None)`, which reads as "no shift" and keeps the banner quiet.
+- `select_remote_plan(plans, now)` picks the `workType = remote` plan, preferring
+  the one whose window covers now so two remote projects never fight.
+- `resolve_shift_window(shift, plans, now, remote_only=...)` is the single
+  policy: the remote plan when remote-only is on and a remote plan is known,
+  otherwise the Server shift. A failed or older plans endpoint therefore falls
+  back to the previous behaviour instead of silencing the reminder.
+
+`TrayApp` caches the plans on each Hello refresh (`_refresh_remote_plans`,
+best-effort: a failure is logged, never fatal) and feeds them into
+`_evaluate_capture_eligibility`.
+
+### Consequences
+
+- 13:43 on the field account is now **outside** the remote shift: no banner.
+  14:00-17:00 raises it if no session is open. After 17:00 and on Friday and
+  Saturday there is no window at all.
+- `tzdata` is now a dependency: Windows has no system tz database, and
+  `zoneinfo` needs it to resolve `Africa/Cairo` in the packaged build.
+- The Outside-Shift toast (FR-17.6) still fires once when the app is opened
+  outside the remote window — that is the requirement, and it is a different
+  message from the clock-in banner.
+- The Server still owns the single `Hello.shift` for reporting; this change only
+  decides which window the *client* uses for its reminder.
+
+---
+
+## 50. A clock-out ends the session, and the Remote Active banner with it (2026-12-03)
+
+### Observation
+
+Clocking out from the mobile app while the shift window was still open left the
+green **"You are now working Remote"** banner on screen, with its duration still
+counting. The log shows the cause on every clock-out:
+
+```
+MC State: REMOTE_ACTIVE -> MISSING_CLOCKIN_PROMPTED (shift=…, project=None)
+```
+
+The state machine had no notion of "the attendance of this shift is closed", so
+a clock-out inside shift hours was indistinguishable from *never clocked in*:
+`attendance_active=False` + `shift_active=True` → `MISSING_CLOCKIN_PROMPTED`.
+`_show_missing_clockin_banner()` then returned early because a banner already
+existed (the success one), so nothing closed it — and the employee who had just
+finished was one step away from being told they never clocked in.
+
+### Decision
+
+1. **New `MCState.CLOCKED_OUT`.** `evaluate()` takes `clocked_out`, computed from
+   the authoritative `/state`: today's attendance is closed (`clockOutAtUtc` is
+   set and its *local* date is today). It wins over the missing-clock-in branch
+   but never over `attendance_active` (a live session still means
+   `REMOTE_ACTIVE`) and never over an inactive shift (`SHIFT_ENDED`).
+2. **Yesterday's clock-out does not count.** The date check is what keeps a new
+   day's missing clock-in visible: a closed attendance from yesterday must not
+   silence today's prompt.
+3. **Leaving `REMOTE_ACTIVE` always closes the banner.** `_on_mc_state_changed()`
+   dispatches `_close_mc_banner` before painting any other state, so a stale
+   success banner (and its one-second duration timer) cannot survive a
+   transition — whatever caused it.
+4. **`CLOCKED_OUT` paints nothing.** No banner, no toast, no mobile signal: the
+   employee finished, and the tray already announced the clock-out with the
+   Server's reason.
+
+### What this is not
+
+It is not a recording rule. Capture already stopped at a clock-out through
+`evaluate_capture_policy` (`attendance_active=False`, no open remote session), so
+no time was being recorded behind the banner. Only the banner and the prompt
+were wrong.
+
+### Consequences
+
+- After a clock-out the tray is quiet: no banner, no duration, no "you never
+  clocked in" prompt; a later clock-in returns to `REMOTE_ACTIVE` normally.
+- The state is recomputed on every authoritative snapshot, so a missed
+  `SessionChanged` push is still caught by the `/state` poll.
+- Tests: 3 new cases in `tests/test_missing_clockin_integration.py` (clock-out
+  today → `CLOCKED_OUT` with no prompt, yesterday's clock-out still prompts,
+  leaving `REMOTE_ACTIVE` closes the banner).
