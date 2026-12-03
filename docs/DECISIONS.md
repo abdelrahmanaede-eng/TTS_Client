@@ -1658,3 +1658,45 @@ were wrong.
 - Tests: 3 new cases in `tests/test_missing_clockin_integration.py` (clock-out
   today → `CLOCKED_OUT` with no prompt, yesterday's clock-out still prompts,
   leaving `REMOTE_ACTIVE` closes the banner).
+
+---
+
+## 50. Remote-only mode also refuses to record an on-site session (2026-12-03)
+
+### Observation
+
+The employee clocked in remotely on `ai model`, then on `AI TEAM` (on-site),
+then back — and asked whether the Desktop records both. It does not run two
+sessions at once: the Server closes the open one when another starts (the
+timeline shows `128.out == 129.in`, `130.out == 131.in`), so exactly one session
+is ever open.
+
+What the Desktop *did* record was whatever `Hello.session` carried. Because
+`Project.TrackerAllowed` is now on for both projects (§49 follow-up), an
+**on-site** session reached the hub and would have been recorded — the tray
+even showed "Server project: AI TEAM". Remote-only mode filtered the project
+lists and the work day, but not recording itself.
+
+### Decision
+
+`session_project_remote_verdict(project_id, plans)` answers whether the open
+session's project is remote, using the attendance plans the tray already
+caches. In remote-only mode `_evaluate_capture_eligibility` drops
+`remote_session_active` when the verdict is **False**, and says so once per
+attendance session (`notif_on_site_session`).
+
+The verdict is deliberately three-valued: `None` (no plan names that project)
+keeps recording, so a missing plans endpoint or an unknown project never
+silences the tracker. Only a project the Server itself marks `on_site` is
+refused.
+
+### Consequences
+
+- A remote clock-in on an on-site project (the Server accepts it as unplanned
+  remote, §47) no longer records from this Desktop; the time still exists on the
+  Server and the phone, it is simply not tracked here.
+- Switching the remote-only switch off restores the old behaviour immediately,
+  because the gate reads the same config flag.
+- `/state` remains irrelevant to recording: the log showed
+  `reason=attendance` with `shift=False` and no session, and nothing was
+  captured.

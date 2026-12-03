@@ -34,6 +34,7 @@ from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
     resolve_shift_window,
+    session_project_remote_verdict,
 )
 from time_tracker.core.remote_upload import RemoteUploader
 from time_tracker.ui.dialogs import (
@@ -282,6 +283,9 @@ class TrayApp:
         #: Remote sessions already reported as "the project's desktop tracker is
         #: off", so the employee hears it once per session instead of every poll.
         self._notified_tracker_off_ids: set[str] = set()
+        #: Sessions already reported as "this project is on site, remote-only is
+        #: not recording it" — once per attendance session.
+        self._notified_on_site_session_ids: set[str] = set()
         #: Per-project attendance plans (``GET projects/attendance-plans/me``).
         #: ``Hello.shift`` is one shift for the whole employee, so on an account
         #: with an on-site project it answers with that project's hours. The
@@ -1488,6 +1492,25 @@ class TrayApp:
         with self._server_state_lock:
             self._remote_plans = plans
 
+    def _notify_on_site_session(self, hub_session: Any) -> None:
+        """Say once that remote-only mode is ignoring an on-site session."""
+        attendance_id = str(getattr(hub_session, "attendance_id", "") or "")
+        if not attendance_id:
+            return
+        with self._server_state_lock:
+            told = attendance_id in self._notified_on_site_session_ids
+            if not told:
+                self._notified_on_site_session_ids.add(attendance_id)
+        if told:
+            return
+        project = getattr(hub_session, "project_name", None) or t(
+            "menu_project_none", self.config.language
+        )
+        self._on_notification(
+            t("notif_on_site_session", self.config.language, project=project),
+            t("notif_on_site_session_title", self.config.language),
+        )
+
     def _evaluate_capture_eligibility(self) -> bool:
         """Recompute Server authorization for either launch mode."""
         with self._server_state_lock:
@@ -1499,6 +1522,9 @@ class TrayApp:
             attendance_received = self._attendance_state_received_monotonic
             settings_received = getattr(self, "_settings_received_monotonic", None)
             remote_plans = getattr(self, "_remote_plans", ())
+            remote_only = bool(
+                getattr(getattr(self, "config", None), "remote_only_projects", True)
+            )
         now_monotonic = time.monotonic()
         hello_is_authoritative = (
             snapshot is not None
@@ -1523,12 +1549,11 @@ class TrayApp:
             # Remote-only: the work day is the remote project's own plan, not
             # the Server's single employee-wide shift (which can be the on-site
             # project's hours on the same account). See resolve_shift_window.
-            config = getattr(self, "config", None)
             start, end = resolve_shift_window(
                 snapshot.shift,
                 remote_plans,
                 datetime.now(timezone.utc),
-                remote_only=bool(getattr(config, "remote_only_projects", True)),
+                remote_only=remote_only,
             )
         else:
             start, end = (None, None)
@@ -1551,6 +1576,17 @@ class TrayApp:
             and getattr(hub_session, "is_open", False)
             and getattr(hub_session, "attendance_id", None)
         )
+        if remote_session_active and remote_only:
+            # Remote-only mode: a remote clock-in on an on-site project is
+            # accepted by the Server (unplanned remote) and does reach the hub,
+            # but this Desktop must not record it. Only a project the plans
+            # *say* is on site is refused — an unknown project keeps recording.
+            verdict = session_project_remote_verdict(
+                getattr(hub_session, "project_id", None), remote_plans
+            )
+            if verdict is False:
+                remote_session_active = False
+                self._notify_on_site_session(hub_session)
         # "Offline" is the Desktop's own observation: no successful /state or
         # Hello within the cutoff, and no live hub. A connected hub counts as
         # reachable because it is the same Server over the same token.

@@ -274,3 +274,29 @@ def test_with_remote_only_off_the_server_shift_is_kept() -> None:
     )
 
     assert start == datetime(2026, 12, 3, 7, 30, tzinfo=timezone.utc)
+
+
+# --- the session's project ------------------------------------------------
+
+
+def test_a_session_on_a_remote_project_may_record() -> None:
+    from time_tracker.core.remote_eligibility import session_project_remote_verdict
+
+    assert session_project_remote_verdict("15", [_plan(project_id="15")]) is True
+
+
+def test_a_session_on_an_on_site_project_must_not_record() -> None:
+    from time_tracker.core.remote_eligibility import session_project_remote_verdict
+
+    onsite = _plan(project_id="13", work_type="on_site")
+
+    assert session_project_remote_verdict("13", [onsite, _plan()]) is False
+
+
+def test_an_unknown_project_keeps_recording() -> None:
+    """No plan for that project: fail open, never guess "on site"."""
+    from time_tracker.core.remote_eligibility import session_project_remote_verdict
+
+    assert session_project_remote_verdict("99", [_plan()]) is None
+    assert session_project_remote_verdict("15", []) is None
+    assert session_project_remote_verdict(None, [_plan()]) is None

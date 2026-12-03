@@ -418,3 +418,27 @@ def resolve_shift_window(
         if plan is not None:
             return plan_shift_window(plan, now_utc)
     return shift_window(shift)
+
+
+def session_project_remote_verdict(
+    project_id: object, plans: Iterable[object] | None
+) -> bool | None:
+    """Is the open session's project worked remotely?
+
+    ``True``/``False`` when the employee's plans name that project, ``None``
+    when they do not — an unknown project must not stop recording, only a
+    project the Server itself marks as on site.
+
+    Remote-only mode uses this so a remote clock-in on an **on-site** project
+    (which the Server accepts as an unplanned remote session, §47) is not
+    recorded by a Desktop the employee asked to work remotely only. The session
+    carries no work type of its own, so the plan is the only source.
+    """
+    wanted = str(project_id or "").strip()
+    if not wanted:
+        return None
+    for plan in plans or ():
+        if str(getattr(plan, "project_id", "") or "").strip() != wanted:
+            continue
+        return str(getattr(plan, "work_type", "") or "").strip().casefold() == "remote"
+    return None
