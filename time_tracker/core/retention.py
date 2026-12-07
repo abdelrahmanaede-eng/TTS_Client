@@ -19,7 +19,6 @@ from time_tracker.core.calculator import (
     AppUsageItem,
     DayMetrics,
     Interval,
-    ProjectUsageItem,
     calculate_app_usage,
     calculate_day_metrics,
     calculate_project_usage,

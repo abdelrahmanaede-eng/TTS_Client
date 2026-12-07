@@ -1,6 +1,6 @@
 # الباقي من مراجعة الكود
 
-آخر تحديث: 2026-12-06 — الحالة دي هي المرجع الوحيد للشغل المتبقي في الكود.
+آخر تحديث: 2026-12-07 — الحالة دي هي المرجع الوحيد للشغل المتبقي في الكود.
 التقرير الكامل (كل الملاحظات + طلبات السيرفر تيم): `Bussma_EA/CODE_REVIEW_2026-12-06.md`.
 السجل الكامل للي اتعمل موجود في `timetracker/DECISIONS.md` (أقسام 31–33).
 
@@ -15,21 +15,27 @@
 
 ## مفتوح في الكود (مرتب حسب الحجم)
 
-### 1. PERF-02 — اتصال SQLite لكل عملية — 🔴 كبير
-- **المكان:** `timetracker/time_tracker/core/database.py` — `_get_connection()` / `_execute_with_retry()`.
-- **المطلوب:** thread-local persistent connection بدل فتح/إغلاق اتصال لكل استعلام،
-  مع تجميع حقول الحالة في استعلام واحد وتخزين open-session IDs مؤقتاً.
-- **الخطر:** بيلمس كل استعلام في التطبيق → محتاج جولة اختبارات كاملة لوحده.
-
-### 2. QUAL-01 — دالة الإعدادات العملاقة — 🔴 كبير
+### 1. QUAL-01 — دالة الإعدادات العملاقة — 🔴 كبير
 - **المكان:** `timetracker/time_tracker/ui/dialogs.py` — `show_settings_dialog_async()` (~830 سطر).
 - **المطلوب:** تقسيمها إلى builder لكل تبويب + save/apply مشترك، من غير تغيير السلوك.
 
-### 3. QUAL-02 — استثناءات مبتلعة — 🟡 متوسط
-- **المكان:** `timetracker/time_tracker/ui/dialogs.py` — ~31 `except Exception: pass`.
-- **المطلوب:** تضييق نوع الاستثناء وتسجيل WARNING بسياق، مع helper مركزي للأخطاء.
+### 2. QUAL-02 (الباقي) — استثناءات مبتلعة — 🟢 صغير
+- **اتعمل:** الـ 56 `except Exception: pass` بقوا `logger.debug(..., exc_info=True)` في كل الملفات
+  (dialogs 40 · tray 5 · banner 2 · tracker 1 · updater 1)، والـ 7 اللي في `logging_setup.py`
+  اتسابوا زي ما هما لأن أي لوج جوه الـ logging handler بيعمل recursion.
+- **الباقي:** تضييق **نوع** الاستثناء (مش بس تسجيله) في الأماكن اللي نوعه معروف،
+  وده تحسين تدريجي مش بلوكر.
 
 ---
+
+## اتقفل في جولة 2026-12-07 (P3)
+- **PERF-02:** اتصال SQLite واحد متخزّن لكل قاعدة بدل اتصال لكل عملية، والـ `sleep` بقى برّه الـ lock.
+  **12.5ms → 0.01ms لكل عملية؛ الاختبارات 224 ثانية → 48؛ smoke test 108 → 7.6 ثانية.**
+  التفاصيل في `DECISIONS.md` §52، والاختبارات في `tests/test_database_connection.py` (9).
+- **QUAL-02:** 49 `except Exception: pass` بقوا بيسجلوا في اللوج (debug + traceback).
+- **نظافة:** 7 imports/متغيرات ميتة اتشالوا + 6 imports ميتة في `scripts/` → `pyflakes` صفر نتائج.
+- **git:** `test_output.txt` و`tests_out.txt` اتشالوا من الـ index واتضافوا لـ `.gitignore`.
+- **أمان:** مقارنة توكن الداشبورد بقت `hmac.compare_digest`.
 
 ## اتقفل في جولة 2026-12-06 (للعلم فقط)
 - **زر Diagnostics Bundle** كان بيرمي `NameError` (import ناقص) — اتصلح + `tests/test_tray_wiring.py`.

@@ -10,7 +10,6 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
-from contextlib import closing
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
 from unittest import mock
@@ -243,14 +242,16 @@ class TestMigrationFromPreviousSchema(unittest.TestCase):
             sessions = db.get_sessions_between(800, 2000)
             self.assertEqual(len(sessions), 1)
             self.assertEqual(sessions[0]["session_type"], "meeting")
-            with closing(db._get_connection()) as conn:
-                self.assertEqual([r[0] for r in conn.execute("SELECT date FROM holidays")], ["2026-01-07"])
+            # The connection belongs to the Database (PERF-02 caches it), so it
+            # must not be closed here.
+            conn = db._get_connection()
+            self.assertEqual([r[0] for r in conn.execute("SELECT date FROM holidays")], ["2026-01-07"])
 
             # New columns and tables are usable.
-            with closing(db._get_connection()) as conn:
-                event_columns = {row[1] for row in conn.execute("PRAGMA table_info(input_events)")}
-                session_columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
-                tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            conn = db._get_connection()
+            event_columns = {row[1] for row in conn.execute("PRAGMA table_info(input_events)")}
+            session_columns = {row[1] for row in conn.execute("PRAGMA table_info(sessions)")}
+            tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
             self.assertTrue({"app_name", "source", "project_id"} <= event_columns)
             self.assertTrue({"project_id", "note", "reason"} <= session_columns)
             self.assertTrue({"projects", "daily_summary"} <= tables)

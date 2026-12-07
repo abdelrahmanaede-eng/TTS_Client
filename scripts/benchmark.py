@@ -19,13 +19,12 @@ import tempfile
 import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from time_tracker.core.config import APP_VERSION, Config  # noqa: E402
-from time_tracker.core.database import Database  # noqa: E402
+from time_tracker.core.database import Database, close_databases_under  # noqa: E402
 from time_tracker.core.retention import get_day_metrics  # noqa: E402
 from time_tracker.reporting.visualizer import build_dashboard_data, generate_dashboard_html  # noqa: E402
 
@@ -182,6 +181,8 @@ def main() -> int:
         print(f"{label.ljust(width)}  {value}")
     print("=" * (width + 30))
     print(f"stored events: {TOTAL_EVENTS:,} over {HISTORY_DAYS} days")
+    # Release the cached SQLite handle (PERF-02) before the directory is removed.
+    close_databases_under(tmp)
     tmp_dir.cleanup()
     return 0
 

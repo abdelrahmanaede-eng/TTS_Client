@@ -336,7 +336,7 @@ def is_workstation_locked() -> bool:
             try:
                 _user32.CloseDesktop(h_desk)
             except Exception:
-                pass
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
 
 class ActivityTracker:
@@ -1577,8 +1577,6 @@ class ActivityTracker:
                 self._active_check_popup_showing = False
 
     def _check_reminders(self, now_dt: datetime, now_ts: int) -> None:
-        today = now_dt.date()
-        now_time = now_dt.time()
         lang = self.config.language
 
         # Continuous 2-Hour Work Reminder (Health Stretch)

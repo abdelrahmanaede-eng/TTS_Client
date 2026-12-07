@@ -27,6 +27,8 @@ github_token.bin
 stdout.txt
 stderr.txt
 test_full.txt
+test_output.txt
+tests_out.txt
 *_old.txt
 
 # OS files

@@ -234,12 +234,12 @@ class MissingClockinBanner:
         try:
             win.withdraw()
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
         if self._live_timer_id:
             try:
                 win.after_cancel(self._live_timer_id)
             except Exception:
-                pass
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
             self._live_timer_id = None
         try:
             win.destroy()

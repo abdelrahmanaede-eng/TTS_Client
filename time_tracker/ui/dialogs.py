@@ -208,7 +208,7 @@ def get_ui_root() -> tk.Tk | None:
 
 def ensure_ui_thread() -> tk.Tk | None:
     """Ensure the dedicated UI thread is running and return the hidden root (or None if Tk unavailable)."""
-    global _ui_thread, _tk_available
+    global _ui_thread
     if not _tk_available:
         return None
     with _ui_lock:
@@ -255,7 +255,6 @@ def _unavailable_notice(message: str) -> None:
 
 def stop_ui() -> None:
     """Terminate the dedicated UI thread cleanly."""
-    global _ui_root
     if _ui_root:
         _ui_queue.put((_ui_root.quit, (), {}))
 
@@ -320,7 +319,7 @@ def setup_dpi_awareness() -> None:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
         return
     except Exception:
-        pass
+        logger.debug("Ignored exception on a best-effort path", exc_info=True)
     try:
         ctypes.windll.user32.SetProcessDPIAware()
     except Exception as exc:
@@ -619,7 +618,7 @@ def make_scrollable(parent: tk.Misc, bg: str = "#f8f9fa") -> tuple[tk.Frame, tk.
             try:
                 y += int(node.winfo_y())
             except Exception:
-                pass
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
             node = getattr(node, "master", None)
         if node is not inner:
             return
@@ -652,7 +651,7 @@ def _remember_layout(widget: tk.Misc) -> dict[str, Any]:
     try:
         manager = widget.winfo_manager()
     except Exception:
-        pass
+        logger.debug("Ignored exception on a best-effort path", exc_info=True)
     original: dict[str, Any] = {"manager": manager}
     try:
         if manager == "pack":
@@ -660,12 +659,12 @@ def _remember_layout(widget: tk.Misc) -> dict[str, Any]:
         elif manager == "grid":
             original["grid"] = widget.grid_info()
     except Exception:
-        pass
+        logger.debug("Ignored exception on a best-effort path", exc_info=True)
     for option in ("anchor", "justify"):
         try:
             original[option] = widget.cget(option)
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
     try:
         text_value = widget.cget("text")
         if text_value:
@@ -682,11 +681,11 @@ def _remember_layout(widget: tk.Misc) -> dict[str, Any]:
             if not bound_to_variable:
                 original["text"] = str(text_value)
     except Exception:
-        pass
+        logger.debug("Ignored exception on a best-effort path", exc_info=True)
     try:
         setattr(widget, "_tt_layout", original)
     except Exception:
-        pass
+        logger.debug("Ignored exception on a best-effort path", exc_info=True)
     return original
 
 
@@ -712,7 +711,7 @@ def _apply_rtl_tree(parent: tk.Misc, lang: str) -> None:
             try:
                 max_column = max(max_column, int(grid.get("column", 0)))
             except Exception:
-                pass
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
     for child in children:
         _apply_rtl_widget(child, lang, max_column)
         _apply_rtl_tree(child, lang)
@@ -726,17 +725,17 @@ def _apply_rtl_widget(widget: tk.Misc, lang: str, max_column: int) -> None:
         try:
             widget.configure(anchor="e" if rtl else info["anchor"])
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
     if "justify" in info:
         try:
             widget.configure(justify="right" if rtl else info["justify"])
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
     if "text" in info:
         try:
             widget.configure(text=bidi_text(info["text"], lang))
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
     manager = info.get("manager")
     if manager == "pack" and "pack" in info:
@@ -744,7 +743,7 @@ def _apply_rtl_widget(widget: tk.Misc, lang: str, max_column: int) -> None:
         try:
             widget.pack_configure(side=flip_side(side, lang))
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
     elif manager == "grid" and "grid" in info:
         grid = info["grid"]
         try:
@@ -755,7 +754,7 @@ def _apply_rtl_widget(widget: tk.Misc, lang: str, max_column: int) -> None:
                 sticky=flip_sticky(sticky, lang),
             )
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
     # Keep the scroll wrapper's cached side in step with the live mirror, so a
     # hidden scrollbar reappears on the correct side after an Arabic switch.
@@ -789,7 +788,7 @@ def make_window_non_activating(root: tk.Misc) -> None:
             hwnd, GWL_EXSTYLE, ex_style | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
         )
     except Exception:
-        pass
+        logger.debug("Ignored exception on a best-effort path", exc_info=True)
     reassert_topmost(root, show=True)
 
 
@@ -804,7 +803,7 @@ def reassert_topmost(root: tk.Misc, show: bool = False) -> None:
     try:
         ctypes.windll.user32.SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags)
     except Exception:
-        pass
+        logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
 
 # =====================================================================
@@ -844,7 +843,7 @@ def show_active_check_dialog_async(
                 import winsound
                 winsound.MessageBeep(winsound.MB_ICONASTERISK)
             except Exception:
-                pass
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             master = ensure_ui_thread()
             root = tk.Toplevel(master)
@@ -892,7 +891,7 @@ def show_active_check_dialog_async(
                 try:
                     root.destroy()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
                 try:
                     on_confirmed()
                 except Exception as e:
@@ -907,7 +906,7 @@ def show_active_check_dialog_async(
                 try:
                     root.destroy()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
                 if on_timeout:
                     try:
                         on_timeout()
@@ -974,7 +973,7 @@ def show_active_check_dialog_async(
                             do_confirm()
                             return
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
                 now_mono = time.monotonic()
                 if (now_mono - last_topmost_assert) >= 0.5:
@@ -983,12 +982,12 @@ def show_active_check_dialog_async(
                         reassert_topmost(root)
                         root.lift()
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
                 try:
                     root.after(200, _poll_input)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             root.after(200, _poll_input)
 
@@ -1063,7 +1062,6 @@ def show_overtime_prompt_async(
         return
 
     def _show() -> None:
-        global _is_dialog_active
         answered = False
 
         def _heartbeat() -> None:
@@ -1074,7 +1072,7 @@ def show_overtime_prompt_async(
                 try:
                     root.after(5000, _heartbeat)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
         try:
             master = ensure_ui_thread()
@@ -1204,7 +1202,7 @@ def show_overtime_prompt_async(
                     try:
                         root.destroy()
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
                     on_response(False, "")
 
                 root.after(int(timeout_seconds) * 1000, _auto_decline)
@@ -1244,7 +1242,7 @@ def show_overtime_prompt_async(
             else:
                 on_response(False, "")
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
 
 def show_smart_meeting_prompt_async(
@@ -1344,7 +1342,7 @@ def show_smart_meeting_prompt_async(
                 try:
                     root.destroy()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
                 try:
                     on_start()
                 except Exception as e:
@@ -1359,7 +1357,7 @@ def show_smart_meeting_prompt_async(
                 try:
                     root.destroy()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
                 if on_ignore:
                     try:
                         on_ignore()
@@ -1415,7 +1413,7 @@ def show_smart_meeting_prompt_async(
                 try:
                     root.after(5000, _heartbeat)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             _touch_dialog_heartbeat()
             root.after(5000, _heartbeat)
@@ -1914,7 +1912,7 @@ def show_settings_dialog_async(
                     try:
                         widget.configure(text=prefix + bidi_text(t(key, lang, **fmt), lang))
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             def _card(title_key: str, icon: str) -> tk.Frame:
                 card = tk.Frame(wrap, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
@@ -2024,7 +2022,7 @@ def show_settings_dialog_async(
                 try:
                     root.title(t("settings_title", lang))
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
                 for hook in lang_change_hooks:
                     try:
                         hook()
@@ -2039,7 +2037,7 @@ def show_settings_dialog_async(
                     if canvas is not None:
                         canvas.yview_moveto(max(0.0, min(1.0, position)))
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             try:
                 ttk.Style().configure(
@@ -2218,7 +2216,7 @@ def show_settings_dialog_async(
                 try:
                     proj_status_lbl.config(text=t(key, lang, **fmt), fg=color)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             def _render_projects() -> None:
                 """Repaint the listbox from `projects_state` (pure, no I/O)."""
@@ -2264,7 +2262,7 @@ def show_settings_dialog_async(
                 try:
                     refresh_btn.config(state="disabled")
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
                 #: Names of the projects the Server returned but whose desktop
                 #: tracker is off (`Project.TrackerAllowed`), so the empty list
@@ -2280,7 +2278,7 @@ def show_settings_dialog_async(
                     try:
                         refresh_btn.config(state="normal")
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
                     if not ok:
                         _set_proj_status("projects_offline", "#b45309")
                         if error:
@@ -2289,7 +2287,7 @@ def show_settings_dialog_async(
                                     text=f"{t('projects_offline', lang)} ({error})"
                                 )
                             except Exception:
-                                pass
+                                logger.debug("Ignored exception on a best-effort path", exc_info=True)
                         return
                     cached = len(projects_state)
                     if cached == 0 and tracker_off_projects:
@@ -2370,7 +2368,7 @@ def show_settings_dialog_async(
                     try:
                         root.after(0, finish, outcome)
                     except Exception:
-                        pass  # dialog was closed mid-flight
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)  # dialog was closed mid-flight
 
                 threading.Thread(target=worker, name="ProjectRefresh", daemon=True).start()
 
@@ -2401,7 +2399,7 @@ def show_settings_dialog_async(
                             text=t(state["key"], lang, **state["fmt"]), fg=state["color"]
                         )
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             lang_change_hooks.append(_refresh_status_language)
             lang_change_hooks.append(lambda: _render_projects())
@@ -2478,7 +2476,7 @@ def show_settings_dialog_async(
                     try:
                         lbl.configure(wraplength=width)
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             root.bind("<Configure>", _resize_hints)
 
@@ -2704,7 +2702,7 @@ def show_download_progress_dialog(
                         dl_mb = downloaded / (1024 * 1024)
                         details_lbl.configure(text=f"{dl_mb:.1f} MB")
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             def worker() -> None:
                 ok = download_installer(
@@ -2736,12 +2734,12 @@ def show_download_progress_dialog(
                             )
                             cancel_btn.configure(text=t("btn_close", lang), command=root.destroy)
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
                 try:
                     root.after(0, on_done)
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
             threading.Thread(target=worker, daemon=True).start()
 

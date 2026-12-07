@@ -18,7 +18,7 @@ from PIL import Image, ImageDraw
 import pystray
 from pystray import Menu, MenuItem
 
-from time_tracker.system.autostart import is_autostart_enabled, set_autostart
+from time_tracker.system.autostart import set_autostart
 from time_tracker.core.config import (
     APP_VERSION,
     Config,
@@ -228,9 +228,6 @@ def is_popup_menu_open() -> bool:
         return False
     try:
         user32 = ctypes.windll.user32
-        kernel32 = ctypes.windll.kernel32
-        # Try to check only windows on the current thread's message queue.
-        tid = kernel32.GetCurrentThreadId()
         # EnumThreadWindows is unavailable via windll easily; check if any
         # "#32768" (popup menu) window belongs to this process.
         # GetWindowThreadProcessId lets us filter by PID.
@@ -631,14 +628,14 @@ class TrayApp:
         try:
             self._icon.title = tooltip
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
         if status != self._current_icon_state:
             self._current_icon_state = status
             try:
                 self._icon.icon = self._get_icon_image(status)
             except Exception:
-                pass
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
         # If a popup context menu is currently displayed, do NOT rebuild or destroy
         # the native Win32 menu handle! Destroying hmenu while TrackPopupMenuEx is
@@ -649,7 +646,7 @@ class TrayApp:
         try:
             self._icon.menu = self._build_menu()
         except Exception:
-            pass
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
     def _on_server_state_change(self) -> None:
         if not self._icon:
@@ -1409,7 +1406,7 @@ class TrayApp:
                 try:
                     self._mc_banner.close()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
                 self._mc_banner = None
 
     def _handle_mc_retry(self) -> None:
@@ -3090,7 +3087,7 @@ class TrayApp:
             self._refresh_capture_authority()
             self._on_server_state_change()
             return
-        except Exception as exc:
+        except Exception:
             logger.exception("Unexpected failure during remote overtime clock-out.")
             self._on_notification(
                 t("overtime.network_error", lang), t("remote_ot_error_title", lang)
@@ -3166,7 +3163,7 @@ class TrayApp:
 
     def _open_dashboard(self) -> None:
         try:
-            dashboard_file = open_dashboard(
+            open_dashboard(
                 self.db,
                 self.config,
                 target_date=date.today(),
@@ -3186,7 +3183,7 @@ class TrayApp:
             try:
                 self._icon.notify(t("update_checking", lang), "BUSSMA_TTS")
             except Exception:
-                pass
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
         def _worker() -> None:
             source = (getattr(self.config, "update_source_path", "") or "").strip()
@@ -3410,6 +3407,12 @@ class TrayApp:
         self._server_poll_stop_event.set()
         self._away_watch_stop_event.set()
         self.tracker.stop()
+        # Release the cached SQLite handle (PERF-02) so the WAL is checkpointed
+        # and the file is not left open while the process exits.
+        try:
+            self.db.close()
+        except Exception:
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
         if self._icon:
             self._icon.stop()
 

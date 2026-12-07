@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import uuid
+import weakref
 from collections.abc import Mapping
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -228,17 +229,57 @@ def get_backups_dir() -> Path:
 #: (kept here so the DB layer never imports the HTTP layer).
 _CLOSED_PROJECT_STATUSES: frozenset[str] = frozenset({"ProjectArchived", "ProjectEnded"})
 
+#: Every live ``Database`` so a caller can close the ones that live inside a
+#: directory it is about to delete (tests use throw-away directories, and
+#: Windows refuses to delete a file that a cached connection still holds).
+_live_databases: "weakref.WeakSet[Database]" = weakref.WeakSet()
+
+
+def close_databases_under(directory: str | os.PathLike[str]) -> int:
+    """Close every open ``Database`` whose file sits inside ``directory``.
+
+    Returns how many were closed. A closed database reopens on its next
+    operation, so this is safe to call at any time.
+    """
+    try:
+        root = os.path.abspath(os.fspath(directory))
+    except (TypeError, ValueError):
+        return 0
+    prefix = root.rstrip("\\/") + os.sep
+    closed = 0
+    for db in list(_live_databases):
+        try:
+            path = os.path.abspath(db.db_path)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        if path == root or path.startswith(prefix):
+            db.close()
+            closed += 1
+    return closed
+
 
 class Database:
+    #: Keep one connection per database instead of opening one per operation.
+    #: A fresh connection to a WAL database costs ~12 ms here (SQLite has to
+    #: open the file, the ``-wal`` and the ``-shm`` index), while a statement on
+    #: a reused connection costs ~0.01 ms — and every one of those 12 ms was
+    #: spent holding :attr:`_lock`, blocking the other threads.
+    #: A cached handle keeps the file open, so anything that deletes the
+    #: database must call :meth:`close` first (``close_databases_under`` does it
+    #: for a whole directory; the test suite calls it from ``conftest``).
+    persistent_connections = True
+
     def __init__(self, db_path: Path | str | None = None) -> None:
         self.db_path = str(db_path or get_default_db_path())
         self._lock = threading.Lock()
         # PRAGMA journal_mode is persistent in the file, so it only has to be set
         # once per database instead of on every statement (P1-3).
         self._wal_enabled = False
+        self._conn: sqlite3.Connection | None = None
         # Parsed attendance snapshots for worked-time parity with the Server.
         # Invalidated whenever a snapshot is saved or closed.
         self._remote_session_spans_cache: list[tuple[int, int | None, bool]] | None = None
+        _live_databases.add(self)
         # Item 3: never migrate an existing database without a copy of it.
         self._backup_before_migration()
         self._init_db()
@@ -321,6 +362,16 @@ class Database:
         return removed
 
     def _get_connection(self) -> sqlite3.Connection:
+        """Return the open connection, opening it on first use (PERF-02)."""
+        if not self.persistent_connections:
+            return self._open_connection()
+        conn = self._conn
+        if conn is None:
+            conn = self._open_connection()
+            self._conn = conn
+        return conn
+
+    def _open_connection(self) -> sqlite3.Connection:
         conn = sqlite3.connect(
             self.db_path,
             timeout=10.0,
@@ -335,29 +386,79 @@ class Database:
         conn.execute("PRAGMA busy_timeout = 10000;")
         return conn
 
+    def _discard_connection(self) -> None:
+        """Close and forget the cached connection (it is reopened on demand)."""
+        conn, self._conn = self._conn, None
+        if conn is None:
+            return
+        try:
+            conn.close()
+        except sqlite3.Error:  # pragma: no cover - closing a broken handle
+            logger.debug("Could not close the cached SQLite connection", exc_info=True)
+
+    @staticmethod
+    def _rollback_quietly(conn: sqlite3.Connection) -> None:
+        """Undo an unfinished transaction so the next statement starts clean."""
+        try:
+            if conn.in_transaction:
+                conn.rollback()
+        except sqlite3.Error:  # pragma: no cover - a handle that is already gone
+            logger.debug("Rollback failed on a closed connection", exc_info=True)
+
     def close(self) -> None:
-        """Kept for API symmetry; connections are opened per operation."""
+        """Close the cached connection; the next operation reopens it."""
+        with self._lock:
+            self._discard_connection()
+
+    def __del__(self) -> None:  # pragma: no cover - exercised by the GC
+        try:
+            conn, self._conn = getattr(self, "_conn", None), None
+            if conn is not None:
+                conn.close()
+        except Exception:
+            pass
 
     def _execute_with_retry(self, func: Callable[[sqlite3.Connection], T]) -> T:
-        """Execute a database operation with a lock and 3 retries (200ms backoff)."""
+        """Run ``func`` under the write lock, retrying a busy database 3 times.
+
+        The 200 ms backoff happens **outside** the lock: sleeping while holding
+        it stopped every other thread for the whole retry window.
+        """
         retries = 3
         backoff_seconds = 0.2
+        last_error: sqlite3.OperationalError | None = None
 
-        with self._lock:
-            conn = self._get_connection()
-            try:
-                for attempt in range(1, retries + 1):
-                    try:
-                        return func(conn)
-                    except sqlite3.OperationalError as exc:
-                        if "locked" in str(exc).lower() or "busy" in str(exc).lower():
-                            if attempt < retries:
-                                time.sleep(backoff_seconds)
-                                continue
+        for attempt in range(1, retries + 1):
+            with self._lock:
+                conn = self._get_connection()
+                transient = not self.persistent_connections
+                try:
+                    return func(conn)
+                except sqlite3.OperationalError as exc:
+                    message = str(exc).lower()
+                    if "locked" not in message and "busy" not in message:
+                        self._rollback_quietly(conn)
                         raise
-            finally:
-                conn.close()
-        raise RuntimeError("database operation failed")  # pragma: no cover
+                    last_error = exc
+                    self._rollback_quietly(conn)
+                    if attempt >= retries:
+                        raise
+                except sqlite3.DatabaseError:
+                    # A corrupt or unusable handle must not be reused.
+                    self._discard_connection()
+                    raise
+                except BaseException:
+                    self._rollback_quietly(conn)
+                    raise
+                finally:
+                    if transient:
+                        try:
+                            conn.close()
+                        except sqlite3.Error:  # pragma: no cover
+                            pass
+            time.sleep(backoff_seconds)
+
+        raise last_error or RuntimeError("database operation failed")  # pragma: no cover
 
     def _init_db(self) -> None:
         def op(conn: sqlite3.Connection) -> None:
@@ -2687,14 +2788,13 @@ class Database:
 
         with self._lock:
             source_conn = self._get_connection()
+            # The connection is cached (PERF-02): never close it here, the next
+            # operation would find a dead handle.
+            dest_conn = sqlite3.connect(str(target_path))
             try:
-                dest_conn = sqlite3.connect(str(target_path))
-                try:
-                    source_conn.backup(dest_conn)
-                finally:
-                    dest_conn.close()
+                source_conn.backup(dest_conn)
             finally:
-                source_conn.close()
+                dest_conn.close()
 
         logger.info("Database backup created successfully at %s", target_path)
         if keep is not None:

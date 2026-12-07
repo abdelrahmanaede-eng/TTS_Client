@@ -14,14 +14,13 @@ folder.
 
 from __future__ import annotations
 
-import csv
 import sqlite3
 import sys
 import tempfile
 import time as time_module
 from datetime import date, datetime, time as dt_time, timedelta
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -30,8 +29,7 @@ sys.path.insert(0, str(ROOT))
 import time_tracker.core.database as database_module  # noqa: E402
 from time_tracker.core.calculator import get_day_boundaries  # noqa: E402
 from time_tracker.core.config import APP_VERSION, Config  # noqa: E402
-from time_tracker.core.database import SCHEMA_VERSION, Database  # noqa: E402
-from openpyxl import load_workbook  # noqa: E402
+from time_tracker.core.database import SCHEMA_VERSION, Database, close_databases_under  # noqa: E402
 from time_tracker.core.retention import (  # noqa: E402
     aggregate_missing_days,
     get_day_metrics,
@@ -362,6 +360,10 @@ def main() -> int:
         step_migration(tmp)
         step_aggregate_and_retention(db, config, tmp)
         step_exports_and_dashboard(db, config, tmp)
+        # The database keeps one connection open (PERF-02) and Windows refuses
+        # to delete a file that is still open, so release them before the
+        # temporary directory goes away.
+        close_databases_under(tmp)
 
     width = max(len(name) for name, _, _ in RESULTS)
     print("")

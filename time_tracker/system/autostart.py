@@ -7,7 +7,6 @@ No administrator privileges required.
 from __future__ import annotations
 
 import logging
-import os
 import sys
 import winreg
 from pathlib import Path

@@ -29,7 +29,7 @@ Bussma_EA/                      <- workspace root
     ├── assets/                <- icons, official logo, egypt_holidays.json
     ├── docs/                  <- DECISIONS.md, USER_GUIDE.md, test_checklist.md
     ├── scripts/               <- aggregate_reports.py and development/release tools
-    ├── tests/                 <- test files / 831 tests (pytest, fully offline)
+    ├── tests/                 <- test files / 845 tests (pytest, fully offline)
     ├── dist/                  <- built artifacts: TimeTracker\ app folder,
     │                             TimeTracker_Setup.exe, version.json
     ├── build_installer.bat    <- real build script (PyInstaller + Inno Setup 6)
@@ -328,6 +328,20 @@ The `What's changed` sections below are **historical release notes**: their test
 
 ## What's changed in 1.5.4
 
+- **Database access got ~1000× cheaper.** `Database` opened a connection, set three
+  PRAGMAs, ran one statement and closed it on *every* operation, while holding the write
+  lock: ~12 ms per call, and every other thread waited for it. It now keeps one connection
+  per database (`Database.close()` drops it, `close_databases_under(dir)` drops the ones
+  inside a directory), retries a busy database with the 200 ms backoff **outside** the lock,
+  and rolls back — instead of closing — when an operation raises. Measured: 12.5 ms → 0.01 ms
+  per operation, the test suite 224 s → 48 s, `scripts/smoke_test.py` 108 s → 7.6 s.
+  Anything that deletes a database file must call `close()` first (Windows refuses to delete
+  an open file); the test suite does it from `conftest`. See `docs/DECISIONS.md` §52.
+- **Silent UI failures are now visible in the log.** 49 `except Exception: pass` blocks in
+  the dialogs, the tray, the banner, the tracker and the updater log at `debug` with the
+  traceback; the seven inside `logging_setup.py` stay silent on purpose (logging from inside
+  the logging handler recurses).
+
 - **The dashboard stopped mixing two time zones.** The page used the device zone for
   `/api/data` and the Server's plan zone for `/api/official`, so the same day could read
   differently before and after a refresh. `get_client_dashboard()` no longer sends
@@ -365,7 +379,7 @@ The `What's changed` sections below are **historical release notes**: their test
 - **Smaller fixes.** The outbox drain interval is 60 s; `clock_out_remote()` no longer claims
   `departure: "leavingEarly"` for an overtime punch (the Server never scores overtime
   sessions as early, and the field is now an explicit parameter); the archived-project
-  message names the project; tests: 831 pass.
+  message names the project; tests: 845 pass.
 
 ## What's changed in 1.4.8
 

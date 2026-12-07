@@ -19,10 +19,10 @@ historical data are retrieved from the TTS Server as the Single Source of Truth.
 from __future__ import annotations
 
 import copy
+import hmac
 import http.server
 import json
 import logging
-import os
 import secrets
 import socketserver
 import tempfile
@@ -695,7 +695,10 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     break
 
         expected_token = getattr(srv, "token", "")
-        if not token or token != expected_token:
+        # Constant-time comparison: a plain ``!=`` leaks how many leading bytes
+        # matched, which is only theoretical on a loopback socket but costs one
+        # import to remove.
+        if not token or not hmac.compare_digest(token, expected_token):
             self.send_response(401)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.end_headers()

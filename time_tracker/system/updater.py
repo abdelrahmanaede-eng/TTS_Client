@@ -532,7 +532,7 @@ def download_installer(
                     try:
                         progress_callback(downloaded, total_size)
                     except Exception:
-                        pass
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
         # Verify checksum
         actual_hash = hasher.hexdigest().lower()

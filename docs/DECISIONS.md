@@ -1949,3 +1949,53 @@ sync, and the UI. One title read stopped the application.
   It refreshes on input, which is the only time it can change meaningfully.
 - `tests/test_foreground_title_safety.py` (5) pins the own-process guard, the
   timeout budget and the cached label. Full suite: **836 passed**.
+
+## 52. One SQLite connection per database (PERF-02, 2026-12-07)
+
+### Problem
+
+`Database._execute_with_retry` opened a connection, set three PRAGMAs, ran one
+statement and closed it — on **every** operation, while holding the single write
+lock. Measured on the development machine:
+
+| Step | Cost |
+|---|---|
+| `sqlite3.connect` + `close` | 2.2 ms |
+| first statement on a fresh connection (opens the file, `-wal`, `-shm`) | ~11.7 ms |
+| the same statement on a reused connection | ~0.01 ms |
+
+So every database call cost ~12 ms and blocked every other thread for that long.
+The whole test suite spent 224 s in that path.
+
+### Decision
+
+1. **Cache one connection per `Database`**, opened on first use. The write lock
+   already serialises every statement, so one connection is all that is needed
+   and no `check_same_thread` trickery is involved.
+2. **Retry outside the lock.** A `database is locked` / `busy` error releases the
+   lock, sleeps 200 ms, and re-acquires it. Sleeping while holding it stopped
+   every other thread for the whole retry window.
+3. **Roll back, never close, on a failed operation.** A Python exception inside an
+   operation leaves an open transaction; the connection is rolled back so the next
+   statement starts clean. Only a `sqlite3.DatabaseError` that is not a busy/locked
+   condition discards the handle (it may be unusable).
+4. **A closed database is not a dead one.** `close()` drops the handle and the next
+   operation reopens it, so closing is always safe.
+5. **Deleting the file requires closing first.** A cached handle keeps `data.db`
+   open, and Windows refuses to delete an open file (`WinError 32`). Anything that
+   removes a database or a directory containing one calls `close()` or
+   `close_databases_under(dir)`: the test suite does it from `conftest` for every
+   `tempfile.TemporaryDirectory`, and `scripts/smoke_test.py` /
+   `scripts/benchmark.py` do it before their temporary directory goes away.
+6. **`persistent_connections` stays as an escape hatch.** Setting it to `False`
+   restores the old open-per-operation behaviour; `tests/test_database_connection.py`
+   covers both paths.
+
+### Consequences
+
+- 12.5 ms → 0.01 ms per operation; the test suite went from 224 s to 48 s and
+  `scripts/smoke_test.py` from 108 s to 7.6 s.
+- `backup_database` no longer closes the connection it borrows (it used to own it).
+- The tray closes the database in `_finish_quit` so the WAL is checkpointed on exit.
+- Any future code that deletes the database file must close it first; the failure
+  mode is loud (`PermissionError`), not silent.
