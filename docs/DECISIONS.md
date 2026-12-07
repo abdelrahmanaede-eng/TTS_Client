@@ -2,6 +2,8 @@
 
 This document records all architectural choices, edge-case resolutions, and design decisions made during the development of TimeTracker in accordance with the project specification.
 
+> **Numbering note.** Sections are numbered in the order they were written, and code comments cite those numbers (`DECISIONS §42`). Three numbers were used twice by mistake; the *later* section keeps its number with a `b` suffix (`§34b`, `§36b`, `§50b`) so no existing citation changes meaning.
+
 ---
 
 ## 1. Reference Example Arithmetic Reconciliation
@@ -747,7 +749,7 @@ implementation; earlier test totals do not validate this scope reduction.
 10. **Tests** — `test_security_hardening.py` (11), `test_aggregate_reports.py` (3) and
     `test_perf06_sec07.py` (4). Full suite: **321 passed**.
 
-## 34. Dashboard timeline follows the worked window
+## 34b. Dashboard timeline follows the worked window
 
 ### Observation
 The timeline always rendered a fixed 00:00–24:00 ruler, so an 09:30–17:30 working day occupied
@@ -832,7 +834,7 @@ remaining-hours calculations that duplicate (and can contradict) the Server.
    reporter, retention, autostart, tracking-clock, integration, PDF and i18n
    tests were updated. Full suite: **434 passed**; `compileall` clean.
 
-## 36. TTS Server as Single Source of Truth for the Visual Dashboard
+## 36b. TTS Server as Single Source of Truth for the Visual Dashboard
 
 ### Observation
 The Visual Dashboard (`time_tracker/reporting/visualizer.py`) previously compiled its Summary and Timeline views from the local SQLite database (`calculator.py`, `retention.py`) while keeping a separate `/api/official` tab for the Server. Now that the TTS Server exposes `GET /api/Attendance/tracker/dashboard/client`, client-side dashboard aggregation can diverge from Server-corrected totals, approved claims, and shift targets.
@@ -1661,7 +1663,7 @@ were wrong.
 
 ---
 
-## 50. Remote-only mode also refuses to record an on-site session (2026-12-03)
+## 50b. Remote-only mode also refuses to record an on-site session (2026-12-03)
 
 ### Observation
 
@@ -1700,3 +1702,250 @@ refused.
 - `/state` remains irrelevant to recording: the log showed
   `reason=attendance` with `shift=False` and no session, and nothing was
   captured.
+
+---
+
+## 51. The Missing Clock-in banner can be hidden, and the flow can be reopened (2026-12-06)
+
+### Observation
+
+The warning banner is a borderless, always-on-top window with exactly two
+controls: **I clocked in — Retry** and **I don't want to record work**. An
+employee who opened TTS during shift hours *without* clocking in — on a break,
+in a meeting, or simply before starting — had no way to get the window off the
+screen. Opting out was the only exit, and it says the wrong thing: "do not count
+this shift", when the employee wanted to count it and just not be nagged right
+now. After opting out there was also no control to come back with: the only path
+back was waiting for a clock-in the app had stopped prompting for.
+
+### Decision
+
+1. **`MCState.MISSING_CLOCKIN_DISMISSED` + `set_dismissed()`.** The ✕ button
+   (and Escape) closes the banner and records a dismissal for the shift in
+   `missing_clockin_dismissed.json`. It changes nothing about recording — with
+   no Clock-in there is nothing to record — so it is not an opt-out and does not
+   need a confirmation dialog.
+2. **Dismissal is per shift and dies with the shift.** A clock-in clears it
+   (`attendance_active` wins over any local record, E16), and so does a shift
+   end. A dismissal is therefore always "not now", never "never again".
+3. **The tray menu owns the way back.** While a shift runs without an active
+   Clock-in, the menu shows **Clock-in — check again**, whatever the local state
+   (prompted, dismissed, opted out, retry pending). It clears the local record,
+   re-shows the banner, and immediately re-verifies `/state`, so an employee who
+   already clocked in on the phone lands on the green banner instead of being
+   asked to clock in again.
+4. **An opt-out supersedes a dismissal**, and both survive a restart, because
+   the whole point of dismissing is that the prompt must not return on the next
+   poll.
+
+### Consequences
+
+- A break no longer costs the employee either their recording or a fight with a
+  topmost window.
+- `_record_covers_shift()` treats a record saved as `"unknown"` (no shift key in
+  the snapshot yet) as covering the current shift, so a dismiss/opt-out pressed
+  before Hello arrives is not undone by the very next poll.
+- Nothing about capture changed: `evaluate_capture_policy` never read the opt-out
+  and does not read the dismissal either.
+- Tests: `TestDismiss` in `tests/test_missing_clockin_state.py` (9 cases) and 3
+  new cases in `tests/test_banner_hide.py` (✕ wiring, dismiss recorded, dismiss
+  callback passed to the banner).
+
+---
+
+## 52. Five minutes away closes the session — and the return is explained (2026-12-07)
+
+### Observation
+
+Nothing closed an attendance the employee walked away from. The Server's FR-08
+auto clock-out keys off a client that stopped talking to it, and a running
+Desktop never stops: it keeps draining its outbox, so "no data from this device"
+never fires. The employee could leave at 11:00 with a clock-in open, come back
+at 16:00, and the day still said "working Remote" for five hours nobody worked.
+Worse, the moment the session *was* closed by the Server the Desktop went
+silent: `CLOCKED_OUT` suppressed the prompt, so the return looked like a
+finished day instead of "you are not clocked in any more".
+
+The Mobile cannot fix this. It has no idea the screen was locked, the laptop
+went to sleep, or the mouse has not moved; only the Desktop sees that.
+
+### Decision
+
+1. **`core/away_clockout.py` — `AwayClockOutGuard`.** A pure decision: given
+   (clocked in, attendance id, idle seconds, locked, now) it answers "has this
+   attendance been away for the grace period?" once per attendance. Grace is
+   `AUTO_CLOCKOUT_GRACE_SECONDS = 300`, the same five minutes FR-08 already uses
+   for a lost connection. It never calls the Server and never draws UI.
+2. **A lock is measured from the lock.** Windows forces `GetLastInputInfo` to
+   ~30 minutes while the workstation is locked (`WORKSTATION_LOCK_IDLE_FLOOR_SECONDS`),
+   so using idle seconds would close the session the instant the employee
+   pressed Win+L. The guard tracks the lock separately and starts its clock then.
+3. **A sleep gap counts.** The watch thread does not run while the machine is
+   suspended, so the gap between two observations is the only evidence of that
+   absence; a gap at or over the grace period is treated as away time.
+4. **An active meeting is presence, not absence.** A Teams/Zoom call produces
+   no input for as long as it lasts, and clocking someone out mid-call would be
+   the worst false positive this feature can produce. While the tracker reports
+   an open meeting session the guard is told the employee is here
+   (`note_present()`), which restarts the five minutes without forgetting an
+   attendance it already closed.
+5. **The Desktop closes it through the Mobile's endpoint.** `TrayApp` flushes the
+   segments, calls `POST /api/Attendance/clock-out` with
+   `reason="Auto clock-out: no activity on the Desktop for 5 minutes"` and
+   `departure="break"` (Phase 1 maps Break to Idle; it also stops the Server
+   rejecting an early clock-out with `EarlyReasonRequired`, which the Desktop
+   cannot answer because nobody is there), then uploads and refreshes `/state`.
+   The Server still owns the attendance lifecycle — the Desktop only reports
+   what it observed.
+6. **One attempt per attendance, one retry a minute.** A failed clock-out leaves
+   the session open, notifies once per attendance, and is retried no faster than
+   `AUTO_CLOCKOUT_RETRY_SECONDS`.
+7. **`MCState` distinguishes an automatic close from a decision.** A close is
+   only `CLOCKED_OUT` when the employee asked for it (`employeeClockOut`) or the
+   day is final (`missedClockOut`, `dayFinal`). `autoClockOut` — and any close
+   recorded locally by the away guard — falls through to
+   `MISSING_CLOCKIN_PROMPTED`, because the shift is still running with no
+   attendance: exactly what the prompt is for.
+8. **`last_auto_clockout.json` keeps the distinction.** The Desktop calls the
+   same endpoint as the phone, so the Server may label our clock-out as an
+   employee clock-out. The state machine persists the attendance id it closed
+   itself, so the prompt survives a restart and does not depend on a reason the
+   Server may omit. A new clock-in or a shift end clears it.
+9. **The banner says what happened.** `MissingClockinBanner(auto_closed=True)`
+   uses "You were clocked out automatically" / "No activity on this device for
+   5 minutes…", same two buttons, same ✕ — the way back is identical, only the
+   explanation differs. The notification is
+   `notif_auto_clockout_away`, and it is emitted *before* the generic mobile
+   clock-out toast is suppressed by adding the attendance to
+   `_clockout_notifications_seen`.
+
+### What the Desktop still cannot do
+
+A closed application cannot send anything five minutes later. That case stays
+with the Server/Mobile (FR-08: no uploads for the grace period → `autoClockOut`),
+and the Desktop's contribution is the *return*: when the app starts again and
+`/state` reports an `autoClockOut` close inside a running shift, the prompt is
+shown. If the Server closes such a session without a reason, the Desktop cannot
+tell it apart from a manual clock-out and stays silent — the contract needs
+`closeReason` on `/api/Attendance/state`, which it already carries for the
+mobile clock-out wording (D44).
+
+### Consequences
+
+- Walking away for five minutes no longer costs the rest of the day's hours, and
+  the employee is told why on return instead of finding a silent tray.
+- A lock, a lunch, a meeting, or a closed lid all end at the same five-minute
+  boundary; coming back before it changes nothing.
+- `tests/test_away_clockout.py` (21) pins the guard boundaries, the lock rule,
+  the sleep gap, the retry backoff, the endpoint call and the return prompt;
+  `TestAutomaticClose` (10) pins the state machine; 2 banner cases pin the
+  wording. Full suite: **831 passed**.
+- Unrelated fix in the same pass: `tests/test_server_parity.py` built its
+  attendance fixtures from a naive `utcnow()`, so `astimezone()` read it as local
+  time and the two window tests failed between midnight and the UTC offset.
+
+## 53. The browser-tab label reaches the Server only when the Server says it can read it (2026-12-07)
+
+### Observation
+
+The Desktop knows what a browser was showing (`chrome.exe · YouTube`) and when a
+real meeting is running (`Google Meet on chrome.exe`), but the Admin dashboard
+only ever saw `chrome.exe`. A manager's only question about nine hours of
+`chrome.exe` — *doing what?* — had no answer, and meeting time was invisible
+because meetings are `source='auto'` sessions and the `client-sessions` endpoint
+accepts closed breaks only.
+
+The obvious fix is to add `context` to the Segment payload. The trap is that a
+Segment payload is **immutable and stored for audit**: a field sent to a Server
+that does not know it is silently dropped, and the evidence is gone for good —
+re-sending is impossible because the payload hash and the `segmentId` are fixed.
+
+### Decision
+
+1. **Three additive optional fields**, never a new endpoint:
+   `context` (≤ 80 chars), `isMeeting` (bool), `meetingProvider` (closed
+   vocabulary). Omitted entirely when absent, so a Segment for `excel.exe` is
+   byte-identical to today's payload.
+2. **A capability handshake, not a version guess.** The Server announces
+   `activityContextEnabled` in its tracker settings. Until it is `true` the
+   Desktop sends the old five fields and does not split Segments by tab at all.
+   The moment it flips, new Segments carry the label — no Desktop update, no
+   restart. Flipping it back is the whole rollback.
+3. **The label is derived, not raw.** `meeting_detect.MEETING_PROVIDERS` is a
+   closed set, so `meeting_provider_for(context)` decides meeting-ness from the
+   label itself; no second column, no second capture path, and a page *about*
+   meetings can never be mistaken for one.
+4. **A tab change splits a Segment only after `MIN_CONTEXT_SECONDS = 15`.** A
+   five-second glance stays attributed to the surface it interrupted. Without
+   the dwell rule one hour of browsing would upload a hundred two-second rows.
+5. **`get_input_events_with_remote_details` grew its context as the *eighth*
+   element**, not inserted in the middle, so every existing unpacker keeps
+   working.
+
+### What this is not
+
+- Not a new privacy posture: still no URL, no page body, no native window title,
+  no keystroke. The label is the same 80-character page title the tray already
+  shows, and it is empty when the employee turns tab context off.
+- Not a session upload. Meetings still never go to `client-sessions`; they reach
+  the Server as Segment time with `isMeeting: true`.
+- Not a Server change made here. The contract, the columns, the dashboard fields
+  and the acceptance tests live in `docs/SERVER_CHANGES_ACTIVITY_CONTEXT.md`,
+  which is the document to hand to the Server team.
+
+### Consequences
+
+- Until the Server ships the flag, the wire is unchanged — verified by a test
+  that asserts the old five-field payload byte for byte.
+- Once it ships, the Server sees 100–300 Segments per heavy browser day instead
+  of 20–60; the batching and per-item acknowledgement are unchanged.
+- `tests/test_activity_context_upload.py` (9) and four cases in
+  `tests/test_remote_segments.py` pin the payload shape, the capability gate, the
+  dwell rule and the lenient settings parse. Full suite: **827 passed**.
+
+## 54. Reading a window title may never block, and the UI may never wait on the bus (2026-12-07)
+
+### Observation
+
+`run_dev.bat` reached "You are now working: Remote" and then Windows declared
+*Python is not responding*. A thread dump taken 35 s into the frozen run showed a
+perfect cycle:
+
+- the tracker command bus was inside `GetWindowTextW` (`tracker.py`);
+- the Tk UI thread was inside `future.result()` in `CommandBus.invoke`, called
+  from `_build_menu` → `current_app_label` → `get_current_active_window_info`.
+
+`GetWindowTextW` sends `WM_GETTEXT` and waits for the *target window's thread*.
+The foreground window at that moment was the Remote Active banner — our own Tk
+window — whose thread was waiting for the very command that was asking for its
+title. Same-process sends get no hung-window timeout, so the wait never ended.
+Because the bus has one owner thread, every other caller queued behind it:
+`_apply_server_settings` (SignalR), the eligibility watcher, the today-total
+sync, and the UI. One title read stopped the application.
+
+### Decision
+
+1. **`SendMessageTimeoutW`, not `GetWindowTextW`.** `WM_GETTEXT` is requested with
+   `SMTO_ABORTIFHUNG | SMTO_BLOCK` and a 100 ms budget, so the worst case is a
+   missing title, never a blocked bus.
+2. **Windows of our own process are skipped outright** (`is_own_process_window`).
+   Their title is never the answer to "what is the employee working in", and
+   messaging them is the one case that can deadlock for good.
+3. **The tray menu reads a cached label.** `cached_app_label` returns the
+   snapshot the tick already took; `current_app_label` (a bus command) stays for
+   owner/worker threads. A menu rebuild on the Tk UI thread must not be able to
+   wait on the single-writer bus at all.
+
+### What this is not
+
+- Not a privacy change: the same window text is read, under the same two
+  switches, and our own windows now contribute nothing.
+- Not a bus redesign. The single owner thread stays; it simply cannot be parked
+  on a Win32 send any more.
+
+### Consequences
+
+- The "Current app" menu line is at most one tick (~5 s) old instead of live.
+  It refreshes on input, which is the only time it can change meaningfully.
+- `tests/test_foreground_title_safety.py` (5) pins the own-process guard, the
+  timeout budget and the cached label. Full suite: **836 passed**.

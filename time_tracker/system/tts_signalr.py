@@ -20,12 +20,14 @@ from time_tracker.system.tts_api import (
     TrackerOvertimeDecision,
     TrackerReauthenticationRequired,
     TrackerServerSettings,
+    TrackerSessionClosed,
     TrackerWorkSession,
     local_time_zone_id,
     parse_hello,
     parse_day_final,
     parse_overtime_decision,
     parse_session,
+    parse_session_closed,
     parse_settings,
 )
 
@@ -37,6 +39,7 @@ SETTINGS_CHANGED = "SettingsChanged"
 RELOGIN_REQUIRED = "ReloginRequired"
 DAY_FINAL = "DayFinal"
 OVERTIME_REQUEST_CHANGED = "OvertimeRequestChanged"
+SESSION_CLOSED = "SessionClosed"
 RECONNECT_DELAYS_SECONDS = (1, 3, 5, 10, 15)
 HELLO_TIMEOUT_SECONDS = 15
 STABLE_CONNECTION_SECONDS = 60
@@ -72,6 +75,7 @@ class TrackerSignalRClient:
         on_status_changed: Callable[[str], None],
         on_day_final: Callable[[dict[str, Any]], None] | None = None,
         on_overtime_request_changed: Callable[[TrackerOvertimeDecision], None] | None = None,
+        on_session_closed: Callable[[TrackerSessionClosed], None] | None = None,
         connection_factory: ConnectionFactory | None = None,
         hello_timeout: int = HELLO_TIMEOUT_SECONDS,
         reconnect_delays: tuple[int, ...] = RECONNECT_DELAYS_SECONDS,
@@ -84,6 +88,7 @@ class TrackerSignalRClient:
         self._on_status_changed = on_status_changed
         self._on_day_final = on_day_final
         self._on_overtime_request_changed = on_overtime_request_changed
+        self._on_session_closed = on_session_closed
         self._connection_factory = connection_factory or self._build_connection
         self._hello_timeout = hello_timeout
         self._reconnect_delays = reconnect_delays
@@ -196,6 +201,27 @@ class TrackerSignalRClient:
             handler(decision)
         except Exception:
             logger.exception("Could not apply a TTS OvertimeRequestChanged update.")
+
+    def handle_session_closed(self, arguments: Any) -> None:
+        """Validate and forward *why* a remote session ended (information only).
+
+        ``SessionChanged`` (null) already stops recording; this event is the
+        only place the Server says who ended it and why, so the employee can be
+        told instead of the tray going quiet for no visible reason.
+        """
+        try:
+            value = _single_argument(arguments, SESSION_CLOSED)
+            closed = parse_session_closed(value)
+        except TrackerApiError as exc:
+            logger.warning("Ignoring invalid SessionClosed payload: %s", exc.message)
+            return
+        handler = self._on_session_closed
+        if handler is None:
+            return
+        try:
+            handler(closed)
+        except Exception:
+            logger.exception("Could not apply a TTS SessionClosed update.")
 
     def handle_relogin_required(self, arguments: Any) -> None:
         try:
@@ -387,6 +413,7 @@ class TrackerSignalRClient:
         connection.on(RELOGIN_REQUIRED, self.handle_relogin_required)
         connection.on(DAY_FINAL, self.handle_day_final)
         connection.on(OVERTIME_REQUEST_CHANGED, self.handle_overtime_request_changed)
+        connection.on(SESSION_CLOSED, self.handle_session_closed)
         connection.on_close(self._closed_event.set)
         connection.on_error(self._on_hub_error)
         self._set_status("connecting")

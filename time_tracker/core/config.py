@@ -17,7 +17,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "1.5.3"
+APP_VERSION = "1.5.4"
 DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/abdelrahmanaede-eng/TimeTracker-Updates/main/version.json"
 
 #: Levels accepted by ``logging_setup`` / ``log_level`` in config.json.
@@ -46,6 +46,16 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "stretch_reminder_minutes": 120,
     "enable_auto_weekly_backup": True,
     "enable_app_tracking": True,
+    #: Keep a short local label for the foreground browser tab (``chrome.exe ·
+    #: YouTube``). Local only: it is never uploaded, and no URL is ever read.
+    "enable_window_context": True,
+    #: Recognise a real meeting (native client or browser tab) and record it as
+    #: a meeting session. Local only: the Server never receives these sessions.
+    "meeting_auto_detect": True,
+    #: How long a meeting must stay on screen before it is recorded.
+    "meeting_min_seconds": 60,
+    #: How long the meeting may be off screen before it is closed (alt-tab grace).
+    "meeting_end_grace_seconds": 120,
     "enable_retention_cleanup": True,
     "retention_days": 90,
     "active_check_enabled": True,
@@ -126,6 +136,11 @@ def get_missing_clockin_signal_path() -> Path:
     return get_app_dir() / "last_missing_clockin_signal.json"
 
 
+def get_missing_clockin_dismissed_path() -> Path:
+    """Path to missing_clockin_dismissed.json — hidden banner, still recording."""
+    return get_app_dir() / "missing_clockin_dismissed.json"
+
+
 def resolve_writable_dir(candidates: list[Path], fallback: Path) -> Path:
     """Return the first writable directory among ``candidates``.
 
@@ -155,6 +170,15 @@ class Config:
     stretch_reminder_minutes: int = 120
     enable_auto_weekly_backup: bool = True
     enable_app_tracking: bool = True
+    #: Record a short local label for the foreground browser tab. Local only —
+    #: the label is never part of an upload and no URL is ever read.
+    enable_window_context: bool = True
+    #: Detect a meeting (native client or browser tab) and record it locally.
+    meeting_auto_detect: bool = True
+    #: Seconds a meeting must stay on screen before it is recorded.
+    meeting_min_seconds: int = 60
+    #: Seconds the meeting may be off screen before it is closed.
+    meeting_end_grace_seconds: int = 120
     enable_retention_cleanup: bool = True
     retention_days: int = 90
     active_check_enabled: bool = True
@@ -251,6 +275,12 @@ def load_config(path: Path | None = None) -> Config:
             stretch_reminder_minutes=int(merged.get("stretch_reminder_minutes", 120)),
             enable_auto_weekly_backup=bool(merged.get("enable_auto_weekly_backup", True)),
             enable_app_tracking=bool(merged.get("enable_app_tracking", True)),
+            # Absent key means "on": a build that has never asked must behave
+            # like the owner's build. A stored ``false`` is the explicit opt-out.
+            enable_window_context=bool(merged.get("enable_window_context", True)),
+            meeting_auto_detect=bool(merged.get("meeting_auto_detect", True)),
+            meeting_min_seconds=max(10, min(1800, int(merged.get("meeting_min_seconds", 60)))),
+            meeting_end_grace_seconds=max(0, min(900, int(merged.get("meeting_end_grace_seconds", 120)))),
             enable_retention_cleanup=bool(merged.get("enable_retention_cleanup", True)),
             retention_days=max(0, int(merged.get("retention_days", 90))),
             active_check_enabled=bool(merged.get("active_check_enabled", True)),

@@ -129,6 +129,98 @@ class TestOptOut:
         ) == MCState.MISSING_CLOCKIN_OPTED_OUT
 
 
+class TestDismiss:
+    """The ✕ button hides the prompt without declining to record."""
+
+    def test_dismiss_hides_banner_for_the_shift(self, sm: MissingClockinStateMachine) -> None:
+        sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        )
+        sm.set_dismissed("s1")
+        assert sm.state == MCState.MISSING_CLOCKIN_DISMISSED
+        # The next poll must not bring the banner back.
+        assert sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.MISSING_CLOCKIN_DISMISSED
+
+    def test_dismiss_saved_to_disk(self, sm: MissingClockinStateMachine) -> None:
+        sm.set_dismissed("s1")
+        assert sm._dismiss_path.exists()
+        data = json.loads(sm._dismiss_path.read_text(encoding="utf-8"))
+        assert data["shiftId"] == "s1"
+        assert data["dismissedAtUtc"]
+
+    def test_dismiss_survives_restart(self, tmp_path: Path) -> None:
+        path = tmp_path / "opt.json"
+        MissingClockinStateMachine(path, tmp_path / "sig.json").set_dismissed("s1")
+        restarted = MissingClockinStateMachine(path, tmp_path / "sig.json")
+        assert restarted.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.MISSING_CLOCKIN_DISMISSED
+
+    def test_clock_in_clears_dismissal(self, sm: MissingClockinStateMachine) -> None:
+        # "Not now" must not outlive the clock-in it was waiting for.
+        sm.set_dismissed("s1")
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            tracker_allowed=True,
+            shift_id="s1",
+            attendance_id="att-1",
+            project_name="P",
+        ) == MCState.REMOTE_ACTIVE
+        assert not sm._dismiss_path.exists()
+        assert sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.MISSING_CLOCKIN_PROMPTED
+
+    def test_shift_end_clears_dismissal(self, sm: MissingClockinStateMachine) -> None:
+        sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        )
+        sm.set_dismissed("s1")
+        assert sm.evaluate(
+            shift_active=False, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.SHIFT_ENDED
+        assert not sm._dismiss_path.exists()
+
+    def test_opt_out_supersedes_dismissal(self, sm: MissingClockinStateMachine) -> None:
+        sm.set_dismissed("s1")
+        sm.set_opted_out("s1")
+        assert sm.state == MCState.MISSING_CLOCKIN_OPTED_OUT
+        assert not sm._dismiss_path.exists()
+
+    def test_reopen_restores_prompted(self, sm: MissingClockinStateMachine) -> None:
+        # The tray menu must always be able to bring the flow back.
+        sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        )
+        sm.set_dismissed("s1")
+        sm.reopen("s1")
+        assert sm.state == MCState.MISSING_CLOCKIN_PROMPTED
+        assert not sm._dismiss_path.exists()
+
+    def test_reopen_undoes_opt_out(self, sm: MissingClockinStateMachine) -> None:
+        sm.set_opted_out("s1")
+        sm.reopen("s1")
+        assert sm.state == MCState.MISSING_CLOCKIN_PROMPTED
+        assert not sm._opt_out_path.exists()
+        assert sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.MISSING_CLOCKIN_PROMPTED
+
+    def test_unknown_shift_record_keeps_banner_hidden(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        # The snapshot may carry no shift key when the employee dismisses; the
+        # prompt must not reappear on the next poll just because the key is now
+        # available.
+        sm.set_dismissed("unknown")
+        assert sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.MISSING_CLOCKIN_DISMISSED
+
+
 class TestSignalIdempotency:
     def test_signal_not_sent_twice(self, sm: MissingClockinStateMachine) -> None:
         assert not sm.signal_already_sent("2026-11-30")
@@ -189,3 +281,163 @@ class TestRetryPending:
             (MCState.IDLE, MCState.MISSING_CLOCKIN_PROMPTED),
             (MCState.MISSING_CLOCKIN_PROMPTED, MCState.MISSING_CLOCKIN_OPTED_OUT),
         ]
+
+
+class TestAutomaticClose:
+    """A close the employee did not ask for must not silence the prompt.
+
+    FR-08: the away guard closes an attendance after five minutes without
+    input, and the Server closes one when the machine disappears. Either way the
+    shift is still running with no attendance — the exact state the banner
+    exists for. Only an employee clock-out (or the Server's end-of-day close)
+    ends the flow.
+    """
+
+    def test_employee_clock_out_stays_silent(self, sm: MissingClockinStateMachine) -> None:
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="employeeClockOut",
+            closed_attendance_id="900",
+        ) == MCState.CLOCKED_OUT
+
+    @pytest.mark.parametrize("reason", ["autoClockOut", "auto_clock_out", "AUTO-CLOCK-OUT"])
+    def test_server_auto_close_asks_again(
+        self, sm: MissingClockinStateMachine, reason: str
+    ) -> None:
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason=reason,
+            closed_attendance_id="900",
+        ) == MCState.MISSING_CLOCKIN_PROMPTED
+
+    def test_day_final_close_stays_silent(self, sm: MissingClockinStateMachine) -> None:
+        # ``missedClockOut`` is the end-of-day close: the day is over, so
+        # asking for a clock-in would be wrong.
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="missedClockOut",
+            closed_attendance_id="900",
+        ) == MCState.CLOCKED_OUT
+
+    def test_desktop_auto_close_is_remembered_without_a_reason(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        # The Desktop calls the same clock-out endpoint as the phone, so the
+        # Server may label it as an employee clock-out. The local record keeps
+        # the distinction.
+        sm.mark_auto_closed("900")
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason=None,
+            closed_attendance_id="900",
+        ) == MCState.MISSING_CLOCKIN_PROMPTED
+        assert (sm._auto_close_path).exists()
+
+    def test_auto_close_record_does_not_leak_to_another_attendance(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        sm.mark_auto_closed("900")
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="employeeClockOut",
+            closed_attendance_id="901",
+        ) == MCState.CLOCKED_OUT
+
+    def test_auto_close_marks_the_transition_context(
+        self, tmp_path: Path
+    ) -> None:
+        contexts: list[dict] = []
+        sm = MissingClockinStateMachine(
+            tmp_path / "opt.json",
+            tmp_path / "sig.json",
+            on_state_changed=lambda _old, _new, ctx: contexts.append(ctx),
+        )
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="autoClockOut",
+            closed_attendance_id="900",
+        )
+        assert contexts[-1]["auto_closed"] is True
+
+    def test_a_new_clock_in_clears_the_auto_close_record(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        sm.mark_auto_closed("900")
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            attendance_id="901",
+            project_name="Project A",
+        )
+        assert sm._auto_closed is None
+        assert not sm._auto_close_path.exists()
+
+    def test_shift_end_clears_the_auto_close_record(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="autoClockOut",
+            closed_attendance_id="900",
+        )
+        sm.mark_auto_closed("900")
+        assert sm.evaluate(
+            shift_active=False,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+        ) == MCState.SHIFT_ENDED
+        assert sm._auto_closed is None
+
+    def test_a_dismissal_still_hides_the_prompt_after_an_auto_close(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="autoClockOut",
+            closed_attendance_id="900",
+        )
+        sm.set_dismissed("2026-12-07")
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="autoClockOut",
+            closed_attendance_id="900",
+        ) == MCState.MISSING_CLOCKIN_DISMISSED

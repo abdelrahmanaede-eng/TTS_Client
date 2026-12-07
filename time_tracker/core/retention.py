@@ -80,16 +80,25 @@ def day_inputs(
     config: Config,
     d: date,
     presence_check_seconds: int | None = None,
-) -> tuple[list[int], list[Interval], list[tuple[int, str, str, int | None]]]:
+    *,
+    with_context: bool = False,
+) -> tuple[list[int], list[Interval], list[Sequence[Any]]]:
     """Return ``(events, confirm_credit_intervals, records)`` for a single day.
 
     ``presence_check_seconds`` overrides the locally configured presence-check
     interval with the Server-owned policy (``presenceCheckMinutes``), which is
     what the Server caps confirmation credits at. Leaving it ``None`` keeps the
     local configuration.
+
+    ``with_context`` asks for records that also carry the local browser-tab /
+    meeting label (a sixth element). Only the application breakdown needs it;
+    every metric below reads the timestamp and source only.
     """
     day_start_ts, day_end_ts = get_day_boundaries(d)
-    records = db.get_input_events_with_details(day_start_ts, day_end_ts)
+    if with_context:
+        records: list[Sequence[Any]] = db.get_input_events_with_context(day_start_ts, day_end_ts)
+    else:
+        records = db.get_input_events_with_details(day_start_ts, day_end_ts)
     events = [rec[0] for rec in records]
     interval_sec = (
         active_check_interval_seconds(config)
@@ -230,7 +239,7 @@ def get_day_app_usage(
     if summary is not None and not ignore_summary and not day_has_raw_data(db, d):
         return app_usage_from_summary(summary)
 
-    _events, _credits, records = day_inputs(db, config, d, presence_check_seconds)
+    _events, _credits, records = day_inputs(db, config, d, presence_check_seconds, with_context=True)
     return calculate_app_usage(
         records,
         grace_seconds=config.grace_period_seconds,
@@ -531,7 +540,7 @@ def period_totals(
     start_ts = get_day_boundaries(start)[0]
     end_ts = get_day_boundaries(end)[1]
     summaries = {row["date"]: row for row in db.get_daily_summaries(start, end)}
-    records = db.get_input_events_with_details(start_ts, end_ts)
+    records = db.get_input_events_with_context(start_ts, end_ts)
     sessions = db.get_sessions_between(start_ts, end_ts)
     interval_sec = active_check_interval_seconds(config)
     credits = presence_credit_intervals(records, interval_sec)
@@ -588,7 +597,7 @@ def period_totals(
             totals.days_with_data += 1
 
         for item in app_items:
-            totals.app_secs[item.app_name] = totals.app_secs.get(item.app_name, 0) + item.active_seconds
+            totals.app_secs[item.label] = totals.app_secs.get(item.label, 0) + item.active_seconds
 
     return totals
 

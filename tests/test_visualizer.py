@@ -10,6 +10,7 @@ import urllib.request
 from datetime import date, datetime, time
 from pathlib import Path
 from typing import Any
+from zoneinfo import ZoneInfo
 
 from time_tracker.core.config import Config
 from time_tracker.core.database import Database
@@ -584,6 +585,45 @@ class TestArabicDurationBidi(unittest.TestCase):
         start = self.template.index("function fmtDur(value)")
         body = self.template[start:start + 900]
         self.assertNotIn("return '0h 00m';", body)
+
+
+class TestServerDayBoundary(unittest.TestCase):
+    """The Server's zone defines "today", not the device clock."""
+
+    ZONE = "Pacific/Kiritimati"  # UTC+14, far enough to expose a device-zone bug
+
+    def _service(self) -> tuple[DashboardDataService, _MockDashboardApi]:
+        payload = _sample_server_payload(date(2026, 11, 28))
+        payload["time_zone_id"] = self.ZONE
+        api = _MockDashboardApi([payload])
+        return DashboardDataService(api), api
+
+    def test_today_follows_the_server_zone(self):
+        service, _api = self._service()
+        service.get_dashboard_data(target_date=date(2026, 11, 28))
+        expected = datetime.now(ZoneInfo(self.ZONE)).date()
+        self.assertEqual(service.today(), expected)
+
+    def test_no_date_asks_for_the_server_day(self):
+        service, api = self._service()
+        service.get_dashboard_data(target_date=date(2026, 11, 28))
+        api.calls.clear()
+        service.get_dashboard_data()
+        expected = datetime.now(ZoneInfo(self.ZONE)).date()
+        self.assertEqual(api.calls[0][0], expected)
+
+    def test_unusable_server_zone_falls_back_to_the_device_date(self):
+        payload = _sample_server_payload(date(2026, 11, 28))
+        payload["time_zone_id"] = "Egypt Standard Time"  # Windows id, not IANA
+        service = DashboardDataService(_MockDashboardApi([payload]))
+        service.get_dashboard_data(target_date=date(2026, 11, 28))
+        self.assertEqual(service.today(), date.today())
+
+    def test_switching_account_forgets_the_learned_zone(self):
+        service, _api = self._service()
+        service.get_dashboard_data(target_date=date(2026, 11, 28))
+        service.api_client = _MockApiClientWithSession([], "t2", "b@example.com")
+        self.assertEqual(service.today(), date.today())
 
 
 if __name__ == "__main__":

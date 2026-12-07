@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import tempfile
+import threading
 import unittest
 import json
 import urllib.error
@@ -252,6 +253,75 @@ class TestOfficialDashboardRoute(unittest.TestCase):
                 self.assertFalse(body["success"])
                 self.assertEqual(body["error"], "official_dashboard_unavailable")
             finally:
+                srv.shutdown()
+
+
+class TestDashboardConcurrency(unittest.TestCase):
+    """A slow Server call must not make the rest of the dashboard look dead."""
+
+    def test_ping_answers_while_a_slow_official_call_is_in_flight(self) -> None:
+        entered = threading.Event()
+        release = threading.Event()
+
+        class SlowApi:
+            def get_tracker_employee_dashboard(self, from_date: date, to_date: date):
+                if not entered.is_set():
+                    entered.set()
+                    # Block the handler thread until the test says otherwise.
+                    release.wait(timeout=10)
+                return type("Dashboard", (), {"payload": {
+                    "employeeId": "employee-1",
+                    "from": from_date.isoformat(),
+                    "to": to_date.isoformat(),
+                    "kpis": {},
+                    "days": [],
+                    "projects": [],
+                    "apps": [],
+                }})()
+
+            def get_tracker_timeline(self, work_date: date):
+                return type("Timeline", (), {
+                    "payload": {"employeeId": "employee-1", "date": work_date.isoformat()},
+                    "is_final": False,
+                    "final_at_utc": None,
+                    "result_version": 1,
+                    "segments": (),
+                })()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = DashboardServer(Database(Path(tmp) / "srv.db"), Config(), port=0, api_client=SlowApi())
+            try:
+                slow_result: dict[str, object] = {}
+
+                def call_official() -> None:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{srv.port}/api/official?date=2026-11-09",
+                        headers={"Authorization": f"Bearer {srv.token}"},
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=10) as resp:
+                            slow_result["status"] = resp.status
+                    except Exception as exc:  # pragma: no cover - surfaced below
+                        slow_result["error"] = exc
+
+                slow_thread = threading.Thread(target=call_official, daemon=True)
+                slow_thread.start()
+                self.assertTrue(entered.wait(timeout=10), "the official call never reached the API")
+
+                # While that call is blocked, an unrelated request must still be served.
+                ping_req = urllib.request.Request(
+                    f"http://127.0.0.1:{srv.port}/api/ping",
+                    headers={"Authorization": f"Bearer {srv.token}"},
+                )
+                with urllib.request.urlopen(ping_req, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    self.assertEqual(json.loads(resp.read().decode("utf-8"))["status"], "ok")
+
+                release.set()
+                slow_thread.join(timeout=10)
+                self.assertEqual(slow_result.get("status"), 200)
+            finally:
+                release.set()
                 srv.shutdown()
 
 

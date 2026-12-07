@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import logging
 import os
 import sys
@@ -21,10 +22,19 @@ from time_tracker.system.autostart import is_autostart_enabled, set_autostart
 from time_tracker.core.config import (
     APP_VERSION,
     Config,
+    get_missing_clockin_dismissed_path,
     get_missing_clockin_signal_path,
     get_opt_out_state_path,
 )
 from time_tracker.core.database import Database
+from time_tracker.core.away_clockout import (
+    AUTO_CLOCKOUT_GRACE_SECONDS,
+    AUTO_CLOCKOUT_REASON,
+    AUTO_CLOCKOUT_RETRY_SECONDS,
+    AWAY_WATCH_INTERVAL_SECONDS,
+    AwayClockOutGuard,
+    AwaySnapshot,
+)
 from time_tracker.core.missing_clockin_state import (
     MCState,
     MissingClockinStateMachine,
@@ -54,6 +64,7 @@ from time_tracker.ui.dialogs import (
 )
 from time_tracker.localization.i18n import t
 from time_tracker.system.logging_setup import (
+    create_diagnostics_bundle,
     describe_exception,
     get_log_dir,
     log_throttled,
@@ -86,6 +97,7 @@ from time_tracker.system.tts_api import (
     TrackerProjectOption,
     TrackerReauthenticationRequired,
     TrackerServerSettings,
+    TrackerSessionClosed,
     TrackerWorkSession,
 )
 from time_tracker.system.tts_signalr import TrackerSignalRClient
@@ -93,8 +105,17 @@ from time_tracker.system.tts_signalr import TrackerSignalRClient
 logger = logging.getLogger(__name__)
 
 SERVER_SESSION_FALLBACK_POLL_SECONDS = 15
-REMOTE_SYNC_INTERVAL_SECONDS = 30
+#: Outbox drain cadence. The Server has no setting for it yet (the tracker
+#: settings payload carries tracking/app/idle/presence only), so it stays a
+#: constant; 60 s keeps the upload budget comfortable while the delay an
+#: employee can notice stays short.
+REMOTE_SYNC_INTERVAL_SECONDS = 60
 ELIGIBILITY_POLL_SECONDS = 60
+
+#: ``db`` setting holding the overtime decisions already announced, so a restart
+#: does not repeat the ones Hello replays (the Server keeps them for a while).
+NOTIFIED_OVERTIME_DECISIONS_SETTING = "notified_overtime_decisions"
+NOTIFIED_OVERTIME_DECISIONS_LIMIT = 100
 HELLO_REFRESH_SECONDS = 600
 SERVER_AUTHORITY_MAX_AGE_SECONDS = 150
 #: How often the tray re-reads the Server's worked total for today. The number
@@ -297,10 +318,22 @@ class TrayApp:
             opt_out_path=get_opt_out_state_path(),
             signal_path=get_missing_clockin_signal_path(),
             on_state_changed=self._on_mc_state_changed,
+            dismiss_path=get_missing_clockin_dismissed_path(),
         )
         self._mc_banner: MissingClockinBanner | None = None
         self._mc_banner_lock = threading.Lock()
         self._mc_toast_shown_for_shift: str | None = None
+        # FR-08 (desktop side): close an attendance the employee walked away
+        # from. The guard is pure; the watch thread feeds it and this class
+        # performs the clock-out.
+        self._away_clockout_guard = AwayClockOutGuard()
+        self._away_watch_stop_event = threading.Event()
+        self._away_watch_thread: threading.Thread | None = None
+        self._auto_clockout_in_progress: bool = False
+        self._auto_clockout_last_attempt: float = 0.0
+        #: Attendances already reported as "the automatic clock-out failed",
+        #: so a Server outage does not notify every retry.
+        self._auto_clockout_failure_notified: set[str] = set()
         self._outside_shift_notified: bool = False
         self._was_connected_to_server: bool = False
         self._connection_lost_notified: bool = False
@@ -308,7 +341,9 @@ class TrayApp:
         #: unreachable for `OFFLINE_CAPTURE_CUTOFF_SECONDS`.
         self._offline_capture_notified: bool = False
         self._notified_overtime_ids: set[str] = set()
-        self._notified_overtime_decisions: set[tuple[str, str]] = set()
+        self._notified_overtime_decisions: set[tuple[str, str]] = (
+            self._load_notified_overtime_decisions()
+        )
         self._remote_sync_failed: bool = False
         self._official_day_timelines: dict[str, TrackerDayTimeline] = {}
         #: Last ``(isFinal, resultVersion)`` seen per work date in ``Hello.days``,
@@ -332,6 +367,7 @@ class TrayApp:
                 on_status_changed=self._on_signalr_status_changed,
                 on_day_final=self._on_signalr_day_final,
                 on_overtime_request_changed=self._on_signalr_overtime_request_changed,
+                on_session_closed=self._on_signalr_session_closed,
             )
             if api_client is not None
             else None
@@ -495,6 +531,12 @@ class TrayApp:
         # state; weekly/monthly summaries belong to the official Server view.
         label_today = mt("menu_today_worked", worked=worked_text)
         label_top_app = mt("menu_top_app", app=self.tracker.top_app_formatted)
+        # Live foreground surface: "chrome.exe · YouTube" answers "which tab?"
+        # without opening the dashboard. Read from the tracker's cached snapshot
+        # rather than the live one: this menu is rebuilt on the Tk UI thread, and
+        # waiting on the tracker command bus from there froze the whole app when
+        # the foreground window was our own banner.
+        label_current = mt("menu_current_app", app=self.tracker.cached_app_label)
 
         # Pause/Resume exists only inside a clocked-in, recording attendance
         # session. The tracker enforces the same rules behind the menu.
@@ -509,6 +551,7 @@ class TrayApp:
         summary_submenu = Menu(
             MenuItem(label_today, None, enabled=False),
             MenuItem(label_top_app, None, enabled=False),
+            MenuItem(label_current, None, enabled=False),
         )
 
         # Overtime is controlled exclusively by the Server: an active
@@ -525,9 +568,31 @@ class TrayApp:
                 enabled=lambda item: self.api_client is not None and self.auth_session is not None,
             )
 
+        # A running shift without a Clock-in is the only state where the prompt
+        # applies. The entry is the way back after "hide" (✕) or after
+        # "I don't want to record work", so the employee is never left without
+        # a control to re-enter the flow.
+        clockin_items: list[MenuItem] = []
+        if self._mc_state_machine.state in (
+            MCState.MISSING_CLOCKIN_PROMPTED,
+            MCState.MISSING_CLOCKIN_RETRY_PENDING,
+            MCState.MISSING_CLOCKIN_DISMISSED,
+            MCState.MISSING_CLOCKIN_OPTED_OUT,
+        ):
+            clockin_items = [
+                MenuItem(
+                    mt("action_clockin_check", lang),
+                    lambda icon, item: threading.Thread(
+                        target=self._handle_mc_reopen, daemon=True
+                    ).start(),
+                ),
+                Menu.SEPARATOR,
+            ]
+
         menu_items = [
             MenuItem(mt("erp_status_menu", lang), self._build_server_submenu(mt)),
             Menu.SEPARATOR,
+            *clockin_items,
             # 1. Progress summaries (single submenu)
             MenuItem(mt("menu_summary_group", lang), summary_submenu),
             # Separator
@@ -615,6 +680,13 @@ class TrayApp:
         """Apply server-owned tracking, app-tracking, and idle threshold policies."""
         self.tracker.set_server_tracking_enabled(bool(settings and settings.tracking_enabled))
         self.tracker.set_server_app_tracking_enabled(bool(settings and settings.app_tracking))
+        # The Server announces whether it understands the optional Segment
+        # ``context`` / ``isMeeting`` fields. Until it does, Segments are neither
+        # split by tab nor labelled with one — an older Server must never receive
+        # a payload it cannot explain.
+        self._remote_collector.include_context = bool(
+            getattr(settings, "activity_context_enabled", False)
+        )
         # The Server owns the presence ceiling; 0 means "not configured" and
         # falls back to the 3-minute default (the local switch turns it off).
         self.tracker.set_server_presence_check_minutes(
@@ -639,6 +711,8 @@ class TrayApp:
         self._apply_server_settings(snapshot.settings)
         self._sync_remote_work_snapshot(snapshot.session, "hello")
         self._report_closed_session_from_hello(snapshot.session, had_active_session)
+        self._report_last_closed_session_from_hello(snapshot, had_active_session)
+        self._announce_overtime_decisions(snapshot.recent_overtime_decisions)
         self._apply_hello_days(snapshot.days)
         self._on_server_state_change()
 
@@ -675,6 +749,53 @@ class TrayApp:
             close_reason,
         )
         self._on_notification(message, title)
+
+    def _report_last_closed_session_from_hello(
+        self,
+        snapshot: TrackerHelloData,
+        had_active_session: bool,
+    ) -> None:
+        """Use ``Hello.lastClosedSession`` when the session itself is already gone.
+
+        The Server keeps the last closed session for 24 hours. Announcing it on
+        every start would nag the employee for a day, so it only speaks when
+        this machine was recording that session and nobody announced it yet.
+        """
+        closed = getattr(snapshot, "last_closed_session", None)
+        if closed is None:
+            return
+        current = snapshot.session
+        if current is not None and getattr(current, "is_open", False):
+            return
+        attendance_id = str(getattr(closed, "attendance_id", "") or "").strip()
+        if not attendance_id:
+            return
+        with self._server_state_lock:
+            if attendance_id in self._clockout_notifications_seen:
+                return
+            self._clockout_notifications_seen.add(attendance_id)
+        if not had_active_session:
+            return
+        message, title = self._clockout_notification(getattr(closed, "close_reason", None))
+        logger.info(
+            "Hello reported the last closed remote session %s (reason=%s).",
+            attendance_id,
+            getattr(closed, "close_reason", None) or "unknown",
+        )
+        self._on_notification(message, title)
+
+    def _announce_overtime_decisions(
+        self,
+        decisions: tuple[TrackerOvertimeDecision, ...],
+    ) -> None:
+        """Announce decisions made while the Desktop was closed (Hello replay).
+
+        ``_on_signalr_overtime_request_changed`` already dedupes (and now
+        persists) the keys, so a decision is announced exactly once across
+        restarts and hub reconnects.
+        """
+        for decision in decisions or ():
+            self._on_signalr_overtime_request_changed(decision)
 
     def _apply_hello_days(self, days: Any) -> None:
         """Refresh the official timeline of a finished day that changed.
@@ -844,16 +965,64 @@ class TrayApp:
         self._on_notification(message, title)
 
     def _clockout_notification(self, close_reason: str | None) -> tuple[str, str]:
-        """FR-17.5: an automatic close gets its own wording, not the mobile one."""
+        """FR-17.5: an automatic close gets its own wording, not the mobile one.
+
+        ``closeReason`` also says *who* ended the session (2026-12-02 contract),
+        so a project switch and an admin override are no longer reported as a
+        mobile clock-out the employee never made.
+        """
+        lang = self.config.language
+        normalized = "".join(ch for ch in str(close_reason or "").lower() if ch.isalnum())
+        if normalized == "projectswitch":
+            return (
+                t("notif_session_closed_project_switch", lang),
+                t("notif_session_closed_title", lang),
+            )
+        if normalized == "adminoverride":
+            return (
+                t("notif_session_closed_admin", lang),
+                t("notif_session_closed_title", lang),
+            )
+        if normalized == "missedclockout":
+            # The Server's day-final close, not a lost connection.
+            return (
+                t("notif_session_closed_missed", lang),
+                t("notif_session_closed_title", lang),
+            )
         if _is_auto_clockout(close_reason):
             return (
-                t("notif_auto_clockout", self.config.language),
-                t("notif_auto_clockout_title", self.config.language),
+                t("notif_auto_clockout", lang),
+                t("notif_auto_clockout_title", lang),
             )
         return (
-            t("notif_remote_clockout", self.config.language),
-            t("notif_remote_clockout_title", self.config.language),
+            t("notif_remote_clockout", lang),
+            t("notif_remote_clockout_title", lang),
         )
+
+    def _on_signalr_session_closed(self, closed: TrackerSessionClosed) -> None:
+        """Say why recording stopped, the moment the Server says it (P2-1).
+
+        ``SessionChanged`` (null) is what stops the tracker; this event carries
+        the reason. It arrives right after ``SessionChanged``, so the two paths
+        share ``_clockout_notifications_seen`` and only the first one speaks.
+        """
+        attendance_id = str(closed.attendance_id or "").strip()
+        if not attendance_id:
+            return
+        with self._server_state_lock:
+            already_announced = attendance_id in self._clockout_notifications_seen
+            if not already_announced:
+                self._clockout_notifications_seen.add(attendance_id)
+        logger.info(
+            "Server closed remote session %s (reason=%s, source=%s).",
+            attendance_id,
+            closed.close_reason or "unknown",
+            closed.close_source or "unknown",
+        )
+        if already_announced:
+            return
+        message, title = self._clockout_notification(closed.close_reason)
+        self._on_notification(message, title)
 
     def _sync_remote_work_snapshot(
         self,
@@ -977,11 +1146,40 @@ class TrayApp:
             if key in self._notified_overtime_decisions:
                 return
             self._notified_overtime_decisions.add(key)
+        self._persist_notified_overtime_decisions()
         language = self.config.language
         self._on_notification(
             t(message_key, language, request_id=decision.request_id),
             t(title_key, language),
         )
+
+    def _load_notified_overtime_decisions(self) -> set[tuple[str, str]]:
+        """Read the decisions already announced on this machine.
+
+        Without it, ``Hello.recentOvertimeDecisions`` would re-announce an old
+        approval or rejection on every start, because the in-memory set dies
+        with the process.
+        """
+        try:
+            raw = self.db.get_setting(NOTIFIED_OVERTIME_DECISIONS_SETTING)
+            payload = json.loads(raw) if raw else []
+        except Exception:
+            logger.debug("Could not read the announced overtime decisions.", exc_info=True)
+            return set()
+        decisions: set[tuple[str, str]] = set()
+        if isinstance(payload, list):
+            for item in payload:
+                if isinstance(item, list) and len(item) == 2:
+                    decisions.add((str(item[0]), str(item[1])))
+        return decisions
+
+    def _persist_notified_overtime_decisions(self) -> None:
+        with self._server_state_lock:
+            keys = list(self._notified_overtime_decisions)[-NOTIFIED_OVERTIME_DECISIONS_LIMIT:]
+        try:
+            self.db.set_setting(NOTIFIED_OVERTIME_DECISIONS_SETTING, json.dumps(keys))
+        except Exception:
+            logger.debug("Could not persist the announced overtime decisions.", exc_info=True)
 
     def _refresh_finalized_day(self, payload: dict[str, Any]) -> bool:
         api_client = self.api_client
@@ -1101,15 +1299,23 @@ class TrayApp:
             dispatch_to_ui(self._close_mc_banner)
 
         if new_state == MCState.MISSING_CLOCKIN_PROMPTED:
+            auto_closed = bool(context.get("auto_closed"))
             if self._mc_toast_shown_for_shift != shift_id:
                 self._mc_toast_shown_for_shift = shift_id
-                self._on_notification(
-                    t("notif_missing_clockin", lang),
-                    t("notif_missing_clockin_title", lang),
-                )
+                # An automatic close already told the employee what happened,
+                # and "you opened TTS without clocking in" would describe it
+                # wrongly. The banner is still raised below.
+                if not auto_closed:
+                    self._on_notification(
+                        t("notif_missing_clockin", lang),
+                        t("notif_missing_clockin_title", lang),
+                    )
             dispatch_to_ui(
-                lambda: self._show_missing_clockin_banner(lang, project_name)
+                lambda: self._show_missing_clockin_banner(
+                    lang, project_name, auto_closed=auto_closed
+                )
             )
+            dispatch_to_ui(self._refresh_server_menu)
             if shift_id and not self._mc_state_machine.signal_already_sent(shift_id):
                 threading.Thread(
                     target=self._send_missing_clockin_signal,
@@ -1119,6 +1325,13 @@ class TrayApp:
                 ).start()
         elif new_state == MCState.MISSING_CLOCKIN_OPTED_OUT:
             dispatch_to_ui(self._close_mc_banner)
+            dispatch_to_ui(self._refresh_server_menu)
+        elif new_state == MCState.MISSING_CLOCKIN_DISMISSED:
+            # The employee closed the banner (break, meeting, lunch). Nothing
+            # records without a Clock-in, so there is nothing to stop — the
+            # prompt simply stays out of the way until they ask for it again.
+            dispatch_to_ui(self._close_mc_banner)
+            dispatch_to_ui(self._refresh_server_menu)
         elif new_state == MCState.REMOTE_ACTIVE:
             project_label = project_name or t("menu_project_none", lang)
             logger.info(
@@ -1134,10 +1347,11 @@ class TrayApp:
             # unrelated session-change events and duplicate the notification.
         elif new_state in (MCState.SHIFT_ENDED, MCState.IDLE, MCState.CLOCKED_OUT):
             dispatch_to_ui(self._close_mc_banner)
+            dispatch_to_ui(self._refresh_server_menu)
             self._mc_toast_shown_for_shift = None
 
     def _show_missing_clockin_banner(
-        self, lang: str, project_name: str | None
+        self, lang: str, project_name: str | None, *, auto_closed: bool = False
     ) -> None:
         """Create (or keep) the warning banner. Runs on the UI thread."""
         with self._mc_banner_lock:
@@ -1151,8 +1365,11 @@ class TrayApp:
                     root,
                     lang=lang,
                     project_name=project_name,
+                    auto_closed=auto_closed,
+                    away_minutes=max(1, AUTO_CLOCKOUT_GRACE_SECONDS // 60),
                     on_retry=self._handle_mc_retry,
                     on_opt_out=self._handle_mc_opt_out,
+                    on_dismiss=self._handle_mc_dismiss,
                     on_hide=self._handle_mc_hide,
                 )
             except Exception as exc:
@@ -1253,9 +1470,7 @@ class TrayApp:
         lang = self.config.language
 
         def on_confirmed() -> None:
-            with self._server_state_lock:
-                snapshot = self._server_snapshot
-            shift_id = self._get_current_shift_id(snapshot) or "unknown"
+            shift_id = self._mc_current_shift_id() or "unknown"
             self._mc_state_machine.set_opted_out(shift_id)
             logger.info("MC: Opt-out confirmed for shift_id=%s", shift_id)
 
@@ -1265,6 +1480,51 @@ class TrayApp:
         show_opt_out_confirm_dialog_async(
             lang, on_confirmed=on_confirmed, on_cancelled=on_cancelled
         )
+
+    def _handle_mc_dismiss(self) -> None:
+        """Close the banner for this shift without declining to record.
+
+        The banner is topmost and borderless, so without this the only ways out
+        were "opt out of recording" (wrong for a break) or killing the app.
+        Dismissing only hides the prompt; the tray menu keeps the flow
+        reachable, and a clock-in on the phone reopens the session banner.
+        """
+        with self._mc_banner_lock:
+            self._mc_banner = None
+        # "unknown" is the key the state machine treats as "this shift, whatever
+        # its id turns out to be" — the snapshot may not be loaded yet.
+        shift_id = self._mc_current_shift_id() or "unknown"
+        self._mc_state_machine.set_dismissed(shift_id)
+        logger.info("MC: Banner dismissed by user (shift_id=%s).", shift_id)
+
+    def _mc_current_shift_id(self) -> str | None:
+        """Shift key used to scope an opt-out/dismissal to one shift."""
+        with self._server_state_lock:
+            snapshot = self._server_snapshot
+        return self._get_current_shift_id(snapshot)
+
+    def _handle_mc_reopen(self) -> None:
+        """Bring the Missing Clock-in flow back after a dismiss or opt-out."""
+        shift_id = self._mc_current_shift_id()
+        self._mc_state_machine.reopen(shift_id)
+        logger.info("MC: Flow reopened from the tray menu (shift_id=%s).", shift_id)
+
+        lang = self.config.language
+        with self._server_state_lock:
+            snapshot = self._server_snapshot
+        session = snapshot.session if snapshot is not None else None
+        project_name = getattr(session, "project_name", None) if session is not None else None
+
+        def _show_then_verify() -> None:
+            self._show_missing_clockin_banner(lang, project_name)
+            if self._mc_banner is not None:
+                self._mc_banner.show_retry_pending()
+            # Re-verify against the Server right away: if the employee already
+            # clocked in on the phone, this turns the prompt into the Remote
+            # Active banner instead of asking them to clock in again.
+            threading.Thread(target=self._handle_mc_retry, daemon=True).start()
+
+        dispatch_to_ui(_show_then_verify)
 
     def _handle_mc_hide(self) -> None:
         with self._mc_banner_lock:
@@ -1346,6 +1606,14 @@ class TrayApp:
             project_name=str(session.project_name) if session and session.project_name else None,
             project_id=str(session.project_id) if session and session.project_id else None,
             clocked_out=clocked_out,
+            # Why the attendance closed decides whether the prompt may come
+            # back: an automatic close leaves the shift running.
+            close_reason=getattr(attendance_state, "close_reason", None) if attendance_state else None,
+            closed_attendance_id=(
+                str(getattr(attendance_state, "attendance_id", "") or "") or None
+                if attendance_state is not None
+                else None
+            ),
         )
 
     def _refresh_capture_authority(self) -> bool:
@@ -1830,6 +2098,191 @@ class TrayApp:
                         self._start_server_request(load_hello=True)
             if self._eligibility_watch_stop_event.wait(ELIGIBILITY_POLL_SECONDS):
                 break
+
+    # ------------------------------------------------------------------
+    # Away clock-out (FR-08, desktop side)
+    # ------------------------------------------------------------------
+    def _start_away_watch(self) -> None:
+        with self._server_state_lock:
+            if self._away_watch_thread is not None and self._away_watch_thread.is_alive():
+                return
+            self._away_watch_stop_event.clear()
+            self._away_watch_thread = threading.Thread(
+                target=self._away_watch_worker,
+                name="AwayClockOutWatch",
+                daemon=True,
+            )
+            self._away_watch_thread.start()
+
+    def _away_watch_worker(self) -> None:
+        """Ask the guard every few seconds whether the employee is still here.
+
+        Local only: one attribute read per tick. The network call happens once,
+        when the grace period has actually passed.
+        """
+        while not self._away_watch_stop_event.wait(AWAY_WATCH_INTERVAL_SECONDS):
+            try:
+                self._evaluate_away_clockout()
+            except Exception:
+                logger.exception("Away clock-out watch failed; retrying on the next tick.")
+
+    def _active_attendance_id(self) -> str | None:
+        """The attendance the Desktop is currently recording against."""
+        with self._server_state_lock:
+            state = self._attendance_state
+            snapshot = self._server_snapshot
+        attendance_id = str(getattr(state, "attendance_id", "") or "") if state is not None else ""
+        if attendance_id and bool(getattr(state, "attendance_active", False)):
+            return attendance_id
+        session = snapshot.session if snapshot is not None else None
+        if (
+            session is not None
+            and getattr(session, "is_open", False)
+            and getattr(session, "attendance_id", None)
+        ):
+            return str(session.attendance_id)
+        return None
+
+    def _evaluate_away_clockout(self) -> None:
+        """Close the attendance once the employee has been away long enough."""
+        # Cheap gate first: outside a clock-in there is nothing to close, and
+        # the watch must not query the database every five seconds all night.
+        if not self.tracker.clocked_in:
+            self._away_clockout_guard.reset()
+            return
+
+        # A call produces no keyboard or mouse input for as long as it lasts,
+        # but the employee is at the machine. Clocking them out mid-meeting
+        # would be the worst false positive this feature can produce.
+        if self.tracker.is_meeting_active():
+            self._away_clockout_guard.note_present()
+            return
+
+        attendance_id = self._active_attendance_id()
+        snapshot = AwaySnapshot(
+            clocked_in=bool(self.tracker.clocked_in),
+            attendance_id=attendance_id,
+            idle_seconds=self.tracker.idle_seconds,
+            workstation_locked=self.tracker.workstation_locked,
+            now_wall=time.time(),
+        )
+        if not self._away_clockout_guard.observe(snapshot):
+            return
+
+        now_monotonic = time.monotonic()
+        with self._server_state_lock:
+            if self._auto_clockout_in_progress:
+                self._away_clockout_guard.allow_retry()
+                return
+            if now_monotonic - self._auto_clockout_last_attempt < AUTO_CLOCKOUT_RETRY_SECONDS:
+                # A failed attempt was made recently; wait out the backoff.
+                self._away_clockout_guard.allow_retry()
+                return
+            self._auto_clockout_last_attempt = now_monotonic
+            self._auto_clockout_in_progress = True
+
+        away_seconds = int(self._away_clockout_guard.away_seconds)
+        logger.info(
+            "AwayClockOut: closing attendance %s after %ss away.",
+            attendance_id,
+            away_seconds,
+        )
+        threading.Thread(
+            target=self._auto_clockout_worker,
+            args=(str(attendance_id), away_seconds),
+            name="AwayClockOut",
+            daemon=True,
+        ).start()
+
+    def _auto_clockout_worker(self, attendance_id: str, away_seconds: int) -> None:
+        """Flush -> clock out -> upload -> refresh. Same order as overtime."""
+        lang = self.config.language
+        api_client = self.api_client
+        try:
+            if api_client is None:
+                return
+            try:
+                numeric_attendance_id = int(attendance_id)
+            except (TypeError, ValueError):
+                logger.warning(
+                    "AwayClockOut: attendance id %r is not numeric; cannot clock out.",
+                    attendance_id,
+                )
+                return
+
+            try:
+                self._remote_collector.flush(int(time.time()), attendance_id)
+            except Exception as exc:
+                # Segments stay in the SQLite outbox; never discard them.
+                logger.warning("Could not flush segments before the auto clock-out: %s", exc)
+
+            try:
+                # ``departure="break"`` is the product's own mapping for an idle
+                # session (Phase 1: Break = Idle). It is also what keeps the
+                # Server from rejecting an early clock-out with
+                # EarlyReasonRequired — the Desktop cannot ask, the employee is
+                # not there.
+                result = api_client.clock_out_remote(
+                    numeric_attendance_id,
+                    reason=AUTO_CLOCKOUT_REASON,
+                    departure="break",
+                )
+                if not result.success:
+                    raise TrackerApiError(
+                        200,
+                        "clock_out_failed",
+                        result.message or "The server did not confirm the clock-out.",
+                    )
+            except TrackerApiError as exc:
+                logger.warning(
+                    "AwayClockOut: clock-out rejected (%s): %s", exc.code, exc.message
+                )
+                with self._server_state_lock:
+                    already_told = attendance_id in self._auto_clockout_failure_notified
+                    if not already_told:
+                        self._auto_clockout_failure_notified.add(attendance_id)
+                if not already_told:
+                    self._on_notification(
+                        t("notif_auto_clockout_failed", lang),
+                        t("notif_auto_clockout_title", lang),
+                    )
+                # Still away, still clocked in: let the backoff try again.
+                self._away_clockout_guard.allow_retry()
+                return
+            except Exception:
+                logger.exception("AwayClockOut: unexpected failure during the clock-out.")
+                self._away_clockout_guard.allow_retry()
+                return
+
+            # The Server confirmed it. Record the close as ours *before* the
+            # next /state poll, so the prompt knows this was not the employee's
+            # decision and the generic "mobile clock-out" toast stays silent.
+            self._mc_state_machine.mark_auto_closed(attendance_id)
+            with self._server_state_lock:
+                self._clockout_notifications_seen.add(attendance_id)
+                self._auto_clockout_failure_notified.discard(attendance_id)
+            logger.info(
+                "AwayClockOut: attendance %s closed after %ss away.", attendance_id, away_seconds
+            )
+            self._on_notification(
+                t("notif_auto_clockout_away", lang, minutes=max(1, away_seconds // 60)),
+                t("notif_auto_clockout_title", lang),
+            )
+
+            try:
+                if self._remote_uploader is not None:
+                    self._remote_uploader.upload_pending(force=True)
+            except Exception as exc:
+                logger.warning("Could not upload segments after the auto clock-out: %s", exc)
+
+            self._sync_remote_work_snapshot(None, "auto_clock_out")
+            # Refreshing /state feeds the state machine, which raises the
+            # "you are not clocked in" prompt for when the employee returns.
+            self._refresh_capture_authority()
+            self._on_server_state_change()
+        finally:
+            with self._server_state_lock:
+                self._auto_clockout_in_progress = False
 
     # ------------------------------------------------------------------
     # Today total (Server-backed floor)
@@ -2955,6 +3408,7 @@ class TrayApp:
 
     def _finish_quit(self) -> None:
         self._server_poll_stop_event.set()
+        self._away_watch_stop_event.set()
         self.tracker.stop()
         if self._icon:
             self._icon.stop()
@@ -3010,6 +3464,7 @@ class TrayApp:
         self._start_eligibility_watch()
         self._start_remote_sync()
         self._start_today_total_sync()
+        self._start_away_watch()
         if self.api_client is not None:
             self._start_server_request(load_hello=True)
         try:
@@ -3019,5 +3474,6 @@ class TrayApp:
             self._remote_sync_stop_event.set()
             self._eligibility_watch_stop_event.set()
             self._today_total_sync_stop_event.set()
+            self._away_watch_stop_event.set()
             if self.signalr_client is not None:
                 self.signalr_client.stop()

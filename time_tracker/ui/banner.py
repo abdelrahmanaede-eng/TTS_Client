@@ -36,14 +36,23 @@ class MissingClockinBanner:
         lang: str,
         *,
         project_name: str | None = None,
+        auto_closed: bool = False,
+        away_minutes: int = 5,
         on_retry: Callable[[], None] | None = None,
         on_opt_out: Callable[[], None] | None = None,
+        on_dismiss: Callable[[], None] | None = None,
         on_hide: Callable[[], None] | None = None,
     ) -> None:
         self._lang = lang
         self._project_name = project_name
+        #: True when the session was closed *for* the employee (idle, locked
+        #: screen, laptop closed) rather than never started. Same two buttons:
+        #: the way back is identical, only the explanation changes.
+        self._auto_closed = auto_closed
+        self._away_minutes = max(1, int(away_minutes))
         self._on_retry = on_retry
         self._on_opt_out = on_opt_out
+        self._on_dismiss = on_dismiss
         self._on_hide = on_hide
         self._retry_btn: ttk.Button | None = None
         self._status_label: tk.Label | None = None
@@ -71,6 +80,21 @@ class MissingClockinBanner:
 
         header = tk.Frame(inner, bg=BANNER_WARNING_BG)
         header.pack(fill="x")
+        # Close (✕) on the opposite corner of the reading direction. Packed
+        # first so it stays glued to its edge when the title grows.
+        close_lbl = tk.Label(
+            header,
+            text="✕",
+            font=("Segoe UI", 12, "bold"),
+            bg=BANNER_WARNING_BG,
+            fg="#9E9E9E",
+            cursor="hand2",
+            padx=4,
+        )
+        close_lbl.pack(side="left" if self._lang == "ar" else "right")
+        close_lbl.bind("<Button-1>", self._handle_dismiss)
+        close_lbl.bind("<Enter>", lambda _e: close_lbl.config(fg="#424242"))
+        close_lbl.bind("<Leave>", lambda _e: close_lbl.config(fg="#9E9E9E"))
         tk.Label(
             header,
             text="⚠️",
@@ -80,15 +104,26 @@ class MissingClockinBanner:
         ).pack(side=side)
         tk.Label(
             header,
-            text=t("banner_missing_clockin_title", self._lang),
+            text=t(
+                "banner_auto_closed_title" if self._auto_closed else "banner_missing_clockin_title",
+                self._lang,
+            ),
             font=("Segoe UI", 13, "bold"),
             bg=BANNER_WARNING_BG,
             fg=BANNER_WARNING_FG,
         ).pack(side=side, padx=(8, 0))
 
+        if self._auto_closed:
+            message = t(
+                "banner_auto_closed_message",
+                self._lang,
+                minutes=self._away_minutes,
+            )
+        else:
+            message = t("banner_missing_clockin_message", self._lang)
         tk.Label(
             inner,
-            text=t("banner_missing_clockin_message", self._lang),
+            text=message,
             font=("Segoe UI", 10),
             bg=BANNER_WARNING_BG,
             fg=BANNER_WARNING_FG,
@@ -123,12 +158,14 @@ class MissingClockinBanner:
             text=t("banner_btn_retry", self._lang),
             command=self._handle_retry,
         )
-        self._retry_btn.pack(side=side, padx=(0, 8))
+        # Both buttons share the row: packed to their natural size they overflow
+        # the 520 px banner and the longer label is clipped at its first letter.
+        self._retry_btn.pack(side=side, padx=(0, 8), expand=True, fill="x")
         ttk.Button(
             btn_frame,
             text=t("banner_btn_optout", self._lang),
             command=self._handle_opt_out,
-        ).pack(side=side)
+        ).pack(side=side, expand=True, fill="x")
 
         help_lbl = tk.Label(
             inner,
@@ -141,10 +178,23 @@ class MissingClockinBanner:
         help_lbl.pack(fill="x", pady=(6, 0))
         help_lbl.bind("<Button-1>", self._show_help)
 
+        tk.Label(
+            inner,
+            text=t("banner_dismiss_hint", self._lang),
+            font=("Segoe UI", 8),
+            bg=BANNER_WARNING_BG,
+            fg="#8D6E63",
+            wraplength=BANNER_WIDTH - 40,
+            justify=align,
+        ).pack(fill="x", pady=(4, 0))
+
         self._window = win
         self._position_window()
         win.deiconify()
         win.bind("<Tab>", lambda _event: win.focus_set())
+        # Escape is the keyboard twin of the ✕ button: on a break, the banner
+        # must never be a window the employee cannot get rid of.
+        win.bind("<Escape>", self._handle_dismiss)
         self._retry_btn.focus_set()
 
     def _position_window(self) -> None:
@@ -326,6 +376,12 @@ class MissingClockinBanner:
     def _handle_opt_out(self) -> None:
         if self._on_opt_out is not None:
             threading.Thread(target=self._on_opt_out, daemon=True).start()
+
+    def _handle_dismiss(self, _event: object = None) -> None:
+        """Hide the banner without declining to record (✕ / Escape)."""
+        self.close()
+        if self._on_dismiss is not None:
+            threading.Thread(target=self._on_dismiss, daemon=True).start()
 
     def _handle_hide(self) -> None:
         self.close()

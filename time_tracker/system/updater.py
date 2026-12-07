@@ -402,13 +402,16 @@ def check_for_update(
             _reject(f"unsafe installer name {installer_name!r}")
             return None
 
-        # If download_url was not explicitly given, try constructing from GitHub repo
+        # If download_url was not explicitly given, try constructing from GitHub repo.
+        # The tag keeps its dots (``v1.5.4``): ``safe_version_slug`` is for temp
+        # *filenames* only, and turning the dots into underscores produced a tag
+        # that does not exist (SEC-03 stays intact, the release path is fixed).
         if not download_url and "raw.githubusercontent.com" in norm_source:
             parts = norm_source.split("/")
             if len(parts) >= 5:
                 owner, repo = parts[3], parts[4]
-                slug = safe_version_slug(remote_version)
-                download_url = f"https://github.com/{owner}/{repo}/releases/download/v{slug}/{installer_name}"
+                tag = remote_version.strip().lstrip("vV")
+                download_url = f"https://github.com/{owner}/{repo}/releases/download/v{tag}/{installer_name}"
 
         if download_url and not is_https_url(download_url):
             _reject(f"download URL must be HTTPS: {download_url!r}")

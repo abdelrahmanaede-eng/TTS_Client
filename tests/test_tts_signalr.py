@@ -167,6 +167,7 @@ def test_initial_connection_uses_hub_url_bearer_and_invokes_hello(
         "ReloginRequired",
         "DayFinal",
         "OvertimeRequestChanged",
+        "SessionClosed",
     }
     method, arguments = hub.invocations[0]
     assert method == "Hello"
@@ -700,6 +701,30 @@ def test_logout_confirmation_does_not_block_tray_and_handles_both_answers(
     monkeypatch.setattr(tray, "win32_message_box", lambda *_args: 6)
     app._confirm_logout_worker()
     assert logout_calls == [True]
+
+
+def test_session_closed_handler_forwards_the_reason() -> None:
+    """The hub's SessionClosed carries *why* recording stopped (2026-12-02)."""
+    seen = []
+    client = tts_signalr.TrackerSignalRClient(
+        _ApiClient(),
+        on_hello=lambda _snapshot: None,
+        on_session_changed=lambda _session: None,
+        on_settings_changed=lambda _settings: None,
+        on_relogin_required=lambda _reason: None,
+        on_status_changed=lambda _status: None,
+        on_session_closed=seen.append,
+    )
+    client.handle_session_closed(
+        [{"attendanceId": 812, "projectName": "ERP", "closeReason": "projectSwitch"}]
+    )
+    assert [(closed.attendance_id, closed.close_reason) for closed in seen] == [
+        ("812", "projectSwitch")
+    ]
+
+    # A payload without an attendance id cannot be attributed to a session.
+    client.handle_session_closed([{"closeReason": "adminOverride"}])
+    assert len(seen) == 1
 
 
 def test_overtime_request_changed_handler_forwards_a_parsed_decision() -> None:

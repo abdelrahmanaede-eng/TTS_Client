@@ -2083,6 +2083,8 @@ def show_settings_dialog_async(
             # ── 3. Automation & reminders ─────────────────────────────
             autostart_var = tk.BooleanVar(value=config.autostart_enabled)
             app_tracking_var = tk.BooleanVar(value=getattr(config, "enable_app_tracking", True))
+            window_context_var = tk.BooleanVar(value=getattr(config, "enable_window_context", True))
+            meeting_detect_var = tk.BooleanVar(value=getattr(config, "meeting_auto_detect", True))
             stretch_remind_var = tk.BooleanVar(value=config.enable_stretch_reminder)
             auto_backup_var = tk.BooleanVar(value=config.enable_auto_weekly_backup)
             active_check_var = tk.BooleanVar(value=getattr(config, "active_check_enabled", True))
@@ -2091,6 +2093,11 @@ def show_settings_dialog_async(
             for key, var in (
                 ("feat_autostart", autostart_var),
                 ("feat_app_tracking", app_tracking_var),
+                # Both are local-only and derived from the foreground window, so
+                # they sit directly under app tracking: turning that off disables
+                # them too, and each has its own explicit switch.
+                ("feat_window_context", window_context_var),
+                ("feat_meeting_detect", meeting_detect_var),
                 ("feat_active_check", active_check_var),
                 ("feat_stretch", stretch_remind_var),
                 ("feat_auto_backup", auto_backup_var),
@@ -2435,6 +2442,10 @@ def show_settings_dialog_async(
                     stretch_reminder_minutes=config.stretch_reminder_minutes,
                     enable_auto_weekly_backup=auto_backup_var.get(),
                     enable_app_tracking=app_tracking_var.get(),
+                    enable_window_context=window_context_var.get(),
+                    meeting_auto_detect=meeting_detect_var.get(),
+                    meeting_min_seconds=getattr(config, "meeting_min_seconds", 60),
+                    meeting_end_grace_seconds=getattr(config, "meeting_end_grace_seconds", 120),
                     enable_retention_cleanup=getattr(config, "enable_retention_cleanup", True),
                     retention_days=retention_val,
                     active_check_enabled=active_check_var.get(),

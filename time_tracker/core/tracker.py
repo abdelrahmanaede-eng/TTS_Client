@@ -9,6 +9,7 @@ from __future__ import annotations
 import ctypes
 import functools
 import logging
+import os
 import sys
 import threading
 import time
@@ -24,6 +25,13 @@ from time_tracker.core.calculator import (
 from time_tracker.core.command_bus import CommandBus
 from time_tracker.core.config import APP_VERSION, Config
 from time_tracker.core.database import Database
+from time_tracker.core.meeting_detect import (
+    MeetingDetector,
+    MeetingSignal,
+    MeetingTransition,
+    context_label,
+    detect_meeting,
+)
 from time_tracker.ui.dialogs import (
     is_dialog_showing,
     show_active_check_dialog_async,
@@ -116,8 +124,16 @@ if _IS_WINDOWS:
         _user32.GetForegroundWindow.argtypes = []
         _user32.GetForegroundWindow.restype = wintypes.HWND
 
-        _user32.GetWindowTextW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
-        _user32.GetWindowTextW.restype = ctypes.c_int
+        _user32.SendMessageTimeoutW.argtypes = [
+            wintypes.HWND,
+            wintypes.UINT,
+            wintypes.WPARAM,
+            wintypes.LPARAM,
+            wintypes.UINT,
+            wintypes.UINT,
+            ctypes.POINTER(ctypes.c_ssize_t),
+        ]
+        _user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
 
         _user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
         _user32.GetWindowThreadProcessId.restype = wintypes.DWORD
@@ -153,6 +169,16 @@ if _IS_WINDOWS:
 PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
 DESKTOP_READOBJECTS = 0x0001
 
+# Window text is requested with SendMessageTimeoutW instead of GetWindowTextW:
+# GetWindowTextW sends WM_GETTEXT and waits for the target window's thread, so a
+# hung application — or one of our own UI windows whose thread is waiting for the
+# caller — would block the command bus forever and freeze the whole app.
+WM_GETTEXT = 0x000D
+SMTO_BLOCK = 0x0001
+SMTO_ABORTIFHUNG = 0x0002
+WINDOW_TITLE_MAX_CHARS = 512
+WINDOW_TITLE_TIMEOUT_MS = 100
+
 
 def get_last_input_tick() -> int | None:
     """Return GetLastInputInfo dwTime in milliseconds, or None when unavailable.
@@ -181,19 +207,50 @@ def get_system_tick_count() -> int:
         return 0
 
 
+def is_own_process_window(hwnd: int | None) -> bool:
+    """True when ``hwnd`` belongs to this very process.
+
+    Sending a message to one of our own windows would wait for a UI thread that
+    may be waiting for the caller — a guaranteed self-deadlock. Our own windows
+    are never the "what is the user working in" answer anyway.
+    """
+    if _user32 is None or not hwnd:
+        return False
+    try:
+        pid = ctypes.c_ulong(0)
+        _user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+        return bool(pid.value) and pid.value == os.getpid()
+    except Exception:
+        return False
+
+
 def get_active_window_title(hwnd: int | None = None) -> str:
-    """Return the title text of the foreground window (or given HWND)."""
+    """Return the title text of the foreground window (or given HWND).
+
+    Never blocks: the text is pulled with ``SendMessageTimeoutW`` under a short
+    budget, and windows of this process are skipped outright. A hung window must
+    cost at most ``WINDOW_TITLE_TIMEOUT_MS`` — never the whole command bus.
+    """
     if _user32 is None:
         return ""
     try:
         target_hwnd = hwnd or _user32.GetForegroundWindow()
         if not target_hwnd:
             return ""
-        buf = ctypes.create_unicode_buffer(512)
-        length = _user32.GetWindowTextW(target_hwnd, buf, 512)
-        if length > 0:
-            return buf.value
-        return ""
+        if is_own_process_window(target_hwnd):
+            return ""
+        buf = ctypes.create_unicode_buffer(WINDOW_TITLE_MAX_CHARS)
+        result = ctypes.c_ssize_t(0)
+        _user32.SendMessageTimeoutW(
+            target_hwnd,
+            WM_GETTEXT,
+            WINDOW_TITLE_MAX_CHARS,
+            ctypes.cast(buf, ctypes.c_void_p).value or 0,
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            WINDOW_TITLE_TIMEOUT_MS,
+            ctypes.byref(result),
+        )
+        return buf.value or ""
     except Exception:
         return ""
 
@@ -315,6 +372,13 @@ class ActivityTracker:
         self._get_foreground_hwnd_fn = get_foreground_hwnd_fn
         self._get_window_title_fn = get_window_title_fn or get_active_window_title
 
+        # Smart meeting detection (local only). The state machine is pure; the
+        # tracker owns the session it creates and closes.
+        self._meeting_detector = MeetingDetector(
+            min_seconds=getattr(config, "meeting_min_seconds", 60),
+            grace_seconds=getattr(config, "meeting_end_grace_seconds", 120),
+        )
+
         # Window polling caching (Proposal 1)
         self._last_hwnd: int | None = None
         self._last_app_name: str = "Unknown"
@@ -420,8 +484,39 @@ class ActivityTracker:
     def top_app_formatted(self) -> str:
         if self._today_app_usage:
             top = self._today_app_usage[0]
-            return f"{top.app_name} ({top.formatted})"
+            return f"{top.label} ({top.formatted})"
         return "None"
+
+    @property
+    def current_app_label(self) -> str:
+        """Live ``chrome.exe · YouTube`` label of the foreground window.
+
+        Runs as a command on the bus owner thread, so only call it from there
+        (or from a worker thread). The UI must use :attr:`cached_app_label`
+        instead: a menu rebuild may never wait on the bus.
+        """
+        app_name, context = self._foreground_snapshot()
+        return f"{app_name} · {context}" if context else app_name
+
+    @property
+    def cached_app_label(self) -> str:
+        """``chrome.exe · YouTube`` from the last tick — never touches the bus.
+
+        The tray rebuilds its menu on the Tk UI thread (and on the tray thread
+        that owns the popup), so it must never block on the single-writer bus:
+        one slow Win32 call on the owner thread would freeze the whole UI. The
+        tick already snapshots the foreground window whenever input arrives, so
+        this is at most one tick old and honours the same privacy switches as
+        recording.
+        """
+        if (
+            not getattr(self.config, "enable_app_tracking", True)
+            or not self._server_app_tracking_allowed
+        ):
+            return "Disabled"
+        return self._label_for(
+            self._last_app_name or "Unknown", self._last_window_title
+        )
 
     @property
     def clocked_in(self) -> bool:
@@ -476,6 +571,20 @@ class ActivityTracker:
     @property
     def has_error(self) -> bool:
         return self._has_error
+
+    @property
+    def idle_seconds(self) -> float:
+        """Seconds since the last keyboard/mouse input, as last polled.
+
+        Read-only for the away clock-out guard: the tracker owns the Win32
+        sampling, and the tray must not sample it a second time.
+        """
+        return float(self._idle_seconds)
+
+    @property
+    def workstation_locked(self) -> bool:
+        """True while the workstation is locked (Win+L, UAC, switch user)."""
+        return bool(self._workstation_locked)
 
     def _notify(self, key: str, **kwargs: Any) -> None:
         """Send a localized tray notification in the configured language."""
@@ -785,14 +894,40 @@ class ActivityTracker:
         """Raw Server value, or ``None`` when no snapshot has arrived yet."""
         return self._server_presence_check_minutes
 
-    def _effective_app_name(self) -> str:
+    def _foreground_snapshot(self) -> tuple[str, str]:
+        """Return ``(app_name, context_label)`` for the foreground window.
+
+        Both privacy switches are honoured here, so every caller (recording,
+        meeting detection, the tray label) agrees on what may be read:
+
+        * ``enable_app_tracking`` off, or the Server withholding app tracking →
+          ``("Disabled", "")`` and nothing else is queried;
+        * ``enable_window_context`` off → the executable name only.
+        """
         if (
-            getattr(self.config, "enable_app_tracking", True)
-            and self._server_app_tracking_allowed
+            not getattr(self.config, "enable_app_tracking", True)
+            or not self._server_app_tracking_allowed
         ):
-            active_app, _win_title = self.get_current_active_window_info()
-            return active_app
-        return "Disabled"
+            return "Disabled", ""
+        app_name, window_title = self.get_current_active_window_info()
+        if not getattr(self.config, "enable_window_context", True):
+            return app_name, ""
+        try:
+            return app_name, context_label(app_name, window_title)
+        except Exception as exc:  # pragma: no cover - defensive, pure function
+            logger.debug("Could not derive a foreground context: %s", exc)
+            return app_name, ""
+
+    def _label_for(self, app_name: str, window_title: str) -> str:
+        """``"chrome.exe · YouTube"`` for one snapshot, or the exe name alone."""
+        if not getattr(self.config, "enable_window_context", True):
+            return app_name
+        try:
+            context = context_label(app_name, window_title)
+        except Exception as exc:  # pragma: no cover - defensive, pure function
+            logger.debug("Could not derive a foreground context: %s", exc)
+            return app_name
+        return f"{app_name} · {context}" if context else app_name
 
     @_command
     def set_remote_work_snapshot(
@@ -837,6 +972,14 @@ class ActivityTracker:
     def set_config(self, config: Config) -> None:
         """Apply a newly saved configuration on the owner thread."""
         self.config = config
+        # The detection window is configuration, so a saved change applies at
+        # once instead of waiting for the next launch.
+        self._meeting_detector.min_seconds = max(
+            1, int(getattr(config, "meeting_min_seconds", 60))
+        )
+        self._meeting_detector.grace_seconds = max(
+            0, int(getattr(config, "meeting_end_grace_seconds", 120))
+        )
         self._refresh_metrics(force=True)
 
     def is_meeting_active(self) -> bool:
@@ -981,7 +1124,10 @@ class ActivityTracker:
             return self._last_app_name, self._last_window_title
 
         app_name = self._get_active_app_fn()
-        title = self._get_window_title_fn(hwnd) if hwnd else ""
+        # The title getter accepts ``None`` and resolves the foreground window
+        # itself, so it is always called: skipping it whenever the handle could
+        # not be read would silently drop the browser-tab / meeting context.
+        title = self._get_window_title_fn(hwnd)
         self._last_hwnd = hwnd
         self._last_app_name = app_name
         self._last_window_title = title
@@ -1119,10 +1265,11 @@ class ActivityTracker:
                 self._last_dw_time = int(dw_time)
                 event_ts = self._event_timestamp(now_ts)
                 self._last_input_ts = event_ts
-                active_app = self._effective_app_name()
+                active_app, active_context = self._foreground_snapshot()
                 self.db.record_input_event(
                     event_ts,
                     app_name=active_app,
+                    context=active_context,
                     source="input",
                     **self._remote_event_attribution(),
                 )
@@ -1138,6 +1285,9 @@ class ActivityTracker:
                 self._continuous_active_seconds = 0.0
         else:
             self._continuous_active_seconds = 0.0
+
+        # 5a. Smart meeting detection (local only — never uploaded)
+        self._evaluate_meeting_detection(now_ts)
 
         # 5b. Active Check (Cattr-style)
         self._evaluate_active_check(now_time_wall)
@@ -1189,10 +1339,11 @@ class ActivityTracker:
         """
         if not self.capture_allowed or not self._clocked_in:
             return
-        active_app = self._effective_app_name()
+        active_app, active_context = self._foreground_snapshot()
         self.db.record_input_event(
             ts,
             app_name=active_app,
+            context=active_context,
             source="confirm",
             **self._remote_event_attribution(),
         )
@@ -1217,6 +1368,102 @@ class ActivityTracker:
             logger.info("ActiveCheck: popup timed out with no response — entering idle mode.")
             self._active_check_idle_mode = True
         self._refresh_metrics(force=True)
+
+    # ---------------------------------------------------------
+    # Smart meeting detection (local only)
+    # ---------------------------------------------------------
+    def _meeting_capture_allowed(self) -> bool:
+        """Whether a meeting may be observed and recorded right now.
+
+        Mirrors the recorder's gate: no Server session, no pause, no locked
+        workstation and no open break means no meeting evidence either. Reading
+        a window title outside an authorised session would be exactly the
+        surveillance this client promises not to do.
+        """
+        if not getattr(self.config, "meeting_auto_detect", True):
+            return False
+        if not getattr(self.config, "enable_app_tracking", True):
+            return False
+        if not self._server_app_tracking_allowed:
+            return False
+        if not self.capture_allowed or self.is_paused() or self.is_break_active():
+            return False
+        return not self._workstation_locked
+
+    def _evaluate_meeting_detection(self, now_ts: int) -> None:
+        """Feed the detector and persist the resulting start/end transitions."""
+        if not self._meeting_capture_allowed():
+            self._close_auto_meeting(now_ts)
+            self._meeting_detector.reset()
+            return
+
+        app_name, window_title = self.get_current_active_window_info()
+        signal: MeetingSignal | None = None
+        if app_name not in ("", "Unknown", "Idle / System", "Disabled"):
+            try:
+                signal = detect_meeting(app_name, window_title)
+            except Exception as exc:  # pragma: no cover - pure function
+                logger.debug("Meeting detection failed: %s", exc)
+                signal = None
+
+        for transition in self._meeting_detector.update(now_ts, signal):
+            if transition.action == "start":
+                self._start_auto_meeting(transition)
+            elif transition.action == "end":
+                self._end_auto_meeting(transition.ts)
+
+    def _start_auto_meeting(self, transition: MeetingTransition) -> None:
+        """Record the detected meeting as a local ``meeting`` session."""
+        signal = transition.signal
+        if signal is None:
+            return
+        note = t(
+            "meeting_note_auto",
+            self.config.language,
+            provider=signal.provider,
+            app=signal.app_name,
+        )
+        try:
+            self.db.start_session(
+                "meeting", "auto", int(transition.ts), note=note, reason="auto_detected"
+            )
+        except Exception as exc:
+            logger.error("Could not record the detected meeting: %s", exc)
+            return
+        logger.info("Meeting detected: %s (since %s).", signal.describe(), transition.ts)
+        self._notify("notif_meeting_auto_started", meeting=signal.describe())
+        self._refresh_metrics(force=True)
+
+    def _close_auto_meeting(self, now_ts: int) -> None:
+        """Close an auto-detected meeting, leaving a manual one untouched."""
+        try:
+            open_meeting = self.db.get_open_session("meeting")
+        except Exception as exc:
+            logger.debug("Could not read the open meeting session: %s", exc)
+            return
+        if not open_meeting or open_meeting.get("source") != "auto":
+            return
+        # Close at the last moment the meeting was actually on screen, not at
+        # the tick that noticed it: a lock or a pause must not credit meeting
+        # time for the gap.
+        end_ts = self._meeting_detector.last_seen_ts or int(now_ts)
+        self._end_auto_meeting(end_ts)
+
+    def _end_auto_meeting(self, end_ts: int) -> None:
+        """Close the open auto meeting at ``end_ts`` and announce the duration."""
+        try:
+            closed = self.db.end_session("meeting", int(end_ts))
+        except Exception as exc:
+            logger.error("Could not close the detected meeting: %s", exc)
+            return
+        for row in closed:
+            if row.get("source") != "auto":
+                continue
+            duration = format_duration_hm(int(row.get("duration") or 0))
+            logger.info("Detected meeting ended after %s.", duration)
+            self._notify("notif_meeting_auto_ended", duration=duration)
+        if closed:
+            self._refresh_metrics(force=True)
 
     def _evaluate_active_check(self, now_time_wall: float) -> None:
         """Evaluate whether to prompt user with Cattr-style 'Are you active?' presence check."""

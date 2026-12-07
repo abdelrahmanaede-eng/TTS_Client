@@ -3,7 +3,7 @@
 TimeTracker is a lightweight, local-first Windows system tray application designed to answer one question at the end of the day:
 **"How many of my working hours did I work today?"**
 
-The local Dashboard settings are not Server attendance rules; the TTS Server is authoritative for capture eligibility and official figures. Current version: **1.4.5** (source of truth: `time_tracker/core/config.py` → `APP_VERSION`).
+The local Dashboard settings are not Server attendance rules; the TTS Server is authoritative for capture eligibility and official figures. Current version: **1.5.4** (source of truth: `time_tracker/core/config.py` → `APP_VERSION`).
 
 ---
 
@@ -23,13 +23,13 @@ Bussma_EA/                      <- workspace root
     ├── time_tracker/          <- application package, grouped by responsibility
     │   ├── core/              <- tracking, calculations, configuration, database
     │   ├── ui/                <- tray interface and Tkinter dialogs
-    │   ├── reporting/         <- Excel/CSV/PDF reports and dashboard
+    │   ├── reporting/         <- Visual dashboard (HTML template + loopback server)
     │   ├── system/            <- autostart, logging, and updater
     │   └── localization/      <- translations and Egyptian holidays
     ├── assets/                <- icons, official logo, egypt_holidays.json
     ├── docs/                  <- DECISIONS.md, USER_GUIDE.md, test_checklist.md
     ├── scripts/               <- aggregate_reports.py and development/release tools
-    ├── tests/                 <- test files / 434 tests (pytest, fully offline)
+    ├── tests/                 <- test files / 831 tests (pytest, fully offline)
     ├── dist/                  <- built artifacts: TimeTracker\ app folder,
     │                             TimeTracker_Setup.exe, version.json
     ├── build_installer.bat    <- real build script (PyInstaller + Inno Setup 6)
@@ -51,10 +51,11 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 | `time_tracker/core/calculator.py` | Work-time calculations and classification |
 | `time_tracker/core/command_bus.py` | Single-writer command bus |
 | `time_tracker/core/tracker.py` | Monitoring engine and sessions |
+| `time_tracker/core/meeting_detect.py` | Browser-tab label and meeting detection (local only) |
 | `time_tracker/ui/dialogs.py` | Tkinter dialogs |
 | `time_tracker/ui/tray.py` | Tray icon and menus |
-| `time_tracker/reporting/reporter.py` | Excel/CSV/PDF reports |
-| `time_tracker/reporting/visualizer.py` | Dashboard and loopback HTTP server |
+| `time_tracker/reporting/visualizer.py` | Dashboard data service and loopback HTTP server |
+| `time_tracker/reporting/dashboard_template.py` | Dashboard HTML/CSS/JS template |
 | `time_tracker/core/retention.py` | Daily aggregation and retention |
 | `time_tracker/localization/egypt_holidays.py` | Offline Egyptian holiday loader |
 | `time_tracker/localization/i18n.py` | Translations and RTL helpers |
@@ -66,14 +67,14 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 ### Documentation map
 - **This README** — complete product/feature/architecture/build/test reference. Start here.
 - `docs/REMAINING_WORK.md` — authoritative list of open code work and the external GitHub-token revocation.
-- `docs/DECISIONS.md` — chronological decisions log (§9.2.1 lists every persisted config key; §30 logging; §31–33 security/performance review; §34 dashboard timeline).
+- `docs/DECISIONS.md` — chronological decisions log (§9.2.1 lists every persisted config key; §30 logging; §31–33 security/performance review; §34b dashboard timeline).
 - `docs/USER_GUIDE.md` — Arabic end-user guide (installation, tray menu, settings, reports).
 - `docs/test_checklist.md` — manual/benchmark checklist and historical measurements.
 
 ### Current status
-- Version **1.4.8**.
+- Version **1.5.4**.
 - The Desktop scope now follows the reduced TTS Server-controlled client described above.
-- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**521 passed**), `python scripts/smoke_test.py` (**18/18 checks passed**) and `python scripts/benchmark.py` (see *Measurements* below).
+- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**831 passed**), `python scripts/smoke_test.py` (**18/18 checks passed**) and `python scripts/benchmark.py` (see *Measurements* below).
 - The installer has not been rebuilt, and the tests do not validate against a live/deployed TTS Server.
 - Previously published test counts and installer artifacts describe earlier revisions only; they do not verify the current source.
 
@@ -83,12 +84,42 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 
 - **Server-controlled, attendance-bound tracking:** Capture requires a fresh Server active attendance (clock-in) **and** the Server tracking policy. A shift window or an applicable pending/approved overtime request never authorizes recording on its own. This gate applies to manual launch, Windows autostart, and recovery; a tracker cannot resume capture without attendance. Clock-out stops recording and invalidates the session state immediately.
 - **Remote Work permission:** `trackerAllowed == false` prohibits collection for that Server session; the client discards activity attributed to that attendance and does not upload it. The Server supplies session and project identity; Desktop does not select or submit a local project.
-- **No local attendance workflow:** Local overtime prompts/actions, meeting and ordinary break controls, past-meeting entry, smart meeting detection/reminders, half-day mode, and client-side daily/weekly/monthly targets have been retired. Work targets are calculated only by the TTS Server. Pause remains as a local privacy control, available only while clocked in and actively recording; Resume requires the same attendance to still be active, and clock-out clears any pause.
+- **No local attendance workflow:** Local overtime prompts/actions, manual meeting and ordinary break controls, past-meeting entry, half-day mode, and client-side daily/weekly/monthly targets have been retired. Work targets are calculated only by the TTS Server. Pause remains as a local privacy control, available only while clocked in and actively recording; Resume requires the same attendance to still be active, and clock-out clears any pause. Meeting sessions are no longer created by hand; see **Browser tab context & meeting detection** below for the automatic, local-only replacement.
 - **No report exports:** PDF, CSV, and Excel export actions and automatic weekly exports are removed from the Desktop UI. Existing historical data is preserved. The tray also has no "Open Data Folder" entry; only the log folder and diagnostics bundle are exposed for support, and the local database/directory remains on disk.
 - **Server-driven Visual Dashboard:** All official dashboard metrics, 14-day history, period comparisons (week/month/year), project breakdowns, targets/progress/remaining time, hourly breakdowns, timelines, and session logs are retrieved from the TTS Server (`GET /api/Attendance/tracker/dashboard/client`) as the Single Source of Truth. The Dashboard never falls back to local SQLite calculations for official metrics. Local activity recording and SQLite persistence remain strictly for attendance-bound capture, upload, and diagnostics.
-- **Privacy:** Input activity is monitored with Win32 `GetLastInputInfo`. The client does not record keystrokes, window titles, URLs, clipboard contents, or screenshots. Foreground executable-name tracking remains optional.
+- **Privacy:** Input activity is monitored with Win32 `GetLastInputInfo`. The client does not record keystrokes, URLs, clipboard contents, or screenshots, and it never stores the title of a native (non-browser) window. With **browser tab context** enabled it keeps a short label for the foreground browser tab (`chrome.exe · YouTube`) and the meeting provider when a meeting is recognised; that label is capped at 80 characters and is only sent to the Server when the Server supports it (`activityContextEnabled`). Foreground executable-name tracking, tab context, and meeting detection are each switchable in Settings.
 - **Sign-in and troubleshooting:** Tenant-aware ERP login, protected device credentials, SignalR synchronization, retention, backup, diagnostics, and essential settings remain available.
 - **Pause and active-presence check:** Pause is an explicit local privacy control and is offered only while the employee is clocked in, the Server permits recording, and the tracker is actually recording. Resume is offered only while that attendance is still active. Clock-out closes a pause and clears Resume. An active-presence prompt is shown only inside an active attendance session; a shift or overtime window alone never triggers it. The tray's today total is 0 before clock-in and otherwise reflects the attendance-bound local capture, floored by the Server's worked total for the same day so a machine that lost its local database (reinstall, repaired profile) still shows the day the Server already recorded.
+
+## Browser tab context & meeting detection
+
+Both features derive from the foreground window that the tracker already reads. Locally they power the tray and the app-usage breakdown; the **same short label** can also reach the Server as an optional field on each activity Segment — but only after the Server announces that it understands it (see *Sending the label to the Server* below).
+
+**Tab context** answers "which tab was that `chrome.exe`?".
+
+- Only browser executables are read (`chrome.exe`, `msedge.exe`, `firefox.exe`, `brave.exe`, `opera.exe`, `vivaldi.exe`, …). The browser's own suffix (` - Google Chrome`, ` — Mozilla Firefox`) and the `and N more pages` group marker are stripped, leading unread counters (`(3)`) are dropped, and the result is capped at 80 characters.
+- The label is stored per event in `input_events.context` (schema v13) and is shown beside the executable: the tray summary reads `Top App: chrome.exe · YouTube (2h 10m)` and the live `Now:` line shows the current tab. Application usage groups by `(application, context)`, so one browser is split per tab instead of being a single opaque block.
+- Nothing is stored for a native window title (`excel.exe` stays `excel.exe`), and no URL is ever read — the title is all the client has.
+
+**Meeting detection** records a real meeting instead of counting it as plain browsing.
+
+- A meeting is recognised from a native client (`zoom.exe`, `ms-teams.exe`/`teams.exe`, `webexmta.exe`, `wemeetapp.exe`, …) **or** a browser tab (Google Meet, Zoom web, Teams web, Webex, Jitsi, GoTo), and the title must contain a marker a live meeting actually produces (`Meet - abc-defg-hij`, `Zoom Meeting`, `Meeting | Microsoft Teams`, …). A page *about* meetings, a Teams chat, a meeting *chat*, and the Zoom home screen never match.
+- The signal must stay on screen for `meeting_min_seconds` (default 60 s) before a `meeting` session is written, and the session is backdated to the first sighting so no time is lost. A glance is not a meeting.
+- The session closes after `meeting_end_grace_seconds` (default 120 s) without the signal, at the last moment the meeting was actually visible, so alt-tabbing to answer a message does not split one meeting in two. A second provider while a meeting is open never starts a second session.
+- The note carries the label the request asked for: `Meeting · Google Meet on chrome.exe`, `Meeting · Zoom on zoom.exe`, `Meeting · Zoom on chrome.exe`. While it is open the tray status reads **In Meeting**, and the presence prompt is suppressed as it was for a manual meeting.
+- Detection is only active while capture is authorised (Server session, not paused, workstation unlocked, no open break). With app tracking off — or the Server withholding it — no title is read at all.
+- Sessions are `source='auto'` and are never uploaded: the `client-sessions` endpoint still receives closed **breaks** only. A meeting reaches the Server as Segment time with `isMeeting: true`, never as a session.
+
+### Sending the label to the Server
+
+The Server's Segment payload gains three optional fields — `context`, `isMeeting`, `meetingProvider` — described field by field in [`docs/SERVER_CHANGES_ACTIVITY_CONTEXT.md`](docs/SERVER_CHANGES_ACTIVITY_CONTEXT.md).
+
+- They are sent **only** while the Server advertises `activityContextEnabled: true` in its tracker settings. Until then a Segment is exactly the five fields it always was and is not split by tab, because a field a Server silently drops is information lost for good (Segment payloads are immutable).
+- When the flag is on, a tab change closes a Segment only after the previous surface held the foreground for 15 s (`MIN_CONTEXT_SECONDS`), so ordinary browsing does not fragment the day into thousands of rows.
+- Rollback is the same switch: setting the flag back to `false` returns the Desktop to the old payload immediately. Segments already uploaded keep their context.
+- The raw-events endpoint is unchanged — context is a Segment concept only.
+
+Settings exposes each part separately: *Track active foreground application names*, *Show which browser tab was open*, and *Detect meetings automatically*. Config keys: `enable_window_context`, `meeting_auto_detect`, `meeting_min_seconds`, `meeting_end_grace_seconds`.
 
 ---
 
@@ -166,7 +197,7 @@ The app checks at startup and once a day. If `version.json` advertises a newer v
 
 ## Official TTS Server Dashboard
 
-- **Single Source of Truth:** `DashboardDataService` in `time_tracker/reporting/visualizer.py` retrieves the unified Dashboard payload from `GET /api/Attendance/tracker/dashboard/client?date=YYYY-MM-DD&timeZoneId=<IANA>` via `TrackerApiClient.get_client_dashboard()`.
+- **Single Source of Truth:** `DashboardDataService` in `time_tracker/reporting/visualizer.py` retrieves the unified Dashboard payload from `GET /api/Attendance/tracker/dashboard/client?date=YYYY-MM-DD` via `TrackerApiClient.get_client_dashboard()`. The client does **not** send `timeZoneId` by default: the Server then uses the employee's plan/shift zone and its stored summaries, and the response's `timeZoneId` is what defines "today" for the page.
 - **Separate Official Detail Tab:** The "Official TTS Server" tab (`/api/official`) also calls `GET /api/Attendance/tracker/dashboard/employee/me?from=...&to=...` and `GET /api/Attendance/tracker/timeline?date=...` for employee KPIs and finality metadata (`isFinal`, `finalAtUtc`, `resultVersion`).
 - **No local calculation fallback:** Official metrics, targets, remaining time, project totals, and historical summaries are never calculated or reconstructed from the local SQLite database.
 - **Refresh and Cache Behavior:**
@@ -200,7 +231,7 @@ The app checks at startup and once a day. If `version.json` advertises a newer v
 ## Remote Work activity synchronization (Phase 1)
 
 - The Mobile app starts/ends Remote Work and selects the Server project; the Desktop never does. The Server's `Hello`, `GET /current`, and `SessionChanged` are the only sources of the active session.
-- While an open Mobile Remote Work session permits tracking, the Desktop uploads raw input timestamps (Unix seconds, `POST /api/Attendance/tracker/events`) and continuous foreground-application Segments (`POST /api/Attendance/tracker/activity-segments`). Nothing else is sent: no keystrokes, typed text, window titles, URLs, clipboard, or screenshots.
+- While an open Mobile Remote Work session permits tracking, the Desktop uploads raw input timestamps (Unix seconds, `POST /api/Attendance/tracker/events`) and continuous foreground-application Segments (`POST /api/Attendance/tracker/activity-segments`). Nothing else is sent: no keystrokes, typed text, native window titles, URLs, clipboard, or screenshots. A Segment also carries the short browser-tab / meeting label (`context`, `isMeeting`, `meetingProvider`) **only when the Server advertises `activityContextEnabled`**; the detected meeting sessions themselves are never uploaded.
 - Segments use a stable client ID and remember their original UTC instants. Every item is acknowledged individually. Accepted (`saved`/`unchanged`) and finally refused (`refused`) items are removed locally; a Segment that is not wholly inside the session (`outside`) is re-split against a refreshed session with a new ID; a same-ID/different-payload answer (`conflict`) is retained for support; timeouts, `429`, `5xx`, and sign-in failures are retried with the identical bytes and bounded backoff.
 - When the active session reports `trackerAllowed: false`, the Desktop collects nothing for it and discards evidence already held for that session. This is a collection/transmission prohibition, not a "store but do not count" mode. Local TimeTracker reports are a separate concern and keep working.
 - Evidence is durable before upload (SQLite Outbox) and survives a crash or restart; interrupted uploads return to the retry queue with the same IDs. The Server remains authoritative for validation, official figures, and day finality.
@@ -294,6 +325,47 @@ The `What's changed` sections below are **historical release notes**: their test
   Server `0` wins, override ignored while offline) and 3 in
   `tests/test_missing_clockin_integration.py` (clock-out today, yesterday's clock-out still
   prompts, leaving `REMOTE_ACTIVE` closes the banner); 697 tests pass.
+
+## What's changed in 1.5.4
+
+- **The dashboard stopped mixing two time zones.** The page used the device zone for
+  `/api/data` and the Server's plan zone for `/api/official`, so the same day could read
+  differently before and after a refresh. `get_client_dashboard()` no longer sends
+  `timeZoneId` unless a caller asks for it: the Server falls back to the employee's plan
+  zone and its stored summaries, and the `timeZoneId` it returns is what defines "today"
+  for the page (`DashboardDataService.today()`).
+- **The Server's session-close facts are consumed.** `SessionClosed` is subscribed, and
+  `Hello.lastClosedSession` / `Hello.recentOvertimeDecisions` are parsed, so a session the
+  Server closed (auto clock-out, project switch, admin override, missed clock-out) tells the
+  employee *why*, and an overtime decision made while the app was closed is announced once
+  (the announced ids are persisted, so a restart does not repeat them).
+- **The local dashboard server serves requests concurrently.** `ThreadingTCPServer` replaces
+  the single-threaded `TCPServer`: a slow Server call no longer blocks `/api/ping` or the
+  page's other fetches.
+- **The update fallback builds the right release tag.** `safe_version_slug` (`1.5.4` →
+  `1_5_4`) was used for the GitHub tag as well as for filenames, so a manifest without
+  `download_url` produced a 404. The tag keeps its dots.
+- **The diagnostics bundle works again.** `create_diagnostics_bundle` was used in
+  `ui/tray.py` without being imported, so the button always reported a failure.
+- **Five minutes away closes the session, and the return is explained.** A running Desktop
+  never stops talking to the Server, so FR-08's "the client went quiet" clock-out could never
+  fire while the app was open: an employee could leave at 11:00 with a clock-in open and the
+  tray still said "working Remote" at 16:00. `core/away_clockout.py` now decides, from idle
+  time and the lock state, when an attendance has been away for the five-minute grace, and
+  `TrayApp` closes it through the same `POST /api/Attendance/clock-out` the mobile uses
+  (`departure: "break"`, so the Server does not demand an early reason nobody is there to
+  answer). A lock is measured from the lock — Windows reports ~30 minutes of idle while the
+  workstation is locked — and a sleep gap counts as away time. The state machine no longer
+  treats *every* close as "finished for the day": `employeeClockOut` and the Server's
+  end-of-day close stay silent, while `autoClockOut` (and a close the guard recorded in
+  `last_auto_clockout.json`) brings the prompt back with "You were clocked out
+  automatically — clock in again on the mobile app". A closed application still cannot send
+  anything, so that case stays with the Server; the Desktop's part is the return.
+  `tests/test_away_clockout.py` (21) and `TestAutomaticClose` (10) pin it.
+- **Smaller fixes.** The outbox drain interval is 60 s; `clock_out_remote()` no longer claims
+  `departure: "leavingEarly"` for an overtime punch (the Server never scores overtime
+  sessions as early, and the field is now an explicit parameter); the archived-project
+  message names the project; tests: 831 pass.
 
 ## What's changed in 1.4.8
 

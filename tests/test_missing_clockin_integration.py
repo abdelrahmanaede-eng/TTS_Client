@@ -151,6 +151,11 @@ def test_signal_treats_409_as_success_and_other_errors_as_failure(
 def _make_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TrayApp, list[tuple[str, str]], list[object]]:
     monkeypatch.setattr(tray_module, "get_opt_out_state_path", lambda: tmp_path / "opt.json")
     monkeypatch.setattr(tray_module, "get_missing_clockin_signal_path", lambda: tmp_path / "sig.json")
+    monkeypatch.setattr(
+        tray_module,
+        "get_missing_clockin_dismissed_path",
+        lambda: tmp_path / "dismissed.json",
+    )
     db = Database(tmp_path / "data.db")
     config = Config(language="en")
     tracker = ActivityTracker(db, config)
@@ -340,3 +345,109 @@ def test_leaving_remote_active_closes_the_banner(
     )
 
     assert app._close_mc_banner in ui_calls
+
+
+# ── Hiding the banner must leave a way back ────────────────────────────────
+
+def test_dismissing_hides_the_banner_for_the_shift(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+    snapshot = _active_shift_snapshot()
+    with app._server_state_lock:
+        app._server_snapshot = snapshot
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=False, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id=None),
+    )
+    ui_calls.clear()
+
+    app._handle_mc_dismiss()
+
+    assert app._mc_state_machine.state == MCState.MISSING_CLOCKIN_DISMISSED
+    assert app._close_mc_banner in ui_calls
+    assert (tmp_path / "dismissed.json").exists()
+    # The next authoritative poll must not resurrect the banner.
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=False, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id=None),
+    )
+    assert app._mc_state_machine.state == MCState.MISSING_CLOCKIN_DISMISSED
+    assert app._show_missing_clockin_banner not in ui_calls
+
+
+def test_tray_menu_offers_the_clock_in_check_while_missing_clock_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _notifications, _ui_calls = _make_tray(tmp_path, monkeypatch)
+    labels = [str(item.text) for item in app._build_menu().items]
+    assert t("action_clockin_check", "en") not in labels
+
+    snapshot = _active_shift_snapshot()
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=False, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id=None),
+    )
+    assert t("action_clockin_check", "en") in [
+        str(item.text) for item in app._build_menu().items
+    ]
+
+    # Still there after the employee hides the banner or opts out.
+    app._mc_state_machine.set_dismissed(app._mc_current_shift_id() or "unknown")
+    assert t("action_clockin_check", "en") in [
+        str(item.text) for item in app._build_menu().items
+    ]
+    app._mc_state_machine.set_opted_out(app._mc_current_shift_id() or "unknown")
+    assert t("action_clockin_check", "en") in [
+        str(item.text) for item in app._build_menu().items
+    ]
+
+
+def test_reopen_from_the_tray_restores_the_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+    snapshot = _active_shift_snapshot()
+    with app._server_state_lock:
+        app._server_snapshot = snapshot
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=False, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id=None),
+    )
+    app._mc_state_machine.set_dismissed(app._mc_current_shift_id() or "unknown")
+    app.api_client.get_attendance_state.return_value = tts_api.TrackerAttendanceState(
+        state="CLOCKED_OUT",
+        attendance_id=None,
+        clock_out_at_utc=None,
+        can_clock_in_with_overtime=False,
+        overtime_request_id=None,
+        evaluated_at_utc=None,
+    )
+
+    app._handle_mc_reopen()
+
+    assert app._mc_state_machine.state in (
+        MCState.MISSING_CLOCKIN_PROMPTED,
+        MCState.MISSING_CLOCKIN_RETRY_PENDING,
+    )
+    assert not (tmp_path / "dismissed.json").exists(), "reopening clears the dismissal"
+    # dispatch_to_ui is stubbed in this file, so drain what it queued: the
+    # reopen must ask for the banner to be painted again.
+    shown: list[bool] = []
+    app._show_missing_clockin_banner = lambda *a, **k: shown.append(True)
+    for queued in list(ui_calls):
+        if callable(queued):
+            queued()
+    assert shown, "reopening must re-show the Missing Clock-in banner"

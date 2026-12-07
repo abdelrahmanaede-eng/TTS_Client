@@ -489,6 +489,41 @@ def test_client_dashboard_endpoint_parses_server_payload(monkeypatch: pytest.Mon
     assert dashboard.comparison["week"]["current"]["worked_hours"] == 30.0
 
 
+def test_client_dashboard_does_not_impose_the_device_time_zone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Server owns the day boundary; the device zone must not override it.
+
+    Sending ``timeZoneId`` unconditionally made the Server compute live (no
+    stored summaries) and could disagree with the Admin dashboard on a device
+    set to another zone.
+    """
+    captured: dict[str, object] = {}
+    response = {
+        "selected_date": "2026-11-28",
+        "available_dates": ["2026-11-28"],
+        "days": {"2026-11-28": {"date_str": "2026-11-28", "worked_hours": 1.0}},
+        "comparison": {},
+        "time_zone_id": "Africa/Cairo",
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["request"] = request
+        return _Response(response)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    # If the client ever falls back to the device zone again, this makes it visible.
+    monkeypatch.setattr(tts_api, "local_time_zone_id", lambda: "Europe/Berlin")
+
+    tts_api.TrackerApiClient(_session()).get_client_dashboard(date(2026, 11, 28))
+
+    request = captured["request"]
+    assert request.full_url == (
+        "https://apiv2.bussma.com/api/Attendance/tracker/dashboard/client?date=2026-11-28"
+    )
+    assert "timeZoneId" not in request.full_url
+
+
 def test_client_dashboard_parser_rejects_invalid_payload() -> None:
     with pytest.raises(tts_api.TrackerApiError) as raised:
         tts_api.parse_tracker_client_dashboard({"selected_date": "2026-11-28", "days": "bad"})
@@ -746,17 +781,35 @@ def test_clock_out_remote_sends_full_payload(monkeypatch: pytest.MonkeyPatch) ->
     request = captured["request"]
     assert request.full_url == "https://apiv2.bussma.com/api/Attendance/clock-out"
     assert request.get_method() == "POST"
+    # No "departure": an overtime clock-out is never scored as early by the
+    # Server, and claiming "leavingEarly" would mis-describe a regular session.
     assert json.loads(request.data) == {
         "attendanceId": 900,
         "isWorkFromHome": True,
         "latitude": 0,
         "longitude": 0,
-        "departure": "leavingEarly",
         "reason": "Stopped overtime from TTS Desktop",
     }
     assert result.success is True
     assert result.attendance_id == "900"
     assert result.clock_out_at_utc == "2026-11-30T15:00:00.000Z"
+
+
+def test_clock_out_remote_sends_a_departure_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _capture(monkeypatch, {"success": True, "attendanceId": 900})
+
+    tts_api.TrackerApiClient(_session()).clock_out_remote(900, departure="break")
+
+    assert json.loads(captured["request"].data)["departure"] == "break"
+
+
+def test_clock_out_remote_rejects_an_unknown_departure(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _capture(monkeypatch, {"success": True, "attendanceId": 900})
+
+    with pytest.raises(ValueError):
+        tts_api.TrackerApiClient(_session()).clock_out_remote(900, departure="lunch")
+
+    assert "request" not in captured
 
 
 # ---------------------------------------------------------------------------

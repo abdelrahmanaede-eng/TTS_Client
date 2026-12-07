@@ -3,7 +3,7 @@
 قاعدة البيانات من نوع **SQLite**، ومعرّفة في `timetracker/database.py` (الثابت `SCHEMA` + دوال الـ migrations في `_init_db`).
 
 - **ملف القاعدة:** `%LOCALAPPDATA%/TimeTracker/data.db` (افتراضياً عبر `get_app_dir() / "data.db"`).
-- **إصدار الـ schema الحالي:** `6` (ثابت `SCHEMA_VERSION`)، مخزّن في جدول `schema_version`.
+- **إصدار الـ schema الحالي:** `14` (ثابت `SCHEMA_VERSION`)، مخزّن في جدول `schema_version`.
 - **النسخ الاحتياطي:** قبل أي ترقية schema يُعمل backup تلقائي في `Documents\TimeTracker\Backups`.
 
 > ملاحظة: لا يوجد ملف `.db` داخل مجلد المشروع؛ الـ schema أدناه هو ما ينشئه الكود عند أول تشغيل.
@@ -38,6 +38,10 @@
 | `source` | TEXT | DEFAULT `'input'` (مثلاً `input` / `confirm`) |
 | `project_id` | INTEGER | NULL — يُضاف عبر migration، مرجع منطقي إلى `projects.id` |
 | `day` | TEXT | NULL — اليوم بصيغة `YYYY-MM-DD` (محسوب محلياً ومُفهرس) |
+| `remote_attendance_id` | TEXT | NULL — جلسة العمل عن بُعد من الخادم |
+| `remote_project_id` | TEXT | NULL — معرّف المشروع عند الخادم |
+| `remote_project_name` | TEXT | NULL — اسم المشروع عند الخادم |
+| `context` | TEXT | NULL — وسم قصير للسطح الأمامي (تبويب متصفح `YouTube` أو اسم مزوّد اجتماع `Google Meet`)، بحد أقصى 80 حرفاً. لا يُخزَّن عنوان نافذة لتطبيق غير متصفح |
 
 ## 3. `sessions`
 | العمود | النوع | القيود / الافتراضي |
@@ -85,6 +89,22 @@
 | `unclassified_meeting_sec` | INTEGER | NOT NULL DEFAULT `0` (أُضيف في v4) |
 | `updated_ts` | INTEGER | NULL |
 | `data_version` | INTEGER | NOT NULL DEFAULT `0` (أُضيف في v4) |
+
+---
+
+## 7. جداول العمل عن بُعد (Remote Work)
+
+هذه الجداول تحفظ الأدلة التي ستُرفع إلى الخادم في مسار العمل عن بُعد، وهي منفصلة عن الجداول المحلية أعلاه.
+
+| الجدول | الغرض |
+|--------|-------|
+| `remote_work_sessions` | لقطة جلسة العمل عن بُعد كما يراها الخادم (`trackerAllowed`، وقت الحضور، المشروع) |
+| `remote_activity_segments` | المقاطع الثابتة (Segments) التي تُرفع إلى `POST /api/Attendance/tracker/activity-segments` |
+| `remote_segment_outbox` | حالة الإرسال لكل مقطع (pending / uploading / synced / failed / terminal_*) |
+| `remote_event_outbox` | حالة إرسال الطوابع الزمنية الخام إلى `POST /api/Attendance/tracker/events` |
+| `remote_client_session_outbox` | حالة إرسال الاستراحات المغلقة إلى `POST /api/Attendance/tracker/client-sessions` |
+
+أعمدة `remote_activity_segments`: `segment_id` (PK)، `attendance_id`، `project_id`، `project_name`، `application`، `context` (أُضيف في v14 — نفس وسم `input_events.context`، يُرسل إلى الخادم فقط عندما يعلن دعم `activityContextEnabled`)، `start_utc`، `end_utc`، `original_start_epoch`، `original_end_epoch`، `payload_hash`، `created_at_utc`، `updated_at_utc`.
 
 ---
 

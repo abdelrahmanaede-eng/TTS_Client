@@ -4,12 +4,26 @@ Missing Clock-in State Machine — FR-04.3 & FR-05.1
 States:
   IDLE                         → no active shift
   MISSING_CLOCKIN_PROMPTED     → shift active, no attendance, banner shown
+  MISSING_CLOCKIN_DISMISSED    → employee hid the banner but still wants to record
   MISSING_CLOCKIN_OPTED_OUT    → employee declined recording for this shift
   MISSING_CLOCKIN_RETRY_PENDING → verifying after the Retry button
   REMOTE_ACTIVE                → attendance_active=True, tracking may start
   TRACKING                     → alias of REMOTE_ACTIVE (tracking in progress)
   CLOCKED_OUT                  → the attendance of this shift was clocked out today
   SHIFT_ENDED                  → the shift window has finished
+
+DISMISSED and OPTED_OUT both hide the banner for the rest of the shift, but they
+mean different things and are stored separately: a dismissal says "not now"
+(a break, a meeting, a lunch), an opt-out says "do not count this shift". Both
+are undone by a clock-in — the Server always wins — and both can be reopened
+from the tray menu, so the employee is never stuck outside the flow.
+
+CLOCKED_OUT silences the prompt, but only for a close the employee asked for.
+When the Server (or the Desktop's own away guard) closed the session *for* them
+— idle, locked screen, laptop closed — the shift is still running and there is
+no attendance: exactly the state the prompt exists for. Those closes keep the
+flow alive instead of pretending the day is over, which is how an employee who
+walked away for ten minutes ends up recording nothing for the rest of the day.
 
 Pure state machine: it never calls the Server and never draws UI. ``TrayApp``
 feeds it authoritative Server values and performs the UI side effects.
@@ -28,10 +42,26 @@ from typing import Callable
 
 logger = logging.getLogger(__name__)
 
+#: ``closeReason`` values that mean *the system* ended the session, not the
+#: employee (FR-08). ``missedClockOut`` is deliberately absent: that is the
+#: Server's end-of-day close, and asking for a clock-in after the day is final
+#: would be wrong. Compared leniently so ``autoClockOut``, ``auto_clock_out``
+#: and ``auto-clock-out`` are all understood.
+_AUTO_CLOSE_REASONS = frozenset({"autoclockout"})
+
+
+def is_auto_close_reason(close_reason: str | None) -> bool:
+    """True when the Server closed the session without the employee asking."""
+    if not close_reason:
+        return False
+    normalized = "".join(ch for ch in str(close_reason).lower() if ch.isalnum())
+    return normalized in _AUTO_CLOSE_REASONS
+
 
 class MCState(str, Enum):
     IDLE = "IDLE"
     MISSING_CLOCKIN_PROMPTED = "MISSING_CLOCKIN_PROMPTED"
+    MISSING_CLOCKIN_DISMISSED = "MISSING_CLOCKIN_DISMISSED"
     MISSING_CLOCKIN_OPTED_OUT = "MISSING_CLOCKIN_OPTED_OUT"
     MISSING_CLOCKIN_RETRY_PENDING = "MISSING_CLOCKIN_RETRY_PENDING"
     REMOTE_ACTIVE = "REMOTE_ACTIVE"
@@ -49,6 +79,27 @@ class OptOutRecord:
     shift_id: str  # shiftId, or the shift start date as a fallback key
     opted_out_at_utc: str
     reason: str = "user_declined"
+
+
+@dataclass(frozen=True)
+class DismissRecord:
+    """The banner was hidden for this shift, but recording is still wanted."""
+
+    shift_id: str
+    dismissed_at_utc: str
+
+
+@dataclass(frozen=True)
+class AutoCloseRecord:
+    """An attendance the Desktop closed itself after the employee went away.
+
+    The Server may label our clock-out as an employee clock-out (we call the
+    same endpoint the phone does), so the local record is what keeps the
+    distinction: this close was not a decision to stop working.
+    """
+
+    attendance_id: str
+    closed_at_utc: str
 
 
 @dataclass(frozen=True)
@@ -72,14 +123,31 @@ class MissingClockinStateMachine:
         opt_out_path: Path,
         signal_path: Path,
         on_state_changed: Callable[[MCState, MCState, dict], None] | None = None,
+        *,
+        dismiss_path: Path | None = None,
+        auto_close_path: Path | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._state = MCState.IDLE
         self._opt_out_path = opt_out_path
         self._signal_path = signal_path
+        # Default next to the opt-out file: callers that only care about the
+        # original two paths (tests, older wiring) keep working unchanged.
+        self._dismiss_path = (
+            dismiss_path
+            if dismiss_path is not None
+            else opt_out_path.parent / "missing_clockin_dismissed.json"
+        )
+        self._auto_close_path = (
+            auto_close_path
+            if auto_close_path is not None
+            else opt_out_path.parent / "last_auto_clockout.json"
+        )
         self._on_state_changed = on_state_changed
         self._opt_out: OptOutRecord | None = self._load_opt_out()
+        self._dismissed: DismissRecord | None = self._load_dismissed()
         self._signal_record: MissingClockinSignalRecord | None = self._load_signal_record()
+        self._auto_closed: AutoCloseRecord | None = self._load_auto_closed()
         self._remote_active: RemoteActiveRecord | None = None
 
     # ── Public API ──────────────────────────────────────────────────────────
@@ -100,6 +168,8 @@ class MissingClockinStateMachine:
         project_name: str | None = None,
         project_id: str | None = None,
         clocked_out: bool = False,
+        close_reason: str | None = None,
+        closed_attendance_id: str | None = None,
     ) -> MCState:
         """Recompute the state from one fresh Server snapshot.
 
@@ -107,6 +177,11 @@ class MissingClockinStateMachine:
         Without it a clock-out during an active shift looks exactly like a shift
         with no attendance at all, and the employee who just finished is asked to
         clock in again.
+
+        ``close_reason`` and ``closed_attendance_id`` refine that: only a close
+        the employee asked for ends the flow. An automatic one (idle, locked
+        screen, laptop closed) leaves the shift running with no attendance, so
+        it falls through to the prompt instead of going silent.
         """
         with self._lock:
             old_state = self._state
@@ -118,6 +193,8 @@ class MissingClockinStateMachine:
                 attendance_id=attendance_id,
                 project_name=project_name,
                 clocked_out=clocked_out,
+                close_reason=close_reason,
+                closed_attendance_id=closed_attendance_id,
             )
             if new_state == old_state:
                 return self._state
@@ -131,6 +208,12 @@ class MissingClockinStateMachine:
                 "project_name": project_name,
                 "project_id": project_id,
                 "clocked_out": clocked_out,
+                "close_reason": close_reason,
+                "auto_closed": bool(
+                    clocked_out
+                    and new_state == MCState.MISSING_CLOCKIN_PROMPTED
+                    and self._is_auto_close(close_reason, closed_attendance_id)
+                ),
             }
             logger.info(
                 "MissingClockin: %s -> %s (shift_active=%s, attendance_active=%s)",
@@ -169,10 +252,81 @@ class MissingClockinStateMachine:
             )
             self._opt_out = record
             self._save_opt_out(record)
+            # An opt-out supersedes a plain dismissal: only one of the two can
+            # keep the banner hidden, and the stronger one is the opt-out.
+            self._dismissed = None
+            self._remove_file(self._dismiss_path)
             old = self._state
             self._state = MCState.MISSING_CLOCKIN_OPTED_OUT
             logger.info("MissingClockin: User opted out for shift_id=%s", shift_id)
             self._notify(old, self._state, {"shift_id": shift_id})
+
+    def set_dismissed(self, shift_id: str) -> None:
+        """Hide the banner for this shift without declining to record.
+
+        Used by the close (✕) button: the employee is on a break, in a meeting,
+        or simply not clocked in yet and does not want a topmost window in the
+        way. Nothing about recording changes — without a Clock-in there is
+        nothing to record — and the flow stays reachable from the tray menu.
+        """
+        with self._lock:
+            record = DismissRecord(
+                shift_id=shift_id,
+                dismissed_at_utc=datetime.now(timezone.utc).isoformat(),
+            )
+            self._dismissed = record
+            self._save_dismissed(record)
+            old = self._state
+            self._state = MCState.MISSING_CLOCKIN_DISMISSED
+            logger.info("MissingClockin: Banner dismissed for shift_id=%s", shift_id)
+            self._notify(old, self._state, {"shift_id": shift_id})
+
+    def clear_dismissed(self) -> None:
+        """Forget the dismissal so the banner may be shown again."""
+        with self._lock:
+            self._dismissed = None
+            self._remove_file(self._dismiss_path)
+
+    def mark_auto_closed(self, attendance_id: str) -> None:
+        """Record that the Desktop closed this attendance after the employee left.
+
+        Persisted because the Server may label the same clock-out as a normal
+        employee clock-out, and the distinction has to survive a restart: an
+        attendance closed by the away guard is not "I finished for the day".
+        """
+        with self._lock:
+            record = AutoCloseRecord(
+                attendance_id=str(attendance_id),
+                closed_at_utc=datetime.now(timezone.utc).isoformat(),
+            )
+            self._auto_closed = record
+            self._save_auto_closed(record)
+
+    def clear_auto_closed(self) -> None:
+        """Drop the record once a new attendance starts or the shift ends."""
+        with self._lock:
+            self._auto_closed = None
+            self._remove_file(self._auto_close_path)
+
+    def reopen(self, shift_id: str | None = None) -> None:
+        """Undo a dismissal and/or an opt-out so the prompt can come back.
+
+        Called from the tray menu ("Clock-in — check again"). The state itself
+        is recomputed from the next Server snapshot, so this only clears the
+        local "stay quiet" records.
+        """
+        with self._lock:
+            self.clear_opt_out()
+            self.clear_dismissed()
+            if shift_id is not None:
+                logger.info("MissingClockin: Flow reopened by user (shift_id=%s)", shift_id)
+            if self._state in (
+                MCState.MISSING_CLOCKIN_OPTED_OUT,
+                MCState.MISSING_CLOCKIN_DISMISSED,
+            ):
+                old = self._state
+                self._state = MCState.MISSING_CLOCKIN_PROMPTED
+                self._notify(old, self._state, {"shift_id": shift_id or ""})
 
     def mark_signal_sent(self, shift_id: str) -> None:
         """Record a successful signal POST to prevent duplicates."""
@@ -192,11 +346,7 @@ class MissingClockinStateMachine:
         """Invalidate the opt-out when the shift changes or finishes."""
         with self._lock:
             self._opt_out = None
-            try:
-                if self._opt_out_path.exists():
-                    self._opt_out_path.unlink()
-            except OSError as exc:
-                logger.warning("Could not remove opt_out_state: %s", exc)
+            self._remove_file(self._opt_out_path)
 
     def set_remote_active(
         self, attendance_id: str, project_name: str | None, started_at_utc: str
@@ -235,14 +385,19 @@ class MissingClockinStateMachine:
         attendance_id: str | None,
         project_name: str | None,
         clocked_out: bool = False,
+        close_reason: str | None = None,
+        closed_attendance_id: str | None = None,
     ) -> MCState:
         if not shift_active:
             if self._state in (
                 MCState.MISSING_CLOCKIN_PROMPTED,
                 MCState.MISSING_CLOCKIN_OPTED_OUT,
+                MCState.MISSING_CLOCKIN_DISMISSED,
                 MCState.MISSING_CLOCKIN_RETRY_PENDING,
             ):
                 self.clear_opt_out()
+                self.clear_dismissed()
+                self.clear_auto_closed()
                 return MCState.SHIFT_ENDED
             if self._state in (
                 MCState.REMOTE_ACTIVE,
@@ -254,7 +409,11 @@ class MissingClockinStateMachine:
             return MCState.IDLE
 
         if attendance_active:
-            # E16: the Server always wins over a local opt-out.
+            # E16: the Server always wins over a local opt-out — and over a
+            # dismissal, which was only ever "not now". A live attendance also
+            # supersedes the record of an earlier automatic close.
+            self.clear_dismissed()
+            self.clear_auto_closed()
             if attendance_id and project_name is not None:
                 self._remote_active = RemoteActiveRecord(
                     attendance_id=attendance_id,
@@ -265,20 +424,30 @@ class MissingClockinStateMachine:
 
         # A clock-out of today's attendance ends the session; the shift window
         # may still be open, but asking for a clock-in now would be wrong.
+        #
+        # The exception is a close nobody asked for: the away guard closes an
+        # attendance after five minutes without input, and the Server closes one
+        # when the machine disappears. In both cases the employee is still on
+        # the clock for the rest of the shift, so the flow must stay alive —
+        # otherwise they come back to a silent tray that records nothing.
         if clocked_out:
             self._remote_active = None
-            return MCState.CLOCKED_OUT
+            if not self._is_auto_close(close_reason, closed_attendance_id):
+                return MCState.CLOCKED_OUT
 
         # E4: a restricted session has a different path; never show the banner.
         if not tracker_allowed:
             return MCState.IDLE
 
-        if (
-            self._opt_out is not None
-            and shift_id is not None
-            and self._opt_out.shift_id == shift_id
+        if self._opt_out is not None and self._record_covers_shift(
+            self._opt_out.shift_id, shift_id
         ):
             return MCState.MISSING_CLOCKIN_OPTED_OUT
+
+        if self._dismissed is not None and self._record_covers_shift(
+            self._dismissed.shift_id, shift_id
+        ):
+            return MCState.MISSING_CLOCKIN_DISMISSED
 
         if self._state == MCState.MISSING_CLOCKIN_RETRY_PENDING:
             return MCState.MISSING_CLOCKIN_RETRY_PENDING
@@ -315,6 +484,100 @@ class MissingClockinStateMachine:
             )
         except Exception as exc:
             logger.warning("Could not save opt_out_state: %s", exc)
+
+    def _is_auto_close(
+        self, close_reason: str | None, closed_attendance_id: str | None
+    ) -> bool:
+        """Whether this close was the system's, not the employee's.
+
+        Two independent signals, because the Server does not always explain:
+        the ``closeReason`` it sends, and the local record written when the
+        Desktop's away guard performed the clock-out itself.
+        """
+        if is_auto_close_reason(close_reason):
+            return True
+        record = self._auto_closed
+        if record is None or not closed_attendance_id:
+            return False
+        return record.attendance_id == str(closed_attendance_id)
+
+    @staticmethod
+    def _record_covers_shift(record_shift_id: str, shift_id: str | None) -> bool:
+        """Whether a local record still applies to the shift being evaluated.
+
+        A record saved while the snapshot had no shift key is stored as
+        ``"unknown"``; matching it against any shift keeps the prompt quiet
+        instead of nagging again on the very next poll.
+        """
+        if shift_id is None:
+            return False
+        return record_shift_id == shift_id or record_shift_id == "unknown"
+
+    def _load_auto_closed(self) -> AutoCloseRecord | None:
+        if not self._auto_close_path.exists():
+            return None
+        try:
+            data = json.loads(self._auto_close_path.read_text(encoding="utf-8"))
+            return AutoCloseRecord(
+                attendance_id=str(data["attendanceId"]),
+                closed_at_utc=str(data["closedAtUtc"]),
+            )
+        except Exception as exc:
+            logger.warning("Could not load last_auto_clockout: %s", exc)
+            return None
+
+    def _save_auto_closed(self, record: AutoCloseRecord) -> None:
+        try:
+            self._auto_close_path.write_text(
+                json.dumps(
+                    {
+                        "attendanceId": record.attendance_id,
+                        "closedAtUtc": record.closed_at_utc,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Could not save last_auto_clockout: %s", exc)
+
+    def _load_dismissed(self) -> DismissRecord | None:
+        if not self._dismiss_path.exists():
+            return None
+        try:
+            data = json.loads(self._dismiss_path.read_text(encoding="utf-8"))
+            return DismissRecord(
+                shift_id=str(data["shiftId"]),
+                dismissed_at_utc=str(data["dismissedAtUtc"]),
+            )
+        except Exception as exc:
+            logger.warning("Could not load dismissed state: %s", exc)
+            return None
+
+    def _save_dismissed(self, record: DismissRecord) -> None:
+        try:
+            self._dismiss_path.write_text(
+                json.dumps(
+                    {
+                        "shiftId": record.shift_id,
+                        "dismissedAtUtc": record.dismissed_at_utc,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+        except Exception as exc:
+            logger.warning("Could not save dismissed state: %s", exc)
+
+    @staticmethod
+    def _remove_file(path: Path) -> None:
+        try:
+            if path.exists():
+                path.unlink()
+        except OSError as exc:
+            logger.warning("Could not remove %s: %s", path.name, exc)
 
     def _load_signal_record(self) -> MissingClockinSignalRecord | None:
         if not self._signal_path.exists():

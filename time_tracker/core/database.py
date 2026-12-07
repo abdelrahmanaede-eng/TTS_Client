@@ -28,7 +28,7 @@ T = TypeVar("T")
 
 # Schema version written to the schema_version table. Bump it whenever a
 # migration is added; migrations themselves stay idempotent.
-SCHEMA_VERSION = 12  # v12: `projects.tracker_allowed` / `remote_eligible` (remote-only Settings list)
+SCHEMA_VERSION = 14  # v14: `remote_activity_segments.context` (uploaded tab/meeting label)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -42,7 +42,11 @@ CREATE TABLE IF NOT EXISTS input_events (
     day TEXT,
     remote_attendance_id TEXT,
     remote_project_id TEXT,
-    remote_project_name TEXT
+    remote_project_name TEXT,
+    -- v13: local-only label for the foreground surface (a browser page title,
+    -- or the meeting provider). Never uploaded: the wire payload carries the
+    -- executable name and the timestamp only.
+    context TEXT
 );
 
 CREATE TABLE IF NOT EXISTS sessions (
@@ -96,6 +100,7 @@ CREATE TABLE IF NOT EXISTS remote_activity_segments (
     project_id TEXT,
     project_name TEXT,
     application TEXT,
+    context TEXT,
     start_utc TEXT NOT NULL,
     end_utc TEXT NOT NULL,
     original_start_epoch INTEGER NOT NULL,
@@ -386,6 +391,16 @@ class Database:
                     cursor.execute("ALTER TABLE input_events ADD COLUMN remote_project_id TEXT")
                 if "remote_project_name" not in ev_cols:
                     cursor.execute("ALTER TABLE input_events ADD COLUMN remote_project_name TEXT")
+                if "context" not in ev_cols:
+                    cursor.execute("ALTER TABLE input_events ADD COLUMN context TEXT")
+
+                # 1b. v14: the Segment carries the same short surface label so an
+                # uploaded Segment can say ``chrome.exe · YouTube`` — and so a
+                # re-split Segment keeps the label it was created with.
+                cursor.execute("PRAGMA table_info(remote_activity_segments)")
+                seg_cols = {row["name"] for row in cursor.fetchall()}
+                if "context" not in seg_cols:
+                    cursor.execute("ALTER TABLE remote_activity_segments ADD COLUMN context TEXT")
 
                 # 2. Add the new columns first so the constraint migration below
                 # can copy them even on very old databases.
@@ -632,19 +647,26 @@ class Database:
         remote_attendance_id: str | None = None,
         remote_project_id: str | None = None,
         remote_project_name: str | None = None,
+        context: str | None = None,
     ) -> bool:
-        """Record a single timestamp, active app, source, and project into input_events."""
+        """Record a single timestamp, active app, source, and project into input_events.
+
+        ``context`` is the local-only label of the foreground surface (a browser
+        page title or a meeting provider). It is stored for the local dashboard
+        and tray and is deliberately **not** part of the Server payload below.
+        """
         def op(conn: sqlite3.Connection) -> bool:
             cursor = conn.cursor()
             cursor.execute(
                 """
                 INSERT INTO input_events (
-                    ts, app_name, source, project_id, day,
+                    ts, app_name, source, project_id, day, context,
                     remote_attendance_id, remote_project_id, remote_project_name
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(ts) DO UPDATE SET
                     app_name = COALESCE(excluded.app_name, input_events.app_name),
+                    context = COALESCE(excluded.context, input_events.context),
                     project_id = COALESCE(excluded.project_id, input_events.project_id),
                     remote_attendance_id = COALESCE(excluded.remote_attendance_id, input_events.remote_attendance_id),
                     remote_project_id = COALESCE(excluded.remote_project_id, input_events.remote_project_id),
@@ -657,6 +679,7 @@ class Database:
                     source,
                     project_id,
                     self._day_from_ts(int(ts)),
+                    (context or None),
                     remote_attendance_id,
                     remote_project_id,
                     remote_project_name,
@@ -696,16 +719,22 @@ class Database:
 
     def get_input_events_with_remote_details(
         self, start_ts: int, end_ts: int
-    ) -> list[tuple[int, str, str, int | None, str | None, str | None, str | None]]:
-        """Return local and server Remote Work attribution for activity evidence."""
-        def op(conn: sqlite3.Connection) -> list[tuple[int, str, str, int | None, str | None, str | None, str | None]]:
+    ) -> list[tuple[int, str, str, int | None, str | None, str | None, str | None, str]]:
+        """Return local and Server Remote Work attribution for activity evidence.
+
+        The trailing element is the local ``context`` label (browser tab /
+        meeting provider). It is last on purpose: every existing caller unpacks
+        the first seven positions and keeps working unchanged.
+        """
+        def op(conn: sqlite3.Connection) -> list[tuple[int, str, str, int | None, str | None, str | None, str | None, str]]:
             cursor = conn.cursor()
             cursor.execute(
                 """
                 SELECT ts, COALESCE(app_name, 'Unknown') AS app,
                        COALESCE(source, 'input') AS src,
                        project_id, remote_attendance_id,
-                       remote_project_id, remote_project_name
+                       remote_project_id, remote_project_name,
+                       COALESCE(context, '') AS context
                 FROM input_events
                 WHERE ts >= ? AND ts < ?
                 ORDER BY ts ASC
@@ -724,6 +753,7 @@ class Database:
                         str(row["remote_attendance_id"]) if row["remote_attendance_id"] is not None else None,
                         str(row["remote_project_id"]) if row["remote_project_id"] is not None else None,
                         str(row["remote_project_name"]) if row["remote_project_name"] is not None else None,
+                        str(row["context"] or ""),
                     )
                 )
             return rows
@@ -873,6 +903,46 @@ class Database:
                         str(row["src"]),
                         int(pid) if pid is not None else None,
                         str(rid) if rid is not None and str(rid).strip() else None,
+                    )
+                )
+            return rows
+
+        return self._execute_with_retry(op)
+
+    def get_input_events_with_context(
+        self, start_ts: int, end_ts: int
+    ) -> list[tuple[int, str, str, int | None, str | None, str]]:
+        """Like :meth:`get_input_events_with_details` plus the local ``context``.
+
+        The extra sixth element is the browser-tab / meeting label. It is a
+        separate method so the documented five-element contract of
+        ``get_input_events_with_details`` stays intact for every existing caller.
+        """
+        def op(conn: sqlite3.Connection) -> list[tuple[int, str, str, int | None, str | None, str]]:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT ts, COALESCE(app_name, 'Unknown') AS app,
+                       COALESCE(source, 'input') AS src,
+                       project_id, remote_project_id, context
+                FROM input_events
+                WHERE ts >= ? AND ts < ?
+                ORDER BY ts ASC
+                """,
+                (int(start_ts), int(end_ts)),
+            )
+            rows = []
+            for row in cursor.fetchall():
+                pid = row["project_id"]
+                rid = row["remote_project_id"]
+                rows.append(
+                    (
+                        int(row["ts"]),
+                        str(row["app"]),
+                        str(row["src"]),
+                        int(pid) if pid is not None else None,
+                        str(rid) if rid is not None and str(rid).strip() else None,
+                        str(row["context"] or ""),
                     )
                 )
             return rows
@@ -1119,6 +1189,7 @@ class Database:
         original_start_epoch: int,
         original_end_epoch: int,
         payload: dict[str, Any],
+        context: str | None = None,
     ) -> str:
         """Store a Segment and queue it in one transaction (no crash window)."""
         now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -1130,10 +1201,10 @@ class Database:
                 """
                 INSERT INTO remote_activity_segments (
                     segment_id, attendance_id, project_id, project_name, application,
-                    start_utc, end_utc, original_start_epoch, original_end_epoch,
+                    context, start_utc, end_utc, original_start_epoch, original_end_epoch,
                     payload_hash, created_at_utc, updated_at_utc
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
                 ON CONFLICT(segment_id) DO NOTHING
                 """,
                 (
@@ -1142,6 +1213,7 @@ class Database:
                     project_id,
                     project_name,
                     application,
+                    context or None,
                     start_utc,
                     end_utc,
                     int(original_start_epoch),
@@ -1328,7 +1400,7 @@ class Database:
             row = conn.execute(
                 """
                 SELECT segment_id, attendance_id, project_id, project_name, application,
-                       start_utc, end_utc, original_start_epoch, original_end_epoch
+                       context, start_utc, end_utc, original_start_epoch, original_end_epoch
                 FROM remote_activity_segments WHERE segment_id = ?
                 """,
                 (str(segment_id),),

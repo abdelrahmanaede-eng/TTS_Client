@@ -45,6 +45,21 @@ Latest verified result: **521 passed** (2026-12-01).
 4. Generate input for a few minutes.
 5. Confirm the local database has no new activity for this period and the total stays 0.
 
+### A2. Missing Clock-in prompt: hide, come back, opt out
+1. Open TTS inside shift hours without clocking in. Confirm the warning banner appears.
+2. Press **✕** (or Escape). Confirm the banner closes and does *not* return on the next
+   Server poll, and the log shows `MissingClockin: Banner dismissed`.
+3. Restart TTS inside the same shift. Confirm the banner stays hidden.
+4. Clock in on the mobile app. Confirm the green **"You are now working Remote"** banner
+   replaces the prompt and the dismissal is cleared (`missing_clockin_dismissed.json` gone).
+5. While a shift is running with no clock-in, confirm the tray menu offers
+   **Clock-in — check again**. It must appear after **✕** and after
+   **I don't want to record work**.
+6. Choose it with no clock-in: the banner returns with "Clock-in not found yet".
+7. Choose it after clocking in on the phone: the banner turns green and recording starts.
+8. Choose **I don't want to record work** → confirm the banner closes, nothing is recorded,
+   and the tray entry from step 5 is still there.
+
 ### B. Clocked in
 1. Clock in through ERP/Mobile until the Server reports active attendance.
 2. Confirm the tray total starts incrementing from local captured activity.
@@ -66,6 +81,30 @@ Latest verified result: **521 passed** (2026-12-01).
    `MC State: REMOTE_ACTIVE -> CLOCKED_OUT`, and no "you opened TTS without clocking in" banner
    replaces it.
 5. Clock in again later in the same shift and confirm the banner returns and time is recorded.
+
+### D2. Automatic clock-out after five minutes away
+1. Clock in on the mobile and confirm the tray shows the green Remote Active banner.
+2. Leave the keyboard and mouse untouched. Confirm the icon turns **Idle** at the Server's
+   idle threshold (3 min by default), and that nothing is closed yet.
+3. At **five minutes** confirm the log shows `AwayClockOut: closing attendance <id> after ~300s away`,
+   the notification **"Auto Clock-out"** appears with the "no activity for 5 minutes" wording,
+   the green banner closes, and the local total stops.
+4. Return to the machine. Confirm the warning banner says **"You were clocked out automatically"**
+   (not "you opened TTS without clocking in") and asks for a clock-in from the mobile.
+5. Clock in again on the mobile, press **I clocked in — Retry**, and confirm the green banner
+   returns and recording resumes.
+6. Press **Win+L** and wait. Confirm the countdown starts at the *lock*, not from the 30-minute
+   idle floor: the session closes five minutes after the lock, not immediately.
+7. Come back before five minutes and confirm nothing was closed (the timer resets on any input).
+8. While clocked in, quit TTS (or shut the machine down) and reopen it after five minutes.
+   Confirm that if the Server closed the session (`autoClockOut`) the prompt is shown on return,
+   and that a *manual* clock-out on the phone (or the Server's end-of-day close) stays silent.
+9. Stop the Server (or block the network) while clocked in and away. Confirm the client logs the
+   failure, shows **"Auto Clock-out"** with the "could not clock you out" wording once, keeps the
+   session open, and retries no more than once a minute.
+10. Join a Teams/Zoom call and leave the keyboard alone for ten minutes. Confirm nothing is closed
+   (the tracker reports an open meeting session), and that the five minutes start again after the
+   call ends.
 
 ### E. Targets and raw-data access
 1. Open Settings and confirm there is no Daily/Weekly/Monthly target field.

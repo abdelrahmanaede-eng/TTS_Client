@@ -406,6 +406,10 @@ class DashboardDataService:
         self._cache: dict[str, _CachedDashboardSnapshot] = {}
         self._cache_lock = threading.Lock()
         self._fetch_lock = threading.Lock()
+        #: The zone the Server reported last (the employee's shift zone). It
+        #: defines "today" here so the Desktop and the Admin dashboard agree,
+        #: even on a device set to another zone.
+        self._server_zone: str | None = None
 
     @property
     def api_client(self) -> TrackerApiClient | None:
@@ -416,11 +420,31 @@ class DashboardDataService:
         with self._cache_lock:
             if value is not self._api_client:
                 self._cache.clear()
+                self._server_zone = None
             self._api_client = value
 
     def clear_cache(self) -> None:
         with self._cache_lock:
             self._cache.clear()
+            self._server_zone = None
+
+    def today(self) -> date:
+        """Today in the Server's zone, falling back to the device date.
+
+        The Server owns the day boundary (the employee's plan zone). Using the
+        device date here asked for "tomorrow" on a device ahead of the plan
+        zone, and the dashboard answered with an empty day.
+        """
+        with self._cache_lock:
+            zone_id = self._server_zone
+        if zone_id:
+            try:
+                from zoneinfo import ZoneInfo
+
+                return datetime.now(ZoneInfo(zone_id)).date()
+            except Exception:
+                logger.debug("Unusable Server zone %r for the dashboard date.", zone_id)
+        return date.today()
 
     @staticmethod
     def _fetch_dashboard_with_retry(
@@ -471,7 +495,7 @@ class DashboardDataService:
         force_refresh: bool = False,
         time_zone_id: str | None = None,
     ) -> dict[str, Any]:
-        d = target_date or date.today()
+        d = target_date or self.today()
 
         client = self._api_client
         if client is None:
@@ -528,6 +552,8 @@ class DashboardDataService:
                         fetched_monotonic=_time.monotonic(),
                         fetched_at_utc=fetched_at_utc,
                     )
+                    if dto.time_zone_id:
+                        self._server_zone = dto.time_zone_id
                 return normalized
             except Exception as exc:
                 if isinstance(exc, TrackerReauthenticationRequired):
@@ -627,6 +653,16 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
         )
         logger.debug("DashboardServer: %s - " + format, self.client_address[0], *safe)
 
+    def _send_official(self, official: dict[str, Any]) -> None:
+        """Write one ``/api/official`` payload (fresh or briefly cached)."""
+        body = json.dumps(official, ensure_ascii=False).encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def do_GET(self) -> None:
         client_ip = self.client_address[0]
         if client_ip not in ("127.0.0.1", "localhost", "::1"):
@@ -669,7 +705,9 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path in ("/", "/dashboard"):
             try:
                 date_str = params.get("date", [None])[0]
-                target_d = date.fromisoformat(date_str) if date_str else date.today()
+                # No date asked: let the service resolve "today" in the Server's
+                # zone, so the page never opens on a day the Server calls empty.
+                target_d = date.fromisoformat(date_str) if date_str else None
                 data = srv.dashboard_service.get_dashboard_data(target_date=target_d)
                 html_str = generate_dashboard_html(
                     data,
@@ -693,7 +731,11 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/official":
             try:
                 date_str = params.get("date", [None])[0]
-                target_d = date.fromisoformat(date_str) if date_str else date.today()
+                target_d = (
+                    date.fromisoformat(date_str)
+                    if date_str
+                    else srv.dashboard_service.today()
+                )
                 api_client = getattr(srv, "api_client", None)
                 if api_client is None:
                     body = json.dumps({
@@ -731,13 +773,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     "timeline_window": _win,
                     "trend": trend,
                 }
-                body = json.dumps(official, ensure_ascii=False).encode("utf-8")
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Cache-Control", "no-store")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                self._send_official(official)
             except Exception as exc:
                 from time_tracker.system.tts_api import TrackerApiError, TrackerReauthenticationRequired
 
@@ -767,7 +803,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
         if parsed.path == "/api/data":
             try:
                 date_str = params.get("date", [None])[0]
-                target_d = date.fromisoformat(date_str) if date_str else date.today()
+                target_d = date.fromisoformat(date_str) if date_str else None
                 force_refresh = params.get("refresh", ["0"])[0] in ("1", "true", "yes")
                 data = srv.dashboard_service.get_dashboard_data(
                     target_date=target_d,
@@ -813,6 +849,20 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
         self.send_error(404, "Not Found")
 
 
+class _ThreadingDashboardServer(socketserver.ThreadingTCPServer):
+    """One thread per request.
+
+    The page asks for ``/api/official`` (three Server calls), ``/api/data`` and
+    ``/api/ping`` at once, and a single Server call can take tens of seconds.
+    With the previous single-threaded server the page serialised all of them and
+    one slow call made the rest look dead.
+    """
+
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 16
+
+
 class DashboardServer:
     def __init__(
         self,
@@ -827,7 +877,7 @@ class DashboardServer:
         self.dashboard_service = DashboardDataService(api_client)
         self.token = secrets.token_hex(16)
         self.theme = normalize_dashboard_theme(getattr(config, "dashboard_theme", DEFAULT_DASHBOARD_THEME))
-        self._httpd = socketserver.TCPServer(("127.0.0.1", port), _DashboardHttpHandler)
+        self._httpd = _ThreadingDashboardServer(("127.0.0.1", port), _DashboardHttpHandler)
         self._httpd.dashboard_instance = self  # type: ignore
         self.port: int = self._httpd.server_address[1]
         self._thread = threading.Thread(target=self._httpd.serve_forever, name="DashboardServerThread", daemon=True)

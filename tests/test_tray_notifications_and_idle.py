@@ -16,6 +16,7 @@ from time_tracker.system.tts_api import (
     TrackerHelloData,
     TrackerOvertimeDecision,
     TrackerServerSettings,
+    TrackerSessionClosed,
     TrackerShift,
     TrackerWorkSession,
     parse_overtime_decision,
@@ -378,3 +379,90 @@ def test_parse_overtime_decision_reads_optional_review_fields() -> None:
 
     minimal = parse_overtime_decision({"requestId": "482", "status": "Rejected"})
     assert minimal.reviewed_at_utc is None and minimal.reason is None
+
+
+# ---------------------------------------------------------------------------
+# P2-1 — the Server's close reason and replayed decisions
+# ---------------------------------------------------------------------------
+
+
+def test_session_closed_notifies_once_with_the_project_switch_wording(tmp_path: Path) -> None:
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    closed = TrackerSessionClosed(
+        attendance_id="812",
+        project_name="ERP",
+        close_reason="projectSwitch",
+        close_source="project_switch",
+    )
+
+    tray._on_signalr_session_closed(closed)
+
+    assert len(notifications) == 1
+    assert "switched project" in notifications[0][0]
+    assert notifications[0][1] == t("notif_session_closed_title", "en")
+
+    # SessionChanged(null) announces the same close: one message, not two.
+    tray._on_signalr_session_closed(closed)
+    assert len(notifications) == 1
+
+
+def test_admin_override_has_its_own_wording(tmp_path: Path) -> None:
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._on_signalr_session_closed(
+        TrackerSessionClosed(attendance_id="99", close_reason="adminOverride")
+    )
+    assert len(notifications) == 1
+    assert "administrator" in notifications[0][0]
+
+
+def test_hello_last_closed_session_is_silent_when_nothing_was_recording(tmp_path: Path) -> None:
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._had_active_remote_session = False
+    snapshot = TrackerHelloData(
+        session=None,
+        settings=None,
+        shift=None,
+        holidays=(),
+        server_time_utc=None,
+        last_closed_session=TrackerSessionClosed(
+            attendance_id="555", close_reason="autoClockOut"
+        ),
+    )
+
+    tray._on_signalr_hello(snapshot)
+
+    assert notifications == []
+    assert "555" in tray._clockout_notifications_seen
+
+
+def test_hello_last_closed_session_is_announced_after_a_local_close(tmp_path: Path) -> None:
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._had_active_remote_session = True
+    snapshot = TrackerHelloData(
+        session=None,
+        settings=None,
+        shift=None,
+        holidays=(),
+        server_time_utc=None,
+        last_closed_session=TrackerSessionClosed(
+            attendance_id="777", close_reason="missedClockOut"
+        ),
+    )
+
+    tray._on_signalr_hello(snapshot)
+
+    assert len(notifications) == 1
+    assert "end of the day" in notifications[0][0]
+
+
+def test_replayed_overtime_decisions_are_announced_once_across_restarts(tmp_path: Path) -> None:
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    decision = TrackerOvertimeDecision(request_id="481", status="Rejected")
+
+    tray._announce_overtime_decisions((decision,))
+    assert len(notifications) == 1
+
+    # Same Hello replayed on the next start: the key was persisted, so silence.
+    restarted, _tracker2, restarted_notifications = _make_tray(tmp_path)
+    restarted._announce_overtime_decisions((decision,))
+    assert restarted_notifications == []

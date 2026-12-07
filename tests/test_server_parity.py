@@ -20,6 +20,8 @@ import tempfile
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from time_tracker.core.calculator import (
     calculate_app_usage,
     calculate_day_metrics,
@@ -161,7 +163,10 @@ def _db_with_session(tmp: str, clock_in: datetime, clock_out: datetime | None) -
 
 def test_day_attendance_windows_reads_the_closed_session() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        clock_in = datetime.utcnow().replace(microsecond=0) - timedelta(hours=2)
+        # A fixed 09:00 UTC anchor: "two hours ago" drifts across local midnight
+        # and the 45-minute session then gets clipped by the day boundary, so
+        # this test used to pass or fail depending on the hour it ran.
+        clock_in = datetime(2026, 3, 10, 9, 0, tzinfo=timezone.utc)
         clock_out = clock_in + timedelta(minutes=45)
         db = _db_with_session(tmp, clock_in, clock_out)
         day = clock_in.astimezone().date()
@@ -175,7 +180,10 @@ def test_day_attendance_windows_reads_the_closed_session() -> None:
 
 def test_open_session_window_ends_at_now() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        clock_in = datetime.utcnow().replace(microsecond=0) - timedelta(minutes=20)
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        clock_in = now_dt - timedelta(minutes=20)
+        if clock_in.astimezone().date() != now_dt.astimezone().date():
+            pytest.skip("the last 20 minutes cross local midnight")
         db = _db_with_session(tmp, clock_in, None)
         day = clock_in.astimezone().date()
 

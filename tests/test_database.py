@@ -83,7 +83,18 @@ class TestDatabase(unittest.TestCase):
             )
             self.assertEqual(
                 rows,
-                [(1_700_000_000, "chrome.exe", "input", local_project, "123", "25", "ERP Project")],
+                [
+                    (
+                        1_700_000_000,
+                        "chrome.exe",
+                        "input",
+                        local_project,
+                        "123",
+                        "25",
+                        "ERP Project",
+                        "",
+                    )
+                ],
             )
 
     def test_input_events_and_sessions(self) -> None:

@@ -158,6 +158,41 @@ class TestOnlineUpdateSource(unittest.TestCase):
             self.assertEqual(info.sha256, "a" * 64)
             self.assertEqual(info.notes, "Bug fixes")
 
+    def test_fallback_download_url_keeps_the_dotted_release_tag(self) -> None:
+        """No ``download_url`` in the manifest must still point at the real tag.
+
+        ``build_installer.bat`` writes ``version.json`` without ``download_url``,
+        so this fallback is the normal path for a locally built release. The tag
+        is ``v1.5.4``; ``safe_version_slug`` turns it into ``v1_5_4``, which 404s.
+        """
+        manifest = {
+            "version": "1.5.4",
+            "installer": "TimeTracker_Setup.exe",
+            "sha256": "a" * 64,
+        }
+        with mock.patch.object(updater, "read_manifest", return_value=manifest):
+            info = check_for_update(
+                "https://raw.githubusercontent.com/owner/repo/main/version.json", "1.5.3"
+            )
+        assert info is not None
+        self.assertEqual(
+            info.download_url,
+            "https://github.com/owner/repo/releases/download/v1.5.4/TimeTracker_Setup.exe",
+        )
+        self.assertNotIn("v1_5_4", info.download_url)
+
+    def test_fallback_download_url_accepts_a_v_prefixed_version(self) -> None:
+        manifest = {"version": "v2.0.1", "installer": "Setup.exe", "sha256": "b" * 64}
+        with mock.patch.object(updater, "read_manifest", return_value=manifest):
+            info = check_for_update(
+                "https://raw.githubusercontent.com/owner/repo/main/version.json", "1.9.9"
+            )
+        assert info is not None
+        self.assertEqual(
+            info.download_url,
+            "https://github.com/owner/repo/releases/download/v2.0.1/Setup.exe",
+        )
+
     def test_download_installer_verification(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             dest = Path(tmp_dir) / "downloaded.exe"

@@ -36,6 +36,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable
 
 from time_tracker.core.database import Database
+from time_tracker.core.meeting_detect import meeting_provider_for
 from time_tracker.core.remote_capture import segment_wire_payload, split_segment_window
 from time_tracker.system.tts_api import TrackerApiError
 
@@ -358,12 +359,19 @@ class RemoteUploader:
         new_id = str(uuid.uuid4())
         new_start_utc = _format_epoch(new_start)
         new_end_utc = _format_epoch(new_end)
+        # The label travels with the re-split Segment: it was already accepted
+        # by the Server on the original row, so it is re-sent as-is.
+        context = segment.get("context")
+        meeting_provider = meeting_provider_for(context)
         payload = segment_wire_payload(
             segment_id=new_id,
             attendance_id=segment["attendance_id"],
             application=segment.get("application"),
             start_utc=new_start_utc,
             end_utc=new_end_utc,
+            context=context,
+            is_meeting=meeting_provider is not None,
+            meeting_provider=meeting_provider,
         )
         self.db.persist_remote_segment(
             segment_id=new_id,
@@ -371,6 +379,7 @@ class RemoteUploader:
             project_id=segment.get("project_id"),
             project_name=segment.get("project_name"),
             application=segment.get("application"),
+            context=context,
             start_utc=new_start_utc,
             end_utc=new_end_utc,
             original_start_epoch=new_start,

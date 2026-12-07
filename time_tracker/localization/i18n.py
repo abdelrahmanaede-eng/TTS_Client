@@ -37,6 +37,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_breaks": "Break: {time}",
         "menu_overtime": "Overtime: {time}",
         "menu_top_app": "Top App: {app}",
+        "menu_current_app": "Now: {app}",
 
         # Tray Actions
         "action_start_meeting": "Start Meeting",
@@ -70,12 +71,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Notifications
         "notif_meeting_started": "Meeting started. Input tracking paused for meetings.",
         "notif_meeting_ended": "Meeting ended — {duration}.",
+        "meeting_note_auto": "Meeting · {provider} on {app}",
+        "notif_meeting_auto_started": "Meeting detected: {meeting}. It is being recorded as a meeting.",
+        "notif_meeting_auto_ended": "Meeting ended — {duration}.",
         "notif_meeting_reminder": "Meeting has been running for {duration}. Is it still active?",
         "notif_stretch": "You have been active for 2 hours straight! Take a 2-minute stretch.",
         "notif_remote_clockout": "The TTS Server confirmed your mobile clock-out. Activity recording has stopped.",
         "notif_remote_clockout_title": "TTS Server",
         "notif_auto_clockout": "The TTS Server ended your session automatically because the connection was lost. Activity recording has stopped and your data is saved locally.",
         "notif_auto_clockout_title": "Auto Clock-out",
+        "notif_auto_clockout_away": "No activity on this device for {minutes} minutes, so TTS clocked you out automatically. What you worked is saved. Clock in again from the mobile app when you are back.",
+        "notif_auto_clockout_failed": "TTS could not clock you out automatically (the Server did not confirm). You are still clocked in, and it will try again.",
+        "notif_session_closed_title": "Session ended",
+        "notif_session_closed_missed": "The TTS Server closed your session at the end of the day because no clock-out was recorded. Activity recording has stopped and your data is saved locally.",
+        "notif_session_closed_project_switch": "You switched project, so the TTS Server closed the previous session. Activity recording has stopped and your data is saved locally.",
+        "notif_session_closed_admin": "An administrator closed your session on the TTS Server. Activity recording has stopped and your data is saved locally.",
         "notif_missing_clockin": "You opened TTS during your shift without clocking in. Please clock in on the mobile app.",
         "notif_missing_clockin_title": "Missing Clock-in",
         "notif_remote_active": "You are now working Remote on project: {project}.",
@@ -247,6 +257,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "feat_auto_export": "Automatic weekly Excel report export on weekends",
         "feat_auto_backup": "Automatic weekly database backup in Documents folder",
         "feat_app_tracking": "Track active foreground application names (e.g. Excel, Chrome)",
+        "feat_window_context": "Show which browser tab was open (e.g. Chrome · YouTube) — kept on this PC only",
+        "feat_meeting_detect": "Detect meetings automatically (Zoom, Teams, Meet) and record them as meetings",
         "feat_active_check": "Presence check ('Are you active?' popup)",
         "lbl_active_check_interval": "Check interval:",
         "hint_active_check_server": "Your organization credits up to {minutes} min per confirmation, so the interval can be 1 to {minutes} minutes.",
@@ -327,6 +339,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_breaks": "استراحة: {time}",
         "menu_overtime": "وقت إضافي: {time}",
         "menu_top_app": "أكثر برنامج: {app}",
+        "menu_current_app": "الآن: {app}",
 
         # Tray Actions
         "action_start_meeting": "بدء اجتماع",
@@ -360,12 +373,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # Notifications
         "notif_meeting_started": "تم بدء الاجتماع. تتبع الإدخال موقوف لصالح الاجتماع.",
         "notif_meeting_ended": "انتهى الاجتماع — المدة: {duration}.",
+        "meeting_note_auto": "اجتماع · {provider} على {app}",
+        "notif_meeting_auto_started": "تم رصد اجتماع: {meeting}. يتم تسجيله كاجتماع.",
+        "notif_meeting_auto_ended": "انتهى الاجتماع — المدة: {duration}.",
         "notif_meeting_reminder": "الاجتماع مستمر منذ {duration}. هل ما زال قائماً؟",
         "notif_stretch": "لقد عملت لمدة ساعتين متواصلتين! خذ دقيقتين راحة وتمدد.",
         "notif_remote_clockout": "أكد خادم TTS تسجيل خروجك من الهاتف. تم إيقاف تسجيل النشاط.",
         "notif_remote_clockout_title": "خادم TTS",
         "notif_auto_clockout": "أنهى خادم TTS جلستك تلقائياً بسبب انقطاع الاتصال. تم إيقاف تسجيل النشاط، وبياناتك محفوظة محلياً.",
         "notif_auto_clockout_title": "تسجيل خروج تلقائي",
+        "notif_auto_clockout_away": "مفيش نشاط على الجهاز من {minutes} دقائق، فتم تسجيل خروجك تلقائيًا. اللي اشتغلته محفوظ. اعمل Clock-in تاني من الموبايل أول ما ترجع.",
+        "notif_auto_clockout_failed": "تعذّر على TTS إنه يسجّل خروجك تلقائيًا (السيرفر مردّش). لسه مسجّل دخول، وهيحاول تاني.",
+        "notif_session_closed_title": "انتهت الجلسة",
+        "notif_session_closed_missed": "أغلق خادم TTS جلستك في نهاية اليوم لعدم تسجيل خروج. تم إيقاف تسجيل النشاط، وبياناتك محفوظة محلياً.",
+        "notif_session_closed_project_switch": "قمت بتغيير المشروع، فأنهى خادم TTS الجلسة السابقة. تم إيقاف تسجيل النشاط، وبياناتك محفوظة محلياً.",
+        "notif_session_closed_admin": "أغلق أحد المسؤولين جلستك على خادم TTS. تم إيقاف تسجيل النشاط، وبياناتك محفوظة محلياً.",
         "notif_missing_clockin": "لقد فتحت برنامج TTS أثناء الشيفت بدون تسجيل حضور. يُرجى عمل Clock-in من تطبيق الهاتف.",
         "notif_missing_clockin_title": "تنبيه عدم تسجيل الحضور",
         "notif_remote_active": "أنت الآن تعمل Remote على مشروع: {project}.",
@@ -537,6 +559,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "feat_auto_export": "تصدير تقرير Excel تلقائياً نهاية كل أسبوع",
         "feat_auto_backup": "أخذ نسخة احتياطية من قاعدة البيانات أسبوعياً في Documents",
         "feat_app_tracking": "تتبع أسماء التطبيقات النشطة في المقدمة (مثل Excel، Chrome)",
+        "feat_window_context": "إظهار تبويب المتصفح المفتوح (مثل Chrome · YouTube) — يُحفظ على هذا الجهاز فقط",
+        "feat_meeting_detect": "رصد الاجتماعات تلقائياً (Zoom، Teams، Meet) وتسجيلها كاجتماعات",
         "feat_active_check": "التحقق الدوري من النشاط والوجود ('هل ما زلت تعمل؟')",
         "lbl_active_check_interval": "فترة التحقق:",
         "hint_active_check_server": "الجهة المسؤولة تحتسب حتى {minutes} دقايق لكل تأكيد، فالفترة تقدر تكون من 1 لـ {minutes} دقيقة.",
@@ -673,7 +697,7 @@ TRANSLATIONS["en"].update({
     "overtime.reason_required": "A reason is required to start overtime.",
     "overtime.clock_in_blocked": "The server blocked clock-in on this overtime request.",
     "overtime.project_closed": (
-        "This project is archived and no longer accepts attendance. "
+        'The project "{project}" is archived and no longer accepts attendance. '
         "Pick another project, or ask your manager to reactivate it."
     ),
     "overtime.generic": "The server rejected the overtime request ({code}): {message}",
@@ -716,7 +740,7 @@ TRANSLATIONS["ar"].update({
     "overtime.reason_required": "يلزم إدخال سبب لبدء الوقت الإضافي.",
     "overtime.clock_in_blocked": "منع السيرفر تسجيل الحضور على طلب الوقت الإضافي هذا.",
     "overtime.project_closed": (
-        "هذا المشروع مؤرشف ولم يعد يقبل تسجيل الحضور. "
+        "المشروع «{project}» مؤرشف ولم يعد يقبل تسجيل الحضور. "
         "اختر مشروعًا آخر، أو اطلب من مديرك إعادة تنشيطه."
     ),
     "overtime.generic": "رفض السيرفر طلب الوقت الإضافي ({code}): {message}",
@@ -731,9 +755,20 @@ TRANSLATIONS["en"].update({
         "You are inside your shift hours, but there is no active Clock-in. "
         "Please clock in on the mobile app first so your hours are counted."
     ),
+    "banner_auto_closed_title": "You were clocked out automatically",
+    "banner_auto_closed_message": (
+        "No activity on this device for {minutes} minutes, so your session was "
+        "closed automatically. Clock in again on the mobile app so the rest of "
+        "your hours are counted."
+    ),
     "banner_expected_project": "Expected project: {project}",
     "banner_btn_retry": "I clocked in — Retry",
     "banner_btn_optout": "I don't want to record work",
+    "banner_dismiss_hint": (
+        "Not clocked in yet? You can close this and check again any time from "
+        "the tray icon."
+    ),
+    "action_clockin_check": "Clock-in — check again",
     "banner_help_link": "Why do I need to Clock-in?",
     "banner_help_title": "Clock-in Required",
     "banner_help_body": (
@@ -762,9 +797,19 @@ TRANSLATIONS["ar"].update({
         "أنت داخل ساعات العمل، لكن مفيش Clock-in نشط. "
         "لازم تعمل Clock-in من الموبايل الأول علشان يتم احتساب الساعات."
     ),
+    "banner_auto_closed_title": "تم تسجيل خروجك تلقائيًا",
+    "banner_auto_closed_message": (
+        "مفيش نشاط على الجهاز من {minutes} دقائق، فتم تسجيل الخروج تلقائيًا. "
+        "اعمل Clock-in تاني من الموبايل علشان باقي ساعاتك تتحسب."
+    ),
     "banner_expected_project": "المشروع المتوقع: {project}",
     "banner_btn_retry": "عملت Clock-in — إعادة المحاولة",
     "banner_btn_optout": "مش عايز أسجل الشغل",
+    "banner_dismiss_hint": (
+        "لسه مش عامل Clock-in؟ تقدر تقفل الرسالة دي وتتحقق تاني في أي وقت "
+        "من أيقونة التطبيق في شريط المهام."
+    ),
+    "action_clockin_check": "Clock-in — تحقق مرة أخرى",
     "banner_help_link": "ليه محتاج Clock-in؟",
     "banner_help_title": "Clock-in مطلوب",
     "banner_help_body": (

@@ -127,6 +127,11 @@ class TrackerServerSettings:
     app_tracking: bool
     idle_threshold_seconds: int
     presence_check_minutes: int
+    #: Capability flag, not a policy: ``True`` means the Server understands the
+    #: optional ``context`` / ``isMeeting`` / ``meetingProvider`` Segment fields.
+    #: Parsed leniently and defaulted to ``False`` so an older Server — which
+    #: never sends the field — keeps receiving exactly the payload it always got.
+    activity_context_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -274,6 +279,28 @@ class TrackerOvertimeDecision:
     status: str
     reviewed_at_utc: str | None = None
     reason: str | None = None
+
+
+@dataclass(frozen=True)
+class TrackerSessionClosed:
+    """A remote session the Server closed, and why.
+
+    Sent twice by the Server: as the ``SessionClosed`` hub event and as
+    ``Hello.lastClosedSession`` (closed within the last 24 hours). It is
+    information only — the state change itself arrives as ``SessionChanged``
+    (null) — but without it the employee is never told *why* recording stopped
+    (mobile clock-out, automatic close, project switch, admin override).
+    """
+    attendance_id: str
+    project_id: str | None = None
+    project_name: str | None = None
+    check_in_utc: str | None = None
+    clock_out_utc: str | None = None
+    #: ``employeeClockOut`` / ``autoClockOut`` / ``missedClockOut`` /
+    #: ``projectSwitch`` / ``adminOverride``, or ``None`` when the Server is silent.
+    close_reason: str | None = None
+    #: Raw Server source (``manual``, ``shift_end``, ``day_final``, …).
+    close_source: str | None = None
 
 
 #: ``status`` values that mean "this project no longer takes attendance".
@@ -428,6 +455,11 @@ class TrackerHelloData:
     #: Recent work dates with their finality metadata (``Hello.days``). Empty
     #: when the Server omits the field, which keeps the previous behaviour.
     days: tuple[TrackerDayStatus, ...] = ()
+    #: A session the Server closed in the last 24 hours (2026-12-02 contract).
+    #: ``None`` when the Server omits it, so an older Server behaves as before.
+    last_closed_session: TrackerSessionClosed | None = None
+    #: Overtime decisions the employee may not have seen yet (approved/rejected).
+    recent_overtime_decisions: tuple[TrackerOvertimeDecision, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -692,19 +724,37 @@ class TrackerApiClient:
         self,
         attendance_id: int,
         reason: str = "Stopped overtime from TTS Desktop",
+        departure: str | None = None,
     ) -> TrackerClockOutResult:
-        """Close a Remote Work session; a reason prevents EarlyReasonRequired."""
+        """Close a Remote Work session; a reason prevents EarlyReasonRequired.
+
+        ``departure`` is the employee's answer to an early clock-out
+        (``break`` / ``leavingEarly`` / ``movingProject``, D49). It is only
+        meaningful for a regular session, and it is only sent when the caller
+        passes one: the Server skips early/late scoring for overtime and
+        mission sessions (``AttendanceServices`` guards the block with
+        ``!record.IsOvertime``), so the Desktop's overtime clock-out must not
+        claim "leaving early" — that would describe the punch wrongly the
+        first time this helper is reused for a regular session.
+        """
+        body: dict[str, object] = {
+            "attendanceId": int(attendance_id),
+            "isWorkFromHome": True,
+            "latitude": 0,
+            "longitude": 0,
+            "reason": str(reason or "").strip() or "Stopped overtime from TTS Desktop",
+        }
+        if departure is not None:
+            normalized = str(departure).strip()
+            if normalized.lower() not in {"break", "leavingearly", "movingproject"}:
+                raise ValueError(
+                    "departure must be 'break', 'leavingEarly' or 'movingProject'."
+                )
+            body["departure"] = normalized
         payload = self._authorized_request(
             "POST",
             "/api/Attendance/clock-out",
-            {
-                "attendanceId": int(attendance_id),
-                "isWorkFromHome": True,
-                "latitude": 0,
-                "longitude": 0,
-                "departure": "leavingEarly",
-                "reason": str(reason or "").strip() or "Stopped overtime from TTS Desktop",
-            },
+            body,
         )
         return parse_clock_out_result(payload)
 
@@ -743,20 +793,29 @@ class TrackerApiClient:
         target_date: date | None = None,
         time_zone_id: str | None = None,
     ) -> TrackerClientDashboard:
-        """Fetch the Server-computed desktop dashboard payload."""
+        """Fetch the Server-computed desktop dashboard payload.
+
+        ``time_zone_id`` is sent **only when the caller passes one**. It used to
+        default to the device zone, which had two costs:
+
+        1. it overrode the employee's plan zone, so the Desktop could disagree
+           with the Admin dashboard (and with payroll) for a device set to
+           another zone;
+        2. the Server treats an explicit zone as "compute live" and skips the
+           stored day summaries (``TtsClientDashboardService.GetAsync``), so
+           every open recomputed ~90 days.
+
+        ``None`` now means "the Server decides", which is its documented default
+        (the employee's shift zone). A caller that really wants another zone
+        still passes it explicitly.
+        """
         if target_date is not None and (not isinstance(target_date, date) or isinstance(target_date, datetime)):
             raise TypeError("target_date must be a date or None.")
         params: dict[str, str] = {}
         if target_date is not None:
             params["date"] = target_date.isoformat()
-        tz = time_zone_id
-        if tz is None:
-            try:
-                tz = local_time_zone_id()
-            except TrackerApiError:
-                tz = None
-        if tz:
-            params["timeZoneId"] = tz
+        if time_zone_id:
+            params["timeZoneId"] = str(time_zone_id)
         query = f"?{urllib.parse.urlencode(params)}" if params else ""
         payload = self._authorized_request(
             "GET",
@@ -945,6 +1004,27 @@ def parse_hello(payload: Any) -> TrackerHelloData:
     if server_time_parsed is not None:
         server_time = _format_utc_iso(server_time_parsed)
 
+    # Both fields are additions to the documented Hello: a malformed value must
+    # never reject an otherwise usable Hello (sign-in and capture come first).
+    last_closed: TrackerSessionClosed | None = None
+    raw_closed = data.get("lastClosedSession")
+    if raw_closed is not None:
+        try:
+            last_closed = parse_session_closed(raw_closed)
+        except TrackerApiError as exc:
+            logger.warning("Ignoring an unusable Hello lastClosedSession: %s", exc.message)
+
+    decisions: list[TrackerOvertimeDecision] = []
+    raw_decisions = data.get("recentOvertimeDecisions")
+    if isinstance(raw_decisions, list):
+        for entry in raw_decisions:
+            try:
+                decisions.append(parse_overtime_decision(entry))
+            except TrackerApiError as exc:
+                logger.warning("Ignoring an unusable Hello overtime decision: %s", exc.message)
+    elif raw_decisions is not None:
+        logger.warning("Hello recentOvertimeDecisions is not a list; ignoring it.")
+
     return TrackerHelloData(
         session=parse_session(data["session"]),
         settings=parse_settings(data["settings"]),
@@ -956,6 +1036,8 @@ def parse_hello(payload: Any) -> TrackerHelloData:
         result_version=_optional_scalar(data.get("resultVersion")),
         shift_reason=_optional_string(data.get("shiftReason")),
         days=_parse_hello_days(data.get("days")),
+        last_closed_session=last_closed,
+        recent_overtime_decisions=tuple(decisions),
     )
 
 
@@ -1048,6 +1130,28 @@ def parse_overtime_decision(value: Any) -> TrackerOvertimeDecision:
     )
 
 
+def parse_session_closed(value: Any) -> TrackerSessionClosed:
+    """Parse ``SessionClosed`` / ``Hello.lastClosedSession`` (2026-12-02).
+
+    ``attendanceId`` is the only required field: it identifies which session
+    ended. Everything else is information the Desktop shows when present and
+    silently omits when not, so a minimal Server payload still works.
+    """
+    data = _require_object(value, "Session closed payload")
+    attendance_id = _required_id(data, "attendanceId")
+    if attendance_id is None:
+        raise _invalid_response("Session closed attendanceId is required.")
+    return TrackerSessionClosed(
+        attendance_id=str(attendance_id),
+        project_id=_optional_id(data.get("projectId")),
+        project_name=_optional_string(data.get("projectName")),
+        check_in_utc=_optional_utc(data.get("checkInUtc"), "Session closed checkInUtc"),
+        clock_out_utc=_optional_utc(data.get("clockOutUtc"), "Session closed clockOutUtc"),
+        close_reason=_optional_string(data.get("closeReason")),
+        close_source=_optional_string(data.get("closeSource")),
+    )
+
+
 def parse_settings(value: Any) -> TrackerServerSettings | None:
     if value is None:
         return None
@@ -1057,6 +1161,9 @@ def parse_settings(value: Any) -> TrackerServerSettings | None:
         app_tracking=_required_bool(data, "appTracking"),
         idle_threshold_seconds=_required_int(data, "idleThresholdSeconds"),
         presence_check_minutes=_required_int(data, "presenceCheckMinutes"),
+        # Lenient on purpose: this is a capability announcement, so a Server
+        # that predates it must keep working with the field simply absent.
+        activity_context_enabled=_optional_bool(data.get("activityContextEnabled")) or False,
     )
 
 

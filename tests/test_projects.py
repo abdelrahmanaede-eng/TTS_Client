@@ -293,7 +293,11 @@ class TestRemoteAttribution(unittest.TestCase):
             )
         records = self.db.get_input_events_with_details(base - 1, base + 1000)
         normalized = normalize_event_records(records)
-        self.assertEqual(len(normalized[0]), 5)
+        # (ts, app, source, project_id, remote_project_id, context) — the local
+        # context label is the trailing sixth element.
+        self.assertEqual(len(normalized[0]), 6)
+        self.assertEqual(normalized[0][4], "101")
+        self.assertEqual(normalized[0][5], "")
         usage = calculate_project_usage(records, grace_seconds=180)
         self.assertTrue(any(item.remote_project_id == "101" for item in usage))
 
@@ -575,6 +579,18 @@ class TestArchivedProjectClockIn(unittest.TestCase):
             message = TRANSLATIONS[lang].get("overtime.project_closed")
             self.assertTrue(message, f"missing overtime.project_closed for {lang}")
             self.assertNotEqual(message, "overtime.project_closed")
+
+
+    def test_project_closed_message_names_the_project(self) -> None:
+        """The employee must see *which* project is archived, not a generic line."""
+        from time_tracker.localization.i18n import TRANSLATIONS, t
+
+        for lang in ("en", "ar"):
+            raw = TRANSLATIONS[lang]["overtime.project_closed"]
+            self.assertIn("{project}", raw, f"overtime.project_closed has no {{project}} in {lang}")
+            rendered = t("overtime.project_closed", lang, project="Bussma ERP")
+            self.assertIn("Bussma ERP", rendered)
+            self.assertNotIn("{project}", rendered)
 
 
 if __name__ == "__main__":

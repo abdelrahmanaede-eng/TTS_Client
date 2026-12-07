@@ -1,0 +1,365 @@
+"""Foreground meeting detection and browser-tab context.
+
+Two jobs, both **local only**:
+
+* **Context** — turn the foreground window title into a short, human label so a
+  browser is not just ``chrome.exe`` but ``chrome.exe · YouTube``. Only browser
+  page titles are kept, capped in length; native applications contribute a label
+  only when they are in a recognised meeting.
+* **Meeting detection** — recognise a real meeting (native client or browser
+  tab) and describe it as ``Google Meet on chrome.exe``.
+
+Nothing in this module talks to the network. The Server receives the executable
+name (``application``) and raw event timestamps; it also receives the short
+context label — but **only** when it advertises ``activityContextEnabled``, and
+never a full window title, a URL, a page body or a keystroke. See
+``docs/SERVER_CHANGES_ACTIVITY_CONTEXT.md`` and ``README.md`` → *Privacy*.
+
+The detector is deliberately conservative: a title must contain a distinctive
+meeting marker (``Meet - …``, ``Zoom Meeting``, ``… | Microsoft Teams`` with a
+meeting/call word, …) before a meeting is recorded, and the meeting must stay
+on screen for ``min_seconds`` before the session is written. A page that merely
+mentions a meeting never starts one.
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass
+
+#: Executables that render web pages in a tab (the title is ``<page> - <browser>``).
+BROWSER_EXECUTABLES = frozenset(
+    {
+        "chrome.exe",
+        "chromium.exe",
+        "msedge.exe",
+        "brave.exe",
+        "firefox.exe",
+        "opera.exe",
+        "opera_gx.exe",
+        "vivaldi.exe",
+        "arc.exe",
+        "librewolf.exe",
+        "waterfox.exe",
+    }
+)
+
+#: Longest label kept for a page title. A window title can be several hundred
+#: characters; storing all of it would make the database the place where the
+#: whole page (and often the whole email subject) ends up.
+MAX_CONTEXT_CHARS = 80
+
+#: Browsers append their own name to the page title. Longest alternatives come
+#: first so `` - Google Chrome`` is not clipped to ``Chrome``.
+_BROWSER_SUFFIX_RE = re.compile(
+    r"\s*(?:[-–—]\s*)?(?:"
+    r"Google Chrome|Chromium|Microsoft Edge(?:\s+(?:Beta|Dev|Canary))?|"
+    r"Mozilla Firefox|Firefox|Brave|Opera GX|Opera|Vivaldi|Arc|LibreWolf|Waterfox"
+    r")\s*$",
+    re.IGNORECASE,
+)
+
+#: Chrome/Firefox group extra tabs as ``and 3 more pages`` in the window title.
+_MORE_PAGES_RE = re.compile(r"\s+and\s+\d+\s+more\s+pages?\s*$", re.IGNORECASE)
+
+#: Leading unread/notification counters: ``(3) Inbox``, ``• Slack``, ``[2] …``.
+_LEADING_MARKER_RE = re.compile(r"^\s*(?:[\(\[]\d+[\)\]]|•|\*)\s*")
+
+#: Titles that carry no information at all.
+_EMPTY_TITLES = frozenset(
+    {
+        "new tab",
+        "new tab page",
+        "untitled",
+        "about:blank",
+        "start page",
+        "chrome",
+        "microsoft edge",
+        "mozilla firefox",
+        "firefox",
+        "brave",
+        "opera",
+        "vivaldi",
+    }
+)
+
+_WHITESPACE_RE = re.compile(r"\s+")
+
+
+@dataclass(frozen=True)
+class MeetingSignal:
+    """A confirmed meeting surface.
+
+    ``provider`` is the product name shown to the employee (``Google Meet``),
+    ``app_name`` the executable it was seen in, and ``surface`` tells whether the
+    meeting runs in a browser tab or in a native client.
+    """
+
+    provider: str
+    app_name: str
+    surface: str  # "browser" | "app"
+
+    def describe(self) -> str:
+        """``Google Meet on chrome.exe`` — the label the session note carries."""
+        return f"{self.provider} on {self.app_name}"
+
+
+#: ``(provider, regex)`` for a meeting running in a browser tab. Each pattern is
+#: anchored to the shape a live client actually produces, so a page *about*
+#: meetings (``How to schedule a Zoom meeting``) never matches.
+_BROWSER_MEETING_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    # Google Meet titles: ``Meet - abc-defg-hij``, ``Meet - Weekly sync``.
+    ("Google Meet", re.compile(r"^(?:Google\s+)?Meet\s*[-–—]\s*\S", re.IGNORECASE)),
+    ("Google Meet", re.compile(r"^Google Meet\b", re.IGNORECASE)),
+    # Zoom web client: ``Zoom Meeting``, ``<topic> - Zoom``.
+    ("Zoom", re.compile(r"^Zoom\s+(?:Meeting|Webinar)\b", re.IGNORECASE)),
+    ("Zoom", re.compile(r"[-–—|]\s*Zoom$", re.IGNORECASE)),
+    # Microsoft Teams web: ``Meeting | Microsoft Teams``. A bare
+    # ``Chat | Microsoft Teams`` is not a meeting, hence the keyword — and a
+    # meeting *chat* is not a meeting either, hence the chat exclusion.
+    (
+        "Microsoft Teams",
+        re.compile(
+            r"^(?!.*\bchat\b)(?:"
+            r"\b(?:meeting|call)\b[^\n]*\|\s*(?:Microsoft\s+)?Teams\b"
+            r"|\|\s*(?:Microsoft\s+)?Teams\b[^\n]*\b(?:meeting|call)\b"
+            r")",
+            re.IGNORECASE,
+        ),
+    ),
+    ("Webex", re.compile(r"^Webex\s+(?:Meeting|Webinar)\b", re.IGNORECASE)),
+    ("Webex", re.compile(r"[-–—|]\s*Webex$", re.IGNORECASE)),
+    ("Jitsi Meet", re.compile(r"^Jitsi\s+Meet\b", re.IGNORECASE)),
+    ("GoTo Meeting", re.compile(r"^GoTo\s*Meeting\b|[-–—|]\s*GoTo\s*Meeting$", re.IGNORECASE)),
+)
+
+#: ``(executable, provider, regex)`` for a native meeting client. The
+#: executable alone is never enough — the Teams window is open all day, and the
+#: Zoom home screen is not a meeting — so the title must confirm it.
+_NATIVE_MEETING_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
+    ("zoom.exe", "Zoom", re.compile(r"^Zoom\s+(?:Meeting|Webinar)\b", re.IGNORECASE)),
+    ("zoom.exe", "Zoom", re.compile(r"[-–—]\s*Zoom\s+(?:Meeting|Webinar)$", re.IGNORECASE)),
+    (
+        "teams.exe",
+        "Microsoft Teams",
+        re.compile(r"^(?!.*\bchat\b).*\b(?:meeting|call)\b", re.IGNORECASE),
+    ),
+    (
+        "ms-teams.exe",
+        "Microsoft Teams",
+        re.compile(r"^(?!.*\bchat\b).*\b(?:meeting|call)\b", re.IGNORECASE),
+    ),
+    ("webexmta.exe", "Webex", re.compile(r"\bWebex\b", re.IGNORECASE)),
+    ("webex.exe", "Webex", re.compile(r"^Webex\s+(?:Meeting|Webinar)\b", re.IGNORECASE)),
+    ("wemeetapp.exe", "Tencent Meeting", re.compile(r"腾讯会议|Tencent Meeting", re.IGNORECASE)),
+    ("gotomeeting.exe", "GoTo Meeting", re.compile(r"^GoTo\s*Meeting\b", re.IGNORECASE)),
+)
+
+
+def _clean(text: str) -> str:
+    return _WHITESPACE_RE.sub(" ", str(text or "")).strip()
+
+
+def is_browser(app_name: str) -> bool:
+    """True when ``app_name`` is a browser executable."""
+    return str(app_name or "").strip().lower() in BROWSER_EXECUTABLES
+
+
+def split_browser_title(title: str) -> tuple[str, str]:
+    """Return ``(page_title, browser_name)`` for a browser window title.
+
+    ``"YouTube - Google Chrome"`` → ``("YouTube", "Google Chrome")``.
+    ``"Inbox and 2 more pages - Google Chrome"`` → ``("Inbox", "Google Chrome")``.
+    A title without a known suffix is returned unchanged.
+    """
+    text = _clean(title)
+    if not text:
+        return "", ""
+    match = _BROWSER_SUFFIX_RE.search(text)
+    browser = ""
+    if match:
+        browser = _clean(match.group(0)).lstrip("-–— ").strip()
+        text = text[: match.start()].strip()
+    text = _MORE_PAGES_RE.sub("", text).strip()
+    return text, browser
+
+
+def normalize_page_title(page_title: str) -> str:
+    """Return a short, storable label for a page title (``""`` when useless)."""
+    text = _clean(page_title)
+    text = _LEADING_MARKER_RE.sub("", text)
+    if not text or text.lower() in _EMPTY_TITLES:
+        return ""
+    if len(text) > MAX_CONTEXT_CHARS:
+        text = text[: MAX_CONTEXT_CHARS - 1].rstrip() + "…"
+    return text
+
+
+def detect_meeting(app_name: str, window_title: str) -> MeetingSignal | None:
+    """Return the meeting running in the foreground window, or ``None``.
+
+    Never raises: an unreadable title is simply "not a meeting".
+    """
+    app = str(app_name or "").strip()
+    title = _clean(window_title)
+    if not app or not title or app == "Unknown":
+        return None
+
+    if is_browser(app):
+        page, _browser = split_browser_title(title)
+        page = _LEADING_MARKER_RE.sub("", page)
+        if not page:
+            return None
+        for provider, pattern in _BROWSER_MEETING_RULES:
+            if pattern.search(page):
+                return MeetingSignal(provider=provider, app_name=app, surface="browser")
+        return None
+
+    lowered = app.lower()
+    for executable, provider, pattern in _NATIVE_MEETING_RULES:
+        if lowered == executable and pattern.search(title):
+            return MeetingSignal(provider=provider, app_name=app, surface="app")
+    return None
+
+
+def context_label(app_name: str, window_title: str) -> str:
+    """Return the short context to store beside ``app_name``.
+
+    * a meeting → the provider name (``Google Meet``), for every surface;
+    * a browser → the page title (``YouTube``);
+    * anything else → ``""`` (a native app's title is never stored).
+
+    Callers still decide *whether* context may be captured at all.
+    """
+    signal = detect_meeting(app_name, window_title)
+    if signal is not None:
+        return signal.provider
+    if not is_browser(app_name):
+        return ""
+    page, _browser = split_browser_title(window_title)
+    return normalize_page_title(page)
+
+
+#: Every provider :func:`detect_meeting` can return. A stored context equal to
+#: one of these means the foreground surface *was* a meeting, because
+#: :func:`context_label` only ever writes a provider name in that case.
+MEETING_PROVIDERS = frozenset(
+    {"Google Meet", "Zoom", "Microsoft Teams", "Webex", "Jitsi Meet", "GoTo Meeting", "Tencent Meeting"}
+)
+
+
+def meeting_provider_for(context: str | None) -> str | None:
+    """Return the meeting provider behind a stored context label, or ``None``.
+
+    This is how a Segment learns it was a meeting without a second column: the
+    label itself is the evidence, and the vocabulary is closed
+    (:data:`MEETING_PROVIDERS`), so a page that merely mentions a meeting never
+    matches.
+    """
+    text = _clean(context or "")
+    return text if text in MEETING_PROVIDERS else None
+
+
+@dataclass(frozen=True)
+class MeetingTransition:
+    """A state change the tracker must persist.
+
+    ``action`` is ``"start"`` (create the meeting session at ``ts``) or
+    ``"end"`` (close it at ``ts``).
+    """
+
+    action: str
+    signal: MeetingSignal | None
+    ts: int
+
+
+class MeetingDetector:
+    """Turn a stream of per-tick foreground signals into start/end transitions.
+
+    The rules are intentionally boring and auditable:
+
+    * a meeting is recorded only after the same signal has been on screen for
+      ``min_seconds`` — the session is then backdated to the moment the signal
+      first appeared, so nothing is lost and a 10-second glance is never a
+      meeting;
+    * it ends after ``grace_seconds`` without the signal, closed at the last
+      moment the meeting was actually on screen (alt-tabbing to answer a
+      message does not split one meeting in two);
+    * a different provider while one is already recorded does not start a second
+      meeting — the first one simply keeps running until it disappears.
+    """
+
+    def __init__(self, min_seconds: int = 60, grace_seconds: int = 120) -> None:
+        self.min_seconds = max(1, int(min_seconds))
+        self.grace_seconds = max(0, int(grace_seconds))
+        self._candidate: MeetingSignal | None = None
+        self._candidate_since: int = 0
+        self._active: MeetingSignal | None = None
+        self._active_since: int = 0
+        self._last_seen: int = 0
+
+    # -- read-only state -------------------------------------------------
+    @property
+    def active_signal(self) -> MeetingSignal | None:
+        return self._active
+
+    @property
+    def started_ts(self) -> int:
+        return self._active_since
+
+    @property
+    def last_seen_ts(self) -> int:
+        return self._last_seen
+
+    @property
+    def candidate_signal(self) -> MeetingSignal | None:
+        return self._candidate
+
+    def reset(self) -> None:
+        """Forget everything without emitting an end transition.
+
+        Used when capture stops (pause, lock, clock-out): the caller closes the
+        stored session itself at ``last_seen_ts``.
+        """
+        self._candidate = None
+        self._candidate_since = 0
+        self._active = None
+        self._active_since = 0
+        self._last_seen = 0
+
+    def update(self, now_ts: int, signal: MeetingSignal | None) -> list[MeetingTransition]:
+        """Feed one observation; return at most one transition."""
+        now = int(now_ts)
+
+        if signal is None:
+            if self._active is not None:
+                if now - self._last_seen >= self.grace_seconds:
+                    ended = self._active
+                    end_ts = max(self._active_since, self._last_seen)
+                    self.reset()
+                    return [MeetingTransition("end", ended, end_ts)]
+                return []
+            # A candidate that never reached the minimum is simply forgotten.
+            self._candidate = None
+            self._candidate_since = 0
+            return []
+
+        self._last_seen = now
+
+        if self._active is not None:
+            # Same meeting, possibly a different surface (Zoom client → tab).
+            return []
+
+        if self._candidate is None or self._candidate.provider != signal.provider:
+            self._candidate = signal
+            self._candidate_since = now
+            return []
+
+        if now - self._candidate_since >= self.min_seconds:
+            self._active = self._candidate
+            self._active_since = self._candidate_since
+            self._candidate = None
+            self._candidate_since = 0
+            return [MeetingTransition("start", self._active, self._active_since)]
+
+        return []

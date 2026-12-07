@@ -165,20 +165,21 @@ def presence_credit_intervals(
 
 def normalize_event_records(
     records: Sequence[Sequence[Any]],
-) -> list[tuple[int, str, str, int | None, str | None]]:
-    """Normalize event records to ``(ts, app, source, project_id, remote_project_id)``.
+) -> list[tuple[int, str, str, int | None, str | None, str]]:
+    """Normalize event records to ``(ts, app, source, project_id, remote_id, context)``.
 
     Accepts bare timestamps, ``(ts, app)``, ``(ts, app, source)``,
-    ``(ts, app, source, project_id)`` or
-    ``(ts, app, source, project_id, remote_project_id)`` records. The trailing
-    Server project id is optional so every older caller keeps working; it is
-    what the reports use to name a project (BRD FR-16.10: the Server owns
-    project identity).
+    ``(ts, app, source, project_id)``,
+    ``(ts, app, source, project_id, remote_project_id)`` or the same with a
+    trailing local ``context`` label. Every trailing element is optional so
+    older callers keep working; ``context`` is the browser-tab / meeting label
+    (``YouTube``, ``Google Meet``), never a full window title or a URL.
     """
-    normalized: list[tuple[int, str, str, int | None, str | None]] = []
+    normalized: list[tuple[int, str, str, int | None, str | None, str]] = []
     for rec in records:
         project_id: int | None = None
         remote_project_id: str | None = None
+        context = ""
         if isinstance(rec, (tuple, list)):
             if not rec:
                 continue
@@ -196,6 +197,8 @@ def normalize_event_records(
             if len(rec) > 4 and rec[4] is not None:
                 text = str(rec[4]).strip()
                 remote_project_id = text or None
+            if len(rec) > 5 and rec[5]:
+                context = str(rec[5]).strip()
         else:
             try:
                 ts = int(rec)
@@ -203,7 +206,7 @@ def normalize_event_records(
                 continue
             app = "Unknown"
             source = "input"
-        normalized.append((ts, app, source, project_id, remote_project_id))
+        normalized.append((ts, app, source, project_id, remote_project_id, context))
 
     normalized.sort(key=lambda item: item[0])
     return normalized
@@ -216,8 +219,8 @@ def event_contributions_with_credits(
     active_check_interval_sec: int = 0,
     now_ts: int | None = None,
     attendance_windows: Sequence[Interval] | None = None,
-) -> list[tuple[int, str, int | None, str, str | None]]:
-    """Return ``(seconds, app, project_id, source, remote_project_id)`` per event.
+) -> list[tuple[int, str, int | None, str, str | None, str]]:
+    """Return ``(seconds, app, project_id, source, remote_id, context)`` per event.
 
     Confirmed presence checks additionally credit the idle gap that precedes them
     (capped at ``active_check_interval_sec``); the credited span is attributed to
@@ -255,7 +258,7 @@ def event_contributions_with_credits(
 
     # Regular trailing-grace spans (disjoint by construction).
     regular_spans: list[tuple[int, int, int]] = []
-    for k, (ts, _app, _source, _project_id, _remote_id) in enumerate(norm):
+    for k, (ts, _app, _source, _project_id, _remote_id, _context) in enumerate(norm):
         if k < n - 1:
             end = ts + max(0, min(grace_seconds, norm[k + 1][0] - ts))
         elif now_ts is not None:
@@ -270,7 +273,7 @@ def event_contributions_with_credits(
     credit_spans: list[tuple[int, int, int]] = []
     credit_cap = min(int(active_check_interval_sec), MAX_CONFIRM_CREDIT_SECONDS)
     if credit_cap > 0:
-        for k, (ts, _app, source, _project_id, _remote_id) in enumerate(norm):
+        for k, (ts, _app, source, _project_id, _remote_id, _context) in enumerate(norm):
             if source != "confirm":
                 continue
             anchor: int | None = None
@@ -300,9 +303,9 @@ def event_contributions_with_credits(
             results[k] += free_end - free_start
         covered_credits = merge_intervals(covered_credits + [(start, end)])
 
-    out: list[tuple[int, str, int | None, str, str | None]] = []
-    for k, (_ts, app, source, project_id, remote_project_id) in enumerate(norm):
-        out.append((results[k], app, project_id, source, remote_project_id))
+    out: list[tuple[int, str, int | None, str, str | None, str]] = []
+    for k, (_ts, app, source, project_id, remote_project_id, context) in enumerate(norm):
+        out.append((results[k], app, project_id, source, remote_project_id, context))
     return out
 
 
@@ -455,6 +458,14 @@ class AppUsageItem:
     active_hours: float
     formatted: str
     percentage: float
+    #: Label of the foreground surface (``YouTube``, ``Google Meet``). Empty
+    #: when the event carries none, which is every non-browser app.
+    context: str = ""
+
+    @property
+    def label(self) -> str:
+        """``chrome.exe · YouTube`` when a context is known, else the app name."""
+        return f"{self.app_name} · {self.context}" if self.context else self.app_name
 
 
 def calculate_app_usage(
@@ -467,16 +478,22 @@ def calculate_app_usage(
 ) -> list[AppUsageItem]:
     """Calculate the active duration spent on each foreground application.
 
-    Accepts ``(ts, app)``, ``(ts, app, source)`` or
-    ``(ts, app, source, project_id)`` records.  Confirmed presence checks credit
-    the preceding idle gap to the application recorded with the confirmation
-    (see :func:`presence_credit_intervals`).
+    Accepts ``(ts, app)``, ``(ts, app, source)``, ``(ts, app, source,
+    project_id)`` or the same with a trailing ``remote_project_id`` /
+    ``context`` label. Confirmed presence checks credit the preceding idle gap
+    to the application recorded with the confirmation (see
+    :func:`presence_credit_intervals`).
+
+    Usage is grouped by ``(application, context)``: a browser that spent the
+    morning on a wiki and the afternoon in a meeting produces two rows
+    (``chrome.exe · Wiki`` / ``chrome.exe · Google Meet``) instead of one opaque
+    ``chrome.exe``. Events without a context keep the previous behaviour.
     """
     if not events_with_apps:
         return []
 
-    app_seconds: dict[str, int] = {}
-    for contrib, app_name, _project_id, _source, _remote_id in event_contributions_with_credits(
+    app_seconds: dict[tuple[str, str], int] = {}
+    for contrib, app_name, _project_id, _source, _remote_id, context in event_contributions_with_credits(
         events_with_apps,
         grace_seconds=grace_seconds,
         is_live=is_live,
@@ -484,12 +501,13 @@ def calculate_app_usage(
         now_ts=now_ts,
         attendance_windows=attendance_windows,
     ):
-        app_seconds[app_name] = app_seconds.get(app_name, 0) + contrib
+        key = (app_name, context or "")
+        app_seconds[key] = app_seconds.get(key, 0) + contrib
 
     total_active = sum(app_seconds.values())
     results: list[AppUsageItem] = []
 
-    for app_name, sec in sorted(app_seconds.items(), key=lambda x: x[1], reverse=True):
+    for (app_name, context), sec in sorted(app_seconds.items(), key=lambda x: x[1], reverse=True):
         if sec <= 0:
             continue
         pct = round((sec / total_active) * 100.0, 1) if total_active > 0 else 0.0
@@ -500,6 +518,7 @@ def calculate_app_usage(
                 active_hours=round(sec / 3600.0, 2),
                 formatted=format_duration_hm(sec),
                 percentage=pct,
+                context=context,
             )
         )
 
@@ -550,7 +569,7 @@ def calculate_project_usage(
         return []
 
     groups: dict[tuple[str | None, int | None], int] = {}
-    for contrib, _app, project_id, _source, remote_project_id in event_contributions_with_credits(
+    for contrib, _app, project_id, _source, remote_project_id, _context in event_contributions_with_credits(
         records,
         grace_seconds=grace_seconds,
         is_live=is_live,

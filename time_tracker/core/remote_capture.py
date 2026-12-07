@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from time_tracker.core.database import Database
+from time_tracker.core.meeting_detect import meeting_provider_for
 from time_tracker.core.remote_segments import RemoteActivitySegment, build_continuous_remote_segments
 
 logger = logging.getLogger(__name__)
@@ -61,19 +62,35 @@ def segment_wire_payload(
     application: str | None,
     start_utc: str,
     end_utc: str,
+    context: str | None = None,
+    is_meeting: bool = False,
+    meeting_provider: str | None = None,
 ) -> dict[str, Any]:
     """Build the immutable wire payload for one Segment.
 
     The client never sends a project ID: the Server derives the project from
     the attendance session (contract Appendix B / C.2).
+
+    ``context`` / ``isMeeting`` / ``meetingProvider`` are **additive optional**
+    fields and are only added when the Server advertises
+    ``activityContextEnabled`` in its settings, so a Server that predates them
+    receives exactly the payload it always received. ``context`` is the short
+    browser-tab label (``YouTube``); it is never a window title, a URL or a page
+    body. See ``docs/SERVER_CHANGES_ACTIVITY_CONTEXT.md``.
     """
-    return {
+    payload: dict[str, Any] = {
         "segmentId": segment_id,
         "attendanceId": attendance_id_value(attendance_id),
         "application": application,
         "startedAtUtc": start_utc,
         "endedAtUtc": end_utc,
     }
+    if context:
+        payload["context"] = context
+        payload["isMeeting"] = bool(is_meeting)
+        if is_meeting and meeting_provider:
+            payload["meetingProvider"] = meeting_provider
+    return payload
 
 
 def split_segment_window(
@@ -97,9 +114,15 @@ def split_segment_window(
 class RemoteSegmentCollector:
     """Incrementally collect Segments for the authoritative Remote Work session."""
 
-    def __init__(self, db: Database, *, grace_seconds: int = 180) -> None:
+    def __init__(
+        self, db: Database, *, grace_seconds: int = 180, include_context: bool = False
+    ) -> None:
         self.db = db
         self.grace_seconds = max(1, int(grace_seconds))
+        #: Mirror of the Server's ``activityContextEnabled`` capability. ``False``
+        #: means the Server does not know the ``context`` field yet, so Segments
+        #: are neither split by tab nor labelled with one.
+        self.include_context = bool(include_context)
 
     def _cursor(self, fallback_epoch: int | None) -> int:
         raw = self.db.get_setting(CURSOR_SETTING)
@@ -172,7 +195,9 @@ class RemoteSegmentCollector:
             self._store_cursor(end_exclusive)
             return 0
 
-        segments = build_continuous_remote_segments(records, grace_seconds=self.grace_seconds)
+        segments = build_continuous_remote_segments(
+            records, grace_seconds=self.grace_seconds, include_context=self.include_context
+        )
         created = 0
         last_index = len(segments) - 1
         for index, segment in enumerate(segments):
@@ -212,12 +237,16 @@ class RemoteSegmentCollector:
                 .replace("+00:00", "Z")
             )
             segment_id = str(uuid.uuid4())
+            meeting_provider = meeting_provider_for(segment.context)
             payload = segment_wire_payload(
                 segment_id=segment_id,
                 attendance_id=segment.attendance_id,
                 application=segment.application,
                 start_utc=start_utc,
                 end_utc=end_utc,
+                context=segment.context,
+                is_meeting=meeting_provider is not None,
+                meeting_provider=meeting_provider,
             )
             # Segment and Outbox row commit together, so a crash cannot leave
             # evidence without its upload intent (or vice versa).
@@ -227,6 +256,7 @@ class RemoteSegmentCollector:
                 project_id=segment.project_id,
                 project_name=segment.project_name,
                 application=segment.application,
+                context=segment.context,
                 start_utc=start_utc,
                 end_utc=end_utc,
                 original_start_epoch=chunk_start,
