@@ -336,27 +336,35 @@ class MissingClockinBanner:
             fg=BANNER_SUCCESS_FG,
         ).pack(side=side, padx=(8, 0))
 
-        project_label = project_name or t("menu_project_none", lang)
-        tk.Label(
-            inner,
-            text=t("banner_remote_active_project", lang, project=project_label),
-            font=("Segoe UI", 10, "bold"),
-            bg=BANNER_SUCCESS_BG,
-            fg=BANNER_SUCCESS_FG,
-            justify=align,
-        ).pack(fill="x", pady=(6, 2))
-
-        started_text = ""
+        started_at: datetime | None = None
         if started_at_utc:
             try:
-                parsed = datetime.fromisoformat(started_at_utc.replace("Z", "+00:00"))
-                started_text = t(
-                    "banner_remote_started_at",
-                    lang,
-                    time=parsed.astimezone().strftime("%H:%M"),
-                )
+                started_at = datetime.fromisoformat(started_at_utc.replace("Z", "+00:00"))
             except (TypeError, ValueError):
-                pass
+                started_at = None
+            if started_at is not None and started_at.tzinfo is None:
+                started_at = started_at.replace(tzinfo=timezone.utc)
+
+        # The project line only appears when the name is known. "Project: None"
+        # over a real session reads as a bug in the app, not as "no project".
+        project_label = str(project_name or "").strip()
+        if project_label:
+            tk.Label(
+                inner,
+                text=t("banner_remote_active_project", lang, project=project_label),
+                font=("Segoe UI", 10, "bold"),
+                bg=BANNER_SUCCESS_BG,
+                fg=BANNER_SUCCESS_FG,
+                justify=align,
+            ).pack(fill="x", pady=(6, 2))
+
+        started_text = ""
+        if started_at is not None:
+            started_text = t(
+                "banner_remote_started_at",
+                lang,
+                time=started_at.astimezone().strftime("%H:%M"),
+            )
 
         self._status_label = tk.Label(
             inner,
@@ -368,7 +376,10 @@ class MissingClockinBanner:
         )
         self._status_label.pack(fill="x")
 
-        self._start_utc = datetime.now(timezone.utc)
+        # Duration measures the session, not the banner: a session that has
+        # been open for five hours must not restart at 00:00:00 because the app
+        # was restarted or the banner was hidden and re-shown.
+        self._start_utc = started_at or datetime.now(timezone.utc)
         self._tick_duration(inner, lang)
         ttk.Button(
             inner,

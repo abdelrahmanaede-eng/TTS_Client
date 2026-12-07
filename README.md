@@ -29,7 +29,7 @@ Bussma_EA/                      <- workspace root
     ├── assets/                <- icons, official logo, egypt_holidays.json
     ├── docs/                  <- DECISIONS.md, USER_GUIDE.md, test_checklist.md
     ├── scripts/               <- aggregate_reports.py and development/release tools
-    ├── tests/                 <- test files / 920 tests (pytest, fully offline)
+    ├── tests/                 <- test files / 934 tests (pytest, fully offline)
     ├── dist/                  <- built artifacts: TimeTracker\ app folder,
     │                             TimeTracker_Setup.exe, version.json
     ├── build_installer.bat    <- real build script (PyInstaller + Inno Setup 6)

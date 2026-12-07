@@ -57,6 +57,14 @@ CLOCK_STATE_NOT_STARTED = "not_started"
 CLOCK_STATE_IN = "in"
 CLOCK_STATE_OUT = "out"
 
+#: Settings key holding the calendar day whose attendance the Server already
+#: confirmed (ISO date). ``_session_today`` is the gate on the tray total and
+#: used to live in memory only, so an update — which quits and relaunches the
+#: app — dropped the day's total to 0h 00m until the Server answered again.
+#: The marker is only trusted for the same day, and it is written from the
+#: Server's own answer, never inferred locally.
+SESSION_DAY_SETTING = "session_today_day"
+
 #: Presence-check cadence bounds. ``0`` in the Server payload means "not
 #: configured" and falls back to ``DEFAULT_PRESENCE_CEILING_MINUTES``; the
 #: Desktop may pick anything from 1 minute up to the Server's value.
@@ -410,6 +418,9 @@ class ActivityTracker:
         # the employee started a tracked work session.
         self._clocked_in: bool = False
         self._session_today: bool = False
+        # An update restarts the app; a day the Server already confirmed keeps
+        # its total instead of showing 0h 00m until the next Server reply.
+        self._restore_session_today()
         # Server-owned worked total for the current day. It is the floor of the
         # tray total, so a machine that lost its local SQLite history (repair,
         # reinstall, profile reset) still shows the day the Server already
@@ -712,6 +723,7 @@ class ActivityTracker:
         self._clocked_in = clocked_in
         if clocked_in and not self._session_today:
             self._session_today = True
+            self._persist_session_today(True)
             changed = True
         if not clocked_in:
             # Clock-out invalidates any pause/resume state with the session.
@@ -733,11 +745,42 @@ class ActivityTracker:
         if session_today == self._session_today:
             return
         self._session_today = session_today
+        self._persist_session_today(session_today)
         if not session_today:
             self._clocked_in = False
             self._clear_pause()
             self._reset_presence_cycle()
         self._refresh_metrics(force=True)
+
+    def _persist_session_today(self, confirmed: bool) -> None:
+        """Store (or clear) the day whose attendance the Server confirmed.
+
+        Best effort: a read-only or busy database must never stop the tracker,
+        the marker only decides whether the total survives the next restart.
+        """
+        try:
+            self.db.set_setting(
+                SESSION_DAY_SETTING,
+                self._current_date.isoformat() if confirmed else "",
+            )
+        except Exception as exc:
+            logger.debug("Could not store the confirmed session day: %s", exc)
+
+    def _restore_session_today(self) -> None:
+        """Re-arm today's confirmed attendance after a restart.
+
+        Only a marker written for *today* is trusted, so a new day, a cleared
+        marker or a clock-out (which clears it) still shows 0 for a day the
+        employee never clocked in to.
+        """
+        try:
+            stored = self.db.get_setting(SESSION_DAY_SETTING) or ""
+        except Exception as exc:
+            logger.debug("Could not read the confirmed session day: %s", exc)
+            return
+        if stored and stored == self._current_date.isoformat():
+            self._session_today = True
+            logger.info("Restored today's confirmed attendance (%s) after a restart.", stored)
 
     @_command
     def set_server_today_worked_seconds(self, seconds: int | None, day: date | None = None) -> None:
@@ -1191,6 +1234,12 @@ class ActivityTracker:
                 # reports again.
                 self._clocked_in = False
                 self._session_today = False
+                self._persist_session_today(False)
+            elif self._session_today:
+                # An open remote session carries the confirmed attendance into
+                # the new day, so the stored marker has to move with it or the
+                # next restart would not restore the gate.
+                self._persist_session_today(True)
             # The Server total belongs to the finished day; yesterday's figure
             # must never seed the new day's tray total.
             self._server_today_worked_seconds = None

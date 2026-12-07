@@ -1389,18 +1389,31 @@ class TrayApp:
             dispatch_to_ui(self._close_mc_banner)
             dispatch_to_ui(self._refresh_server_menu)
         elif new_state == MCState.REMOTE_ACTIVE:
-            project_label = project_name or t("menu_project_none", lang)
             logger.info(
                 "MC: REMOTE_ACTIVE started. Project=%s, AttendanceId=%s",
-                project_label,
+                project_name or "-",
                 attendance_id,
             )
             dispatch_to_ui(
-                lambda: self._show_remote_active_banner(lang, project_label, attendance_id)
+                lambda: self._show_remote_active_banner(lang, project_name, attendance_id)
             )
             # The Remote Active toast is already owned by
             # _sync_remote_work_snapshot(); emitting it here too would fire on
             # unrelated session-change events and duplicate the notification.
+        elif new_state == MCState.NON_REMOTE_ACTIVE:
+            # On-site (or mission) clock-in: the Server counts the time, this
+            # Desktop does not. Nothing to announce and nothing to ask — no
+            # green "working Remote" banner over an on-site session, and no
+            # clock-in prompt either. Closing is explicit because this state is
+            # also reached from the Retry flow, where the warning banner is
+            # already on screen and the guard above does not cover it.
+            logger.info(
+                "MC: NON_REMOTE_ACTIVE — open attendance %s is not a remote "
+                "session, so nothing is recorded here.",
+                attendance_id or "-",
+            )
+            dispatch_to_ui(self._close_mc_banner)
+            dispatch_to_ui(self._refresh_server_menu)
         elif new_state in (MCState.SHIFT_ENDED, MCState.IDLE, MCState.CLOCKED_OUT):
             dispatch_to_ui(self._close_mc_banner)
             dispatch_to_ui(self._refresh_server_menu)
@@ -1432,7 +1445,7 @@ class TrayApp:
                 logger.exception("Could not show Missing Clock-in Banner: %s", exc)
 
     def _show_remote_active_banner(
-        self, lang: str, project_name: str, attendance_id: str | None
+        self, lang: str, project_name: str | None, attendance_id: str | None
     ) -> None:
         """Switch the banner to success mode (or create it). UI thread only."""
         with self._mc_banner_lock:
@@ -1625,6 +1638,7 @@ class TrayApp:
         attendance_is_authoritative: bool,
         snapshot: TrackerHelloData | None,
         attendance_state: Any,
+        remote_session_active: bool = False,
     ) -> None:
         """Feed fresh Server values into the missing clock-in state machine.
 
@@ -1632,6 +1646,14 @@ class TrayApp:
         the mobile remote session there, and it cannot be open without one. So
         the banner switches the moment ``SessionChanged`` arrives instead of
         waiting for the next ``/state`` poll to catch up.
+
+        The two inputs answer different questions and must not be merged:
+        ``/state`` (``result.attendance_active``) says *an* attendance is open —
+        on-site, mission or remote, it answers ``CLOCKED_IN`` for all of them —
+        while ``remote_session_active`` says that attendance is a **remote**
+        one. Merging them is what painted "You are now working Remote" over an
+        on-site clock-in, with no project name to show because an on-site
+        session never reaches the hub.
         """
         if not hello_is_authoritative or not attendance_is_authoritative:
             return
@@ -1645,7 +1667,16 @@ class TrayApp:
         attendance_id = state_attendance_id or (
             str(session.attendance_id) if hub_session_open else ""
         )
-        attendance_active = bool(result.attendance_active) or hub_session_open
+        # Only the hub may claim a remote session; /state can only say that
+        # something is open. The policy has already applied the remote-only
+        # project verdict to this flag (DECISIONS §50b).
+        attendance_active = bool(result.attendance_active)
+        project_name = self._hub_session_project_name(session) if hub_session_open else None
+        project_id = (
+            str(session.project_id)
+            if hub_session_open and getattr(session, "project_id", None)
+            else None
+        )
         # A clock-out leaves the shift window open with no attendance, which is
         # indistinguishable from "never clocked in" unless /state is read for
         # the closing time. Without this the employee who just clocked out is
@@ -1660,11 +1691,17 @@ class TrayApp:
         self._mc_state_machine.evaluate(
             shift_active=bool(result.shift_active),
             attendance_active=attendance_active,
+            remote_session_active=bool(remote_session_active),
             tracker_allowed=bool(session.tracker_allowed) if session is not None else True,
             shift_id=self._get_current_shift_id(snapshot),
             attendance_id=attendance_id or None,
-            project_name=str(session.project_name) if session and session.project_name else None,
-            project_id=str(session.project_id) if session and session.project_id else None,
+            project_name=project_name,
+            project_id=project_id,
+            # The session's own check-in, so the banner's Duration is the time
+            # actually worked rather than the time since the banner was painted.
+            started_at_utc=(
+                getattr(session, "check_in_utc", None) if hub_session_open else None
+            ),
             clocked_out=clocked_out,
             # Why the attendance closed decides whether the prompt may come
             # back: an automatic close leaves the shift running.
@@ -1675,6 +1712,31 @@ class TrayApp:
                 else None
             ),
         )
+
+    def _hub_session_project_name(self, session: Any) -> str | None:
+        """The open session's project name, with the project cache as fallback.
+
+        ``projectName`` is nullable in the Server contract, and ``SessionChanged``
+        does arrive without it: on 2026-12-07 the same hub announced attendance
+        137 as "ai model" and then re-sent it with a null name, which the banner
+        rendered as "Project: None". ``projectId`` is always present, and the
+        projects cache already maps it to a name.
+        """
+        name = str(getattr(session, "project_name", None) or "").strip()
+        if name:
+            return name
+        project_id = str(getattr(session, "project_id", None) or "").strip()
+        if not project_id:
+            return None
+        try:
+            row = self.db.get_project_by_remote_id(project_id)
+        except Exception:
+            logger.debug(
+                "Could not resolve project %s from the cache.", project_id, exc_info=True
+            )
+            return None
+        cached = str((row or {}).get("name") or "").strip()
+        return cached or None
 
     def _refresh_capture_authority(self) -> bool:
         api_client = self.api_client
@@ -2001,6 +2063,7 @@ class TrayApp:
             attendance_is_authoritative=attendance_is_authoritative,
             snapshot=snapshot,
             attendance_state=attendance_state,
+            remote_session_active=remote_session_active,
         )
         return policy.capture_allowed
 

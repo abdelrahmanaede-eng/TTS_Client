@@ -36,10 +36,88 @@ class TestBasicTransitions:
         assert sm.evaluate(
             shift_active=True,
             attendance_active=True,
+            remote_session_active=True,
             tracker_allowed=True,
             attendance_id="att-001",
             project_name="Project A",
         ) == MCState.REMOTE_ACTIVE
+
+    def test_on_site_attendance_is_not_remote_active(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        """An on-site clock-in is an attendance, not a remote session.
+
+        ``/state`` answers CLOCKED_IN for every kind of session, so an on-site
+        clock-in used to paint the green "You are now working Remote" banner
+        while nothing was recorded. It must be silent instead: no banner, and no
+        clock-in prompt either — the employee did clock in.
+        """
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=False,
+            tracker_allowed=True,
+            attendance_id="att-onsite",
+            project_name="AI TEAM",
+        ) == MCState.NON_REMOTE_ACTIVE
+        assert sm.remote_active_info is None, "nothing to show as a remote session"
+
+    def test_switching_to_on_site_drops_the_remote_record(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        """Switching to an on-site project must not leave a stale remote banner."""
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=True,
+            attendance_id="att-remote",
+            project_name="ai model",
+        )
+        assert sm.remote_active_info is not None
+
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=False,
+            tracker_allowed=True,
+            attendance_id="att-onsite",
+        ) == MCState.NON_REMOTE_ACTIVE
+        assert sm.remote_active_info is None
+
+    def test_remote_record_keeps_the_session_check_in(self, sm: MissingClockinStateMachine) -> None:
+        """The banner's duration must measure the session, not the banner."""
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=True,
+            attendance_id="att-001",
+            project_name="Project A",
+            started_at_utc="2026-12-07T07:49:00+00:00",
+        )
+        info = sm.remote_active_info
+        assert info is not None
+        assert info.started_at_utc == "2026-12-07T07:49:00+00:00"
+
+    def test_remote_record_without_a_project_name_still_exists(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        # A SessionChanged with projectName:null must not lose the session: the
+        # tray resolves the name from the project cache instead of printing
+        # "Project: None".
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=True,
+            attendance_id="att-137",
+            started_at_utc="2026-12-07T07:49:00+00:00",
+        )
+        info = sm.remote_active_info
+        assert info is not None
+        assert info.attendance_id == "att-137"
+        assert info.project_name is None
 
     def test_tracker_not_allowed_returns_idle(self, sm: MissingClockinStateMachine) -> None:
         # E4: trackerAllowed=False must never show the banner.
@@ -97,6 +175,7 @@ class TestOptOut:
         assert sm.evaluate(
             shift_active=True,
             attendance_active=True,
+            remote_session_active=True,
             tracker_allowed=True,
             shift_id="2026-11-30",
             attendance_id="att-002",
@@ -164,6 +243,7 @@ class TestDismiss:
         assert sm.evaluate(
             shift_active=True,
             attendance_active=True,
+            remote_session_active=True,
             tracker_allowed=True,
             shift_id="s1",
             attendance_id="att-1",
@@ -457,6 +537,7 @@ class TestAutomaticClose:
         sm.evaluate(
             shift_active=True,
             attendance_active=True,
+            remote_session_active=True,
             tracker_allowed=True,
             shift_id="2026-12-07",
             attendance_id="901",

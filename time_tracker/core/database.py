@@ -628,7 +628,14 @@ class Database:
                 if projects_migrated:
                     logger.info("Projects table migrated to the Server-keyed cache schema.")
 
-                conn.execute("UPDATE schema_version SET version = ?", (SCHEMA_VERSION,))
+                # MAX, not assignment: a build that is older than the database
+                # (an update that kept an old process around, or a downgrade)
+                # must never stamp its own lower version back onto a schema it
+                # has just re-migrated, which forced every later launch to
+                # re-run the migration and take another full backup.
+                conn.execute(
+                    "UPDATE schema_version SET version = MAX(version, ?)", (SCHEMA_VERSION,)
+                )
                 conn.execute("COMMIT")
             except Exception:
                 try:

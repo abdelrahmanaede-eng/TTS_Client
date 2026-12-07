@@ -49,6 +49,7 @@ def test_s1_retry_success() -> None:
         sm.evaluate(
             shift_active=True,
             attendance_active=True,
+            remote_session_active=True,
             tracker_allowed=True,
             shift_id="2026-11-30",
             attendance_id="att-100",
@@ -74,6 +75,7 @@ def test_s2_optout_then_clockin() -> None:
         assert sm.evaluate(
             shift_active=True,
             attendance_active=True,
+            remote_session_active=True,
             tracker_allowed=True,
             shift_id="2026-11-30",
             attendance_id="att-200",
@@ -169,7 +171,7 @@ def _make_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TrayApp
     return app, notifications, ui_calls
 
 
-def _active_shift_snapshot() -> tts_api.TrackerHelloData:
+def _active_shift_snapshot(session: object | None = None) -> tts_api.TrackerHelloData:
     now = datetime.now(timezone.utc)
     shift = tts_api.TrackerShift(
         date=now.date().isoformat(),
@@ -180,7 +182,22 @@ def _active_shift_snapshot() -> tts_api.TrackerHelloData:
         start_utc=(now - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
         end_utc=(now + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
-    return tts_api.TrackerHelloData(None, None, shift, (), None)
+    return tts_api.TrackerHelloData(session, None, shift, (), None)
+
+
+def _remote_session(
+    attendance_id: str = "900",
+    project_name: str | None = "Project A",
+    project_id: str = "25",
+) -> tts_api.TrackerWorkSession:
+    return tts_api.TrackerWorkSession(
+        attendance_id=attendance_id,
+        project_id=project_id,
+        project_name=project_name,
+        check_in_utc="2026-12-07T07:49:00Z",
+        is_open=True,
+        tracker_allowed=True,
+    )
 
 
 def test_tray_feeds_fresh_server_state_into_state_machine(
@@ -250,6 +267,7 @@ def test_retry_success_moves_to_remote_active(
         evaluated_at_utc=None,
     )
     refreshed: list[bool] = []
+    remote_snapshot = _active_shift_snapshot(session=_remote_session())
 
     def fake_refresh() -> bool:
         refreshed.append(True)
@@ -257,8 +275,9 @@ def test_retry_success_moves_to_remote_active(
             result=SimpleNamespace(shift_active=True, attendance_active=True, overtime_active=False),
             hello_is_authoritative=True,
             attendance_is_authoritative=True,
-            snapshot=snapshot,
+            snapshot=remote_snapshot,
             attendance_state=SimpleNamespace(attendance_id="900"),
+            remote_session_active=True,
         )
         return True
 
@@ -267,6 +286,101 @@ def test_retry_success_moves_to_remote_active(
 
     assert refreshed == [True]
     assert app._mc_state_machine.state == MCState.REMOTE_ACTIVE
+
+
+def test_on_site_clock_in_does_not_claim_remote_work(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Field report 2026-12-07: an on-site clock-in showed "working Remote".
+
+    ``/state`` answers CLOCKED_IN for an on-site session too, and an on-site
+    session never reaches the tracker hub — so the banner claimed remote work
+    and had no project name to show ("Project: None"). It must stay quiet: no
+    banner, and no clock-in prompt either.
+    """
+    app, notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+    snapshot = _active_shift_snapshot()  # the hub carries no session
+    ui_calls.clear()
+
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=True, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id="137", clock_out_at_utc=None),
+        remote_session_active=False,
+    )
+
+    assert app._mc_state_machine.state == MCState.NON_REMOTE_ACTIVE
+    assert app._show_remote_active_banner not in ui_calls
+    assert app._show_missing_clockin_banner not in ui_calls
+    assert notifications == [], "nothing to announce: the Server owns on-site time"
+
+
+def test_retry_after_an_on_site_clock_in_closes_the_prompt(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Retry must not leave "you opened TTS without clocking in" on screen.
+
+    The employee pressed Retry after clocking in *on site*: /state says
+    CLOCKED_IN, the hub carries no session. The warning banner is already up and
+    the REMOTE_ACTIVE-only guard does not cover that transition.
+    """
+    app, _notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+    snapshot = _active_shift_snapshot()
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=False, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id=None),
+    )
+    assert app._mc_state_machine.state == MCState.MISSING_CLOCKIN_PROMPTED
+    ui_calls.clear()
+
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=True, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id="137", clock_out_at_utc=None),
+        remote_session_active=False,
+    )
+
+    assert app._mc_state_machine.state == MCState.NON_REMOTE_ACTIVE
+    assert app._close_mc_banner in ui_calls
+
+
+def test_a_hub_session_without_a_project_name_uses_the_cached_name(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``SessionChanged`` may carry ``projectName: null`` for a known project."""
+    app, _notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+    app.db.replace_projects_cache(
+        [
+            tts_api.TrackerProject(
+                project_id="25",
+                name="ai model",
+                active=True,
+                tracker_allowed=True,
+            )
+        ]
+    )
+    snapshot = _active_shift_snapshot(session=_remote_session(project_name=None))
+
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=True, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id="137", clock_out_at_utc=None),
+        remote_session_active=True,
+    )
+
+    info = app._mc_state_machine.remote_active_info
+    assert info is not None
+    assert info.project_name == "ai model"
+    assert info.started_at_utc == "2026-12-07T07:49:00Z", "the session's own check-in"
 
 
 def test_opt_out_confirmation_persists_for_shift(

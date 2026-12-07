@@ -2317,3 +2317,76 @@ channel. It was never caught because nothing tested this function.
   Control only trusts certificates issued by a CA in the Microsoft Trusted Root
   Program**, so a self-signed certificate secures the update channel but does not
   clear that block.
+
+---
+
+## 63. An on-site clock-in is not "working Remote" (2026-12-07)
+
+### Observation
+
+Field report: an employee clocked in on the mobile app for an **on-site**
+project. The Desktop answered with the green success banner — *"You are now
+working Remote"*, `Project: None`, `Duration: 00:00:22` — while the phone showed
+`on site · 1 project · 5h 26m total`.
+
+Recording was already correct: `CapturePolicy.capture_allowed` has been gated on
+`remote_session_active` since §42, and an on-site session never reaches the
+tracker hub, so nothing was captured. The **banner** was the part that still
+believed `/state`:
+
+```python
+attendance_active = bool(result.attendance_active) or hub_session_open
+...
+self._mc_state_machine.evaluate(attendance_active=attendance_active, ...)
+```
+
+and `_compute_state` turned any `attendance_active` into `REMOTE_ACTIVE`.
+`GET api/Attendance/state` answers `CLOCKED_IN` for every kind of open session,
+so an on-site clock-in produced a green "working Remote" banner over a session
+this Desktop does not record.
+
+Two smaller defects sat in the same banner:
+
+1. **`Project: None`.** The project name came only from `Hello.session` /
+   `SessionChanged`, and `projectName` is nullable in the Server contract. The
+   2026-12-07 log shows attendance 137 painted with a null name at 12:02, then
+   announced as `ai model` at 12:03 by the next start — the same session, two
+   different banners. `projectId` was always present.
+2. **`Duration` counted the banner, not the session.** `switch_to_remote_active`
+   set `self._start_utc = now` and ignored the `started_at_utc` it was handed, so
+   a session open since 09:49 read `00:00:22` after a restart.
+
+### Decision
+
+1. **`MCState.NON_REMOTE_ACTIVE`.** The state machine now takes
+   `remote_session_active` as its own input. Only that flag can produce
+   `REMOTE_ACTIVE`; an open attendance without it lands in `NON_REMOTE_ACTIVE`,
+   which shows no banner **and asks for no clock-in** — the employee did clock
+   in, the Server counts it, this Desktop just does not record it.
+2. **`/state` and the hub are never merged again.** `_sync_missing_clockin_state`
+   passes `result.attendance_active` (an attendance is open) and
+   `policy.remote_session_active` (it is a *remote* one) separately. The policy
+   value already carries the remote-only project verdict from §50b, so a remote
+   clock-in on an on-site project does not paint the banner either.
+3. **The project name falls back to the cache.** `_hub_session_project_name()`
+   uses `projectName`, then `Database.get_project_by_remote_id(projectId)`; if
+   both fail the banner omits the line instead of printing `Project: None`.
+4. **The duration is the session's.** The state machine stores
+   `session.check_in_utc` in `RemoteActiveRecord`, and
+   `switch_to_remote_active` starts its clock there.
+
+### Consequences
+
+- An on-site clock-in is silent: no green banner, no clock-in prompt, and the log
+  says `MC: NON_REMOTE_ACTIVE — open attendance <id> is not a remote session`.
+- Retry after an on-site clock-in closes the warning banner explicitly. The
+  "left `REMOTE_ACTIVE`" guard did not cover `MISSING_CLOCKIN_RETRY_PENDING →
+  NON_REMOTE_ACTIVE`, so the prompt could otherwise stay on screen.
+- A remote session announced with a null project name now shows the real project.
+- `docs/test_checklist.md` §B2 pins the on-site case by hand.
+- Tests: 4 new in `tests/test_missing_clockin_state.py` (on-site is not remote,
+  switching to on-site drops the record, the record keeps the check-in, a record
+  survives a null project name), 3 in `tests/test_missing_clockin_integration.py`
+  (on-site clock-in is silent, retry closes the prompt, the cached name is used)
+  and 3 in `tests/test_banner_hide.py` (no `Project: None`, the project is shown
+  when known, the duration starts at the check-in). 934 tests pass.

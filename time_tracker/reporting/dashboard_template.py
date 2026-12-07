@@ -491,9 +491,20 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   }
   .app-name {
     display: inline-flex; align-items: center; gap: 7px;
-    font-weight: 500; min-width: 0;
+    font-weight: 500; min-width: 0; flex: 1 1 auto;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  /* A browser row is `chrome.exe · <page title>`: the executable keeps its
+     width, the tab title absorbs the ellipsis, and the duration never shrinks. */
+  .app-name-text {
+    display: flex; align-items: center; min-width: 0;
+  }
+  .app-exe { flex: none; }
+  .app-sep { flex: none; padding: 0 5px; color: var(--text-faint); }
+  .app-ctx {
+    min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .app-header > span:last-child { flex: none; }
   .app-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
   .app-bar-bg {
     height: 6px; border-radius: 999px;
@@ -1952,6 +1963,35 @@ function renderHistory() {
 /* =====================================================================
    7. Applications / hourly / projects
    ===================================================================== */
+/* The executable a usage row belongs to. The Server may name it `app_name`
+   (desktop contract) or `application` (Segment vocabulary) — accept both so a
+   colour lookup and the "N apps active" count never split one app in two. */
+function appBaseName(item) {
+  return String((item && (item.app_name || item.application)) || '').trim();
+}
+
+/* A browser row carries the foreground surface (`context`: the page title for a
+   tab, the provider for a meeting). Rows without one keep the bare executable,
+   which is every native application. */
+function appDisplayLabel(item) {
+  const name = appBaseName(item);
+  const context = String((item && item.context) || '').trim();
+  if (context) return name ? name + ' · ' + context : context;
+  const label = String((item && item.label) || '').trim();
+  if (label) return label;
+  return name;
+}
+
+/* Distinct executables behind the rows: a browser split by tab is one app. */
+function countDistinctApps(appUsage) {
+  const seen = new Set();
+  (appUsage || []).forEach(item => {
+    const name = appBaseName(item);
+    if (name) seen.add(name.toLowerCase());
+  });
+  return seen.size;
+}
+
 function renderApps() {
   const container = document.getElementById('apps-container');
   if (!container) return;
@@ -1965,12 +2005,23 @@ function renderApps() {
   }
 
   appUsage.slice(0, 8).forEach(item => {
-    const color = appColors[item.app_name] || '#38bdf8';
+    const name = appBaseName(item);
+    const color = appColors[name] || '#38bdf8';
+    const context = String((item && item.context) || '').trim();
+    const label = appDisplayLabel(item);
+    // The executable never shrinks; a long page title is the part that gets
+    // ellipsised, so `chrome.exe` stays readable on a narrow card.
+    const nameHtml = context
+      ? '<span class="app-exe">' + esc(name) + '</span>' +
+        '<span class="app-sep">·</span>' +
+        '<span class="app-ctx">' + esc(context) + '</span>'
+      : '<span class="app-exe">' + esc(label) + '</span>';
     const div = document.createElement('div');
     div.className = 'app-item';
     div.innerHTML =
       '<div class="app-header">' +
-        '<span class="app-name"><span class="app-dot" style="background:' + esc(color) + '"></span>' + esc(item.app_name) + '</span>' +
+        '<span class="app-name" title="' + esc(label) + '"><span class="app-dot" style="background:' + esc(color) + '"></span>' +
+          '<span class="app-name-text">' + nameHtml + '</span></span>' +
         '<span>' + esc(fmtDur(item.formatted)) + ' · ' + esc(item.percentage) + '%</span>' +
       '</div>' +
       '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(item.percentage) || 0) + '%;background:' + esc(color) + '"></div></div>';
@@ -2352,7 +2403,7 @@ function renderSelectedDay() {
   updateWorkedKpiSub();
 
   const appsCount = document.getElementById('apps-active-count');
-  if (appsCount) appsCount.textContent = t('card.apps.count', { n: (CURRENT_DATA.app_usage || []).length });
+  if (appsCount) appsCount.textContent = t('card.apps.count', { n: countDistinctApps(CURRENT_DATA.app_usage) });
 
   renderHistory();
   renderApps();

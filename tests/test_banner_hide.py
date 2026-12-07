@@ -65,6 +65,53 @@ def test_warning_banner_gets_hide_callback_when_it_switches_to_remote() -> None:
     banner.switch_to_remote_active.assert_called_once()
 
 
+# ── Remote Active mode: no "Project: None", real duration ─────────────────
+
+
+def _switch_to_remote_active(project_name, started_at_utc):
+    banner = object.__new__(MissingClockinBanner)
+    banner._window = mock.MagicMock()
+    banner._live_timer_id = None
+    banner._start_utc = None
+    banner._drag_offset = None
+    with (
+        mock.patch.object(banner_module.tk, "Frame", return_value=mock.MagicMock()),
+        mock.patch.object(banner_module.tk, "Label", return_value=mock.MagicMock()),
+        mock.patch.object(banner_module.ttk, "Button", return_value=mock.MagicMock()),
+        mock.patch.object(MissingClockinBanner, "_position_window"),
+        mock.patch.object(MissingClockinBanner, "_tick_duration"),
+        mock.patch.object(
+            banner_module, "t", side_effect=lambda key, lang, **kw: key
+        ) as fake_t,
+    ):
+        banner.switch_to_remote_active(project_name, started_at_utc, "en")
+    return banner, [call.args[0] for call in fake_t.call_args_list], fake_t
+
+
+def test_remote_active_banner_hides_an_unknown_project_name() -> None:
+    # "Project: None" over a real session reads as a broken app, not as
+    # "no project" — the line is simply omitted.
+    _banner, keys, _fake_t = _switch_to_remote_active(None, None)
+    assert "banner_remote_active_project" not in keys
+
+
+def test_remote_active_banner_shows_the_project_when_it_is_known() -> None:
+    _banner, keys, fake_t = _switch_to_remote_active("ai model", None)
+    assert "banner_remote_active_project" in keys
+    project_calls = [
+        c for c in fake_t.call_args_list if c.args[0] == "banner_remote_active_project"
+    ]
+    assert project_calls[0].kwargs["project"] == "ai model"
+
+
+def test_remote_active_banner_duration_starts_at_the_check_in() -> None:
+    # A session open for five hours must not read "Duration: 00:00:22" because
+    # the app was restarted a moment ago.
+    banner, keys, _fake_t = _switch_to_remote_active("ai model", "2026-12-07T07:49:00Z")
+    assert banner._start_utc == datetime(2026, 12, 7, 7, 49, tzinfo=timezone.utc)
+    assert "banner_remote_started_at" in keys
+
+
 def test_dismiss_closes_the_window_and_reports_it() -> None:
     # The ✕ button is the only way out of a topmost banner during a break, so
     # it must close the window *and* tell the state machine to stay quiet.

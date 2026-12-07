@@ -65,6 +65,18 @@ Latest verified result: **521 passed** (2026-12-01).
 2. Confirm the tray total starts incrementing from local captured activity.
 3. Confirm **Pause Tracking...** is enabled while recording.
 
+### B2. On-site clock-in must stay quiet
+1. Clock in on the mobile app for a project whose attendance plan is **on site**
+   (`on_site`, not remote).
+2. Confirm **no** green "You are now working Remote" banner appears — not on the
+   clock-in, not after a restart, and not after pressing **Clock-in — check again**.
+3. Confirm the tray menu says recording is off (no open Remote session) and that
+   nothing is captured locally, while the Server still counts the time.
+4. Confirm the log shows `MC: NON_REMOTE_ACTIVE — open attendance <id> is not a
+   remote session` and never `MC: REMOTE_ACTIVE started` for that attendance.
+5. Clock in remotely afterwards. Confirm the green banner appears, with the
+   project name and a **Duration** that matches the session (not `00:00:00`).
+
 ### C. Pause and Resume
 1. Choose **Pause Tracking...** and a duration.
 2. Confirm activity stops and the icon shows Paused.

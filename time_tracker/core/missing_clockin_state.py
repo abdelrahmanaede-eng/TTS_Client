@@ -7,8 +7,10 @@ States:
   MISSING_CLOCKIN_DISMISSED    → employee hid the banner but still wants to record
   MISSING_CLOCKIN_OPTED_OUT    → employee declined recording for this shift
   MISSING_CLOCKIN_RETRY_PENDING → verifying after the Retry button
-  REMOTE_ACTIVE                → attendance_active=True, tracking may start
+  REMOTE_ACTIVE                → an open *remote* session, tracking may start
   TRACKING                     → alias of REMOTE_ACTIVE (tracking in progress)
+  NON_REMOTE_ACTIVE            → an open attendance the Desktop does not record
+                                 (on-site, mission): no banner, no prompt
   CLOCKED_OUT                  → the attendance of this shift was clocked out today
   SHIFT_ENDED                  → the shift window has finished
 
@@ -27,6 +29,19 @@ walked away for ten minutes ends up recording nothing for the rest of the day.
 
 Pure state machine: it never calls the Server and never draws UI. ``TrayApp``
 feeds it authoritative Server values and performs the UI side effects.
+
+Two different facts drive it, and they are not interchangeable:
+
+* ``attendance_active`` — *some* attendance is open. ``GET
+  api/Attendance/state`` answers ``CLOCKED_IN`` for on-site, mission and remote
+  sessions alike, so this only says "the employee is on the clock".
+* ``remote_session_active`` — the tracker hub carries an open session, and the
+  hub only ever carries the mobile *remote* one. This is the only fact that may
+  paint the green "You are now working Remote" banner or start recording.
+
+An open attendance that is not a remote one lands in ``NON_REMOTE_ACTIVE``:
+nothing is recorded, so nothing is claimed — and the employee is not nagged to
+clock in either, because they did.
 """
 
 from __future__ import annotations
@@ -66,6 +81,11 @@ class MCState(str, Enum):
     MISSING_CLOCKIN_RETRY_PENDING = "MISSING_CLOCKIN_RETRY_PENDING"
     REMOTE_ACTIVE = "REMOTE_ACTIVE"
     TRACKING = "TRACKING"
+    #: An attendance is open but it is **not** a remote session (on-site, or a
+    #: mission). The Server counts the time; this Desktop records none of it, so
+    #: it must neither show the green "working Remote" banner nor ask for a
+    #: clock-in — the employee already clocked in.
+    NON_REMOTE_ACTIVE = "NON_REMOTE_ACTIVE"
     #: The Server reports today's attendance as closed (clocked out). The shift
     #: may still be running, but there is nothing to ask the employee to do:
     #: falling back to MISSING_CLOCKIN_PROMPTED here would tell someone who just
@@ -176,8 +196,17 @@ class MissingClockinStateMachine:
         clocked_out: bool = False,
         close_reason: str | None = None,
         closed_attendance_id: str | None = None,
+        remote_session_active: bool = False,
+        started_at_utc: str | None = None,
     ) -> MCState:
         """Recompute the state from one fresh Server snapshot.
+
+        ``remote_session_active`` is the hub's answer ("an open *remote* session
+        exists"). It is the only input that can produce :attr:`MCState.
+        REMOTE_ACTIVE`; ``attendance_active`` alone (an on-site clock-in) never
+        can, because nothing would be recorded and the banner would be a lie.
+        ``started_at_utc`` is the session's own check-in, so the banner's
+        duration measures the session instead of the moment the banner appeared.
 
         ``clocked_out`` says the Server reports today's attendance as closed.
         Without it a clock-out during an active shift looks exactly like a shift
@@ -201,6 +230,8 @@ class MissingClockinStateMachine:
                 clocked_out=clocked_out,
                 close_reason=close_reason,
                 closed_attendance_id=closed_attendance_id,
+                remote_session_active=remote_session_active,
+                started_at_utc=started_at_utc,
             )
             if new_state == old_state:
                 return self._state
@@ -208,6 +239,7 @@ class MissingClockinStateMachine:
             context = {
                 "shift_active": shift_active,
                 "attendance_active": attendance_active,
+                "remote_session_active": remote_session_active,
                 "tracker_allowed": tracker_allowed,
                 "shift_id": shift_id,
                 "attendance_id": attendance_id,
@@ -408,6 +440,8 @@ class MissingClockinStateMachine:
         clocked_out: bool = False,
         close_reason: str | None = None,
         closed_attendance_id: str | None = None,
+        remote_session_active: bool = False,
+        started_at_utc: str | None = None,
     ) -> MCState:
         if not shift_active:
             if self._state in (
@@ -423,25 +457,37 @@ class MissingClockinStateMachine:
             if self._state in (
                 MCState.REMOTE_ACTIVE,
                 MCState.TRACKING,
+                MCState.NON_REMOTE_ACTIVE,
                 MCState.CLOCKED_OUT,
                 MCState.SHIFT_ENDED,
             ):
                 return MCState.SHIFT_ENDED
             return MCState.IDLE
 
-        if attendance_active:
+        if remote_session_active:
             # E16: the Server always wins over a local opt-out — and over a
-            # dismissal, which was only ever "not now". A live attendance also
-            # supersedes the record of an earlier automatic close.
+            # dismissal, which was only ever "not now". A live remote session
+            # also supersedes the record of an earlier automatic close.
             self.clear_dismissed()
             self.clear_auto_closed()
-            if attendance_id and project_name is not None:
+            if attendance_id:
+                # The check-in time is the session's, not the banner's: a
+                # session that has been open for five hours must not read as
+                # "Duration: 00:00:20" just because the app was restarted.
                 self._remote_active = RemoteActiveRecord(
                     attendance_id=attendance_id,
                     project_name=project_name,
-                    started_at_utc=datetime.now(timezone.utc).isoformat(),
+                    started_at_utc=started_at_utc or datetime.now(timezone.utc).isoformat(),
                 )
             return MCState.REMOTE_ACTIVE
+
+        if attendance_active:
+            # An attendance is open, but the hub carries no remote session: an
+            # on-site or mission clock-in. The Server counts that time and this
+            # Desktop records none of it, so it must not claim to be "working
+            # Remote" — and it must not ask for a clock-in either.
+            self._remote_active = None
+            return MCState.NON_REMOTE_ACTIVE
 
         # A clock-out of today's attendance ends the session; the shift window
         # may still be open, but asking for a clock-in now would be wrong.

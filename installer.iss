@@ -34,7 +34,13 @@ Compression=lzma2/ultra64
 SolidCompression=yes
 WizardStyle=modern
 PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; No elevation override on purpose. The database, the settings and the
+; autostart entry all live in the installing user's profile
+; (%LOCALAPPDATA%\TimeTracker). If Setup is ever run elevated or from another
+; Windows account it installs into *that* profile, so the employee opens the
+; app and finds an empty database — the "update wiped my data" report. Keeping
+; the install per-user is what makes the update keep the data.
+PrivilegesRequiredOverridesAllowed=
 CloseApplications=force
 RestartApplications=no
 UninstallDisplayIcon={app}\{#MyAppExeName}
