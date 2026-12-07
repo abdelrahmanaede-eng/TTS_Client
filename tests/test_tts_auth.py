@@ -283,3 +283,43 @@ def test_base_url_without_env_keeps_production_default(monkeypatch: pytest.Monke
     monkeypatch.delenv("TTS_TRACKER_API_BASE_URL", raising=False)
     assert tts_auth._resolve_tracker_api_base_url() == "https://apiv2.bussma.com"
     assert tts_auth.TRACKER_API_BASE_URL == "https://apiv2.bussma.com"
+
+
+# ---------------------------------------------------------------------------
+# A model-state rejection must name the field it refused
+# ---------------------------------------------------------------------------
+
+
+def test_problem_details_names_the_field_a_validation_problem_refused() -> None:
+    """The generic ASP.NET title is useless on its own.
+
+    A body that fails model validation answers with
+    ``title: "One or more validation errors occurred."`` and the real cause in
+    ``errors``. Reading only the title is how the Desktop logged three clock-out
+    failures that said nothing (DECISIONS 64).
+    """
+    code, message = tts_auth.problem_details(
+        {
+            "type": "https://tools.ietf.org/html/rfc9110#section-15.5.1",
+            "title": "One or more validation errors occurred.",
+            "status": 400,
+            "errors": {"UserId": ["The UserId field is required."]},
+        }
+    )
+
+    assert code == "http_error"
+    assert message == "UserId: The UserId field is required."
+
+
+def test_problem_details_keeps_the_domain_error_code() -> None:
+    # A code the Server did send must keep winning over the flattened fields.
+    code, message = tts_auth.problem_details(
+        {
+            "title": "attendance.already_closed",
+            "code": "attendance.already_closed",
+            "detail": "Nothing open to close.",
+        }
+    )
+
+    assert code == "attendance.already_closed"
+    assert message == "Nothing open to close."

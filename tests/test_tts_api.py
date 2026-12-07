@@ -789,10 +789,27 @@ def test_clock_out_remote_sends_full_payload(monkeypatch: pytest.MonkeyPatch) ->
         "latitude": 0,
         "longitude": 0,
         "reason": "Stopped overtime from TTS Desktop",
+        # Mandatory: the Server's DTO declares a non-nullable `UserId`, so
+        # [ApiController] refuses a body without it (DECISIONS §64).
+        "userId": "employee-1",
     }
     assert result.success is True
     assert result.attendance_id == "900"
     assert result.clock_out_at_utc == "2026-11-30T15:00:00.000Z"
+
+
+def test_clock_out_remote_omits_an_unknown_employee_id(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A session without a user id cannot invent one; the request still goes out
+    # (and the Server will say why it was refused) instead of raising here.
+    captured = _capture(monkeypatch, {"success": True, "attendanceId": 900})
+    profile = TrackerAuthProfile(
+        "tenant", "employee@example.com", "device-id", "device-token", "https://apiv2.bussma.com"
+    )
+    session = TrackerAuthSession(profile, "access-token", None, None, "Employee One", profile.email)
+
+    tts_api.TrackerApiClient(session).clock_out_remote(900)
+
+    assert "userId" not in json.loads(captured["request"].data)
 
 
 def test_clock_out_remote_sends_a_departure_only_when_asked(monkeypatch: pytest.MonkeyPatch) -> None:

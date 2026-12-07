@@ -725,6 +725,8 @@ class TrackerApiClient:
         attendance_id: int,
         reason: str = "Stopped overtime from TTS Desktop",
         departure: str | None = None,
+        *,
+        timeout: int | None = None,
     ) -> TrackerClockOutResult:
         """Close a Remote Work session; a reason prevents EarlyReasonRequired.
 
@@ -736,6 +738,14 @@ class TrackerApiClient:
         ``!record.IsOvertime``), so the Desktop's overtime clock-out must not
         claim "leaving early" — that would describe the punch wrongly the
         first time this helper is reused for a regular session.
+
+        ``userId`` is mandatory. ``LegacyUnifiedClockOutRequestDto.UserId`` is a
+        non-nullable ``string`` in a ``<Nullable>enable</Nullable>`` project, so
+        ``[ApiController]`` treats it as ``[Required]``: a body without it is
+        refused by model validation before the action runs, with the generic
+        *"One or more validation errors occurred."* and no hint of the field.
+        That is what broke every Desktop clock-out (away guard, quit, overtime)
+        until 2026-12-07 — the phone always sent the id, the Desktop never did.
         """
         body: dict[str, object] = {
             "attendanceId": int(attendance_id),
@@ -744,6 +754,14 @@ class TrackerApiClient:
             "longitude": 0,
             "reason": str(reason or "").strip() or "Stopped overtime from TTS Desktop",
         }
+        user_id = str(getattr(self.session, "user_id", None) or "").strip()
+        if user_id:
+            body["userId"] = user_id
+        else:
+            logger.warning(
+                "The signed-in session carries no employee id; the Server requires "
+                "`userId` on a clock-out and will most likely reject this one."
+            )
         if departure is not None:
             normalized = str(departure).strip()
             if normalized.lower() not in {"break", "leavingearly", "movingproject"}:
@@ -756,6 +774,7 @@ class TrackerApiClient:
                 "POST",
                 "/api/Attendance/clock-out",
                 body,
+                timeout=timeout,
             )
         except TrackerApiError as exc:
             # The Server may have closed this attendance *before* us: its

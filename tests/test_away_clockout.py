@@ -343,3 +343,111 @@ class TestTrayAutoClockOut:
                 t("notif_auto_clockout_title", "en"),
             )
         ]
+
+
+class TestQuitClockOut:
+    """Quitting closes the session instead of leaving it to the Server's sweep."""
+
+    def test_quit_closes_the_open_attendance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.api_client.clock_out_remote.return_value = tts_api.TrackerClockOutResult(
+            success=True, attendance_id="137", clock_out_at_utc="2026-12-07T13:56:00Z", message=None
+        )
+        app._active_attendance_id = lambda: "137"  # type: ignore[method-assign]
+        finished: list[bool] = []
+        app._finish_quit = lambda: finished.append(True)  # type: ignore[method-assign]
+
+        app._quit()
+
+        app.api_client.clock_out_remote.assert_called_once_with(
+            137,
+            reason=tray_module.QUIT_CLOCKOUT_REASON,
+            departure="break",
+            timeout=tray_module.QUIT_CLOCKOUT_TIMEOUT_SECONDS,
+        )
+        # The close is ours, so the next start explains it instead of looking
+        # like a finished day.
+        assert app._mc_state_machine._auto_closed is not None
+        assert app._mc_state_machine._auto_closed.attendance_id == "137"
+        assert app._mc_state_machine._auto_closed.reason == "quit"
+        assert finished == [True], "the quit must finish even after the clock-out"
+
+    def test_quit_still_finishes_when_the_server_refuses(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.api_client.clock_out_remote.side_effect = tts_api.TrackerApiError(
+            400, "http_error", "userId: The UserId field is required."
+        )
+        app._active_attendance_id = lambda: "137"  # type: ignore[method-assign]
+        finished: list[bool] = []
+        app._finish_quit = lambda: finished.append(True)  # type: ignore[method-assign]
+
+        app._quit()
+
+        assert finished == [True], "a refused clock-out must never block the quit"
+        assert app._mc_state_machine._auto_closed is None
+
+    def test_quit_does_not_clock_out_without_an_attendance(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app._active_attendance_id = lambda: None  # type: ignore[method-assign]
+        app._finish_quit = lambda: None  # type: ignore[method-assign]
+
+        app._quit()
+
+        app.api_client.clock_out_remote.assert_not_called()
+
+    def test_quitting_during_overtime_closes_the_session_as_a_quit(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Quitting during overtime used to borrow the menu's Stop wording and
+        # its unbounded call, so the next start could not explain the close.
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.api_client.clock_out_remote.return_value = tts_api.TrackerClockOutResult(
+            success=True, attendance_id="900", clock_out_at_utc="2026-12-07T13:56:00Z", message=None
+        )
+        app._active_overtime = lambda: ("900", "456")  # type: ignore[method-assign]
+        app._sync_remote_work_snapshot = lambda session, source: None  # type: ignore[method-assign]
+        finished: list[bool] = []
+        app._finish_quit = lambda: finished.append(True)  # type: ignore[method-assign]
+
+        app._quit_after_overtime_stop()
+
+        app.api_client.clock_out_remote.assert_called_once_with(
+            900,
+            reason=tray_module.QUIT_CLOCKOUT_REASON,
+            timeout=tray_module.QUIT_CLOCKOUT_TIMEOUT_SECONDS,
+        )
+        assert app._mc_state_machine._auto_closed is not None
+        assert app._mc_state_machine._auto_closed.attendance_id == "900"
+        assert app._mc_state_machine._auto_closed.reason == "quit"
+        assert finished == [True], "the quit must finish even after the clock-out"
+
+    def test_a_failed_overtime_stop_still_tries_the_bounded_quit_clock_out(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.api_client.clock_out_remote.return_value = tts_api.TrackerClockOutResult(
+            success=True, attendance_id="900", clock_out_at_utc="2026-12-07T13:56:00Z", message=None
+        )
+        app._active_overtime = lambda: ("900", "456")  # type: ignore[method-assign]
+        app._stop_overtime_worker = lambda *a, **k: False  # type: ignore[method-assign]
+        app._active_attendance_id = lambda: "900"  # type: ignore[method-assign]
+        finished: list[bool] = []
+        app._finish_quit = lambda: finished.append(True)  # type: ignore[method-assign]
+
+        app._quit_after_overtime_stop()
+
+        # The overtime stop said it did not close anything, so the quit's own
+        # clock-out runs: the session must not be left to the Server's sweep.
+        app.api_client.clock_out_remote.assert_called_once_with(
+            900,
+            reason=tray_module.QUIT_CLOCKOUT_REASON,
+            departure="break",
+            timeout=tray_module.QUIT_CLOCKOUT_TIMEOUT_SECONDS,
+        )
+        assert finished == [True]

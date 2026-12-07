@@ -95,12 +95,14 @@ Latest verified result: **521 passed** (2026-12-01).
 5. Clock in again later in the same shift and confirm the banner returns and time is recorded.
 
 ### D2. Automatic clock-out after five minutes away
-1. Clock in on the mobile and confirm the tray shows the green Remote Active banner.
-2. Leave the keyboard and mouse untouched. Confirm the icon turns **Idle** at the Server's
+1. Clock in on the mobile and confirm the tray shows the green Remote Active banner.2. Leave the keyboard and mouse untouched. Confirm the icon turns **Idle** at the Server's
    idle threshold (3 min by default), and that nothing is closed yet.
 3. At **five minutes** confirm the log shows `AwayClockOut: closing attendance <id> after ~300s away`,
-   the notification **"Auto Clock-out"** appears with the "no activity for 5 minutes" wording,
+   then `AwayClockOut: attendance <id> closed after 300s away` — **not** `clock-out rejected`.
+   The notification **"Auto Clock-out"** appears with the "no activity for 5 minutes" wording,
    the green banner closes, and the local total stops.
+   If the log says `clock-out rejected (http_error)`, read the message: it names the refused field
+   (a bare "One or more validation errors occurred." means the client is not reporting them).
 4. Return to the machine. Confirm the warning banner says **"You were clocked out automatically"**
    (not "you opened TTS without clocking in") and asks for a clock-in from the mobile.
 5. Clock in again on the mobile, press **I clocked in — Retry**, and confirm the green banner
@@ -117,6 +119,22 @@ Latest verified result: **521 passed** (2026-12-01).
 10. Join a Teams/Zoom call and leave the keyboard alone for ten minutes. Confirm nothing is closed
    (the tracker reports an open meeting session), and that the five minutes start again after the
    call ends.
+
+### D3. Quit closes the session
+1. Clock in on the mobile and confirm the green banner.
+2. **Quit** TTS from the tray menu. Confirm the log shows
+   `Quit: closing attendance <id> before exit.` then `Quit: attendance <id> closed`, and that the
+   mobile shows the session **closed at the quit time** (not five minutes later).
+3. Reopen TTS. Confirm the warning banner says **"You were clocked out when TTS closed"** — not the
+   "no activity for 5 minutes" wording, and not "you opened TTS without clocking in".
+4. Clock in again on the mobile and confirm recording resumes.
+5. Quit while the Server is unreachable (block the network). Confirm the app still exits within a
+   few seconds, the log shows `Quit: clock-out failed (…)`, and the session is closed by the Server
+   later.
+6. Start **overtime**, then Quit and accept the "stop overtime and quit?" prompt. Confirm the log
+   shows `Quit: closing attendance <id> before exit.` (with the quit reason, not "Stopped overtime
+   from TTS Desktop"), the app exits promptly even with the network blocked, and the next start
+   explains the close with "You were clocked out when TTS closed".
 
 ### E. Targets and raw-data access
 1. Open Settings and confirm there is no Daily/Weekly/Monthly target field.

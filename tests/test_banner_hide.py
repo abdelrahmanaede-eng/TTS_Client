@@ -265,3 +265,35 @@ def test_drag_is_wired_on_the_window() -> None:
     bound = [call.args[0] for call in win.bind.call_args_list]
     assert "<Button-1>" in bound
     assert "<B1-Motion>" in bound
+
+
+def _build_warning_banner(**kwargs) -> list[str]:
+    """Build a warning banner with Tk mocked out; return the i18n keys used."""
+    with (
+        mock.patch.object(banner_module.tk, "Toplevel", return_value=mock.MagicMock()),
+        mock.patch.object(banner_module.tk, "Frame", return_value=mock.MagicMock()),
+        mock.patch.object(banner_module.tk, "Label", return_value=mock.MagicMock()),
+        mock.patch.object(banner_module.ttk, "Button", return_value=mock.MagicMock()),
+        mock.patch.object(MissingClockinBanner, "_position_window"),
+        mock.patch.object(
+            banner_module, "t", side_effect=lambda key, lang, **kw: key
+        ) as fake_t,
+    ):
+        MissingClockinBanner(mock.MagicMock(), "en", **kwargs)
+    return [call.args[0] for call in fake_t.call_args_list]
+
+
+def test_a_quit_is_explained_as_a_quit_not_as_idleness() -> None:
+    # Telling someone who closed the app that "there was no activity for five
+    # minutes" is the same kind of small lie as "Project: None".
+    keys = _build_warning_banner(auto_closed=True, close_reason="quit", away_minutes=5)
+    assert "banner_quit_closed_title" in keys
+    assert "banner_quit_closed_message" in keys
+    assert "banner_auto_closed_title" not in keys
+
+
+def test_an_idle_close_keeps_the_five_minute_wording() -> None:
+    keys = _build_warning_banner(auto_closed=True, close_reason="away", away_minutes=5)
+    assert "banner_auto_closed_title" in keys
+    assert "banner_auto_closed_message" in keys
+    assert "banner_quit_closed_title" not in keys

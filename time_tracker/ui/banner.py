@@ -40,6 +40,7 @@ class MissingClockinBanner:
         project_name: str | None = None,
         auto_closed: bool = False,
         away_minutes: int = 5,
+        close_reason: str | None = None,
         on_retry: Callable[[], None] | None = None,
         on_opt_out: Callable[[], None] | None = None,
         on_dismiss: Callable[[], None] | None = None,
@@ -48,10 +49,14 @@ class MissingClockinBanner:
         self._lang = lang
         self._project_name = project_name
         #: True when the session was closed *for* the employee (idle, locked
-        #: screen, laptop closed) rather than never started. Same two buttons:
-        #: the way back is identical, only the explanation changes.
+        #: screen, laptop closed, app quit) rather than never started. Same two
+        #: buttons: the way back is identical, only the explanation changes.
         self._auto_closed = auto_closed
         self._away_minutes = max(1, int(away_minutes))
+        #: Why the Desktop closed it: ``"away"`` (the five-minute guard) or
+        #: ``"quit"`` (the employee closed the app). Telling someone who quit
+        #: that "there was no activity for five minutes" would be a small lie.
+        self._close_reason = str(close_reason or "away").strip().casefold()
         self._on_retry = on_retry
         self._on_opt_out = on_opt_out
         self._on_dismiss = on_dismiss
@@ -64,6 +69,14 @@ class MissingClockinBanner:
         #: Pointer offset captured on press, so a borderless window can be moved.
         self._drag_offset: tuple[int, int] | None = None
         self._build(parent)
+
+    def _title_key(self) -> str:
+        """Which heading explains this prompt."""
+        if not self._auto_closed:
+            return "banner_missing_clockin_title"
+        if self._close_reason == "quit":
+            return "banner_quit_closed_title"
+        return "banner_auto_closed_title"
 
     def _build(self, parent: tk.Tk | tk.Toplevel) -> None:
         win = tk.Toplevel(parent)
@@ -109,7 +122,7 @@ class MissingClockinBanner:
         tk.Label(
             header,
             text=t(
-                "banner_auto_closed_title" if self._auto_closed else "banner_missing_clockin_title",
+                self._title_key(),
                 self._lang,
             ),
             font=("Segoe UI", 13, "bold"),
@@ -119,7 +132,9 @@ class MissingClockinBanner:
 
         if self._auto_closed:
             message = t(
-                "banner_auto_closed_message",
+                "banner_quit_closed_message"
+                if self._close_reason == "quit"
+                else "banner_auto_closed_message",
                 self._lang,
                 minutes=self._away_minutes,
             )

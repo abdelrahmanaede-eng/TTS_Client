@@ -382,4 +382,30 @@ def problem_details(data: Any) -> tuple[str, str]:
             value = candidate.get("detail") or candidate.get("message") or candidate.get("title")
             if isinstance(value, str):
                 message = value
+    # An ASP.NET model-state rejection answers with a generic title ("One or
+    # more validation errors occurred.") and puts the only useful part in
+    # ``errors``: the field and why it was refused. Without this the Desktop
+    # logged a 400 that named nothing — which is how a clock-out missing
+    # ``userId`` stayed invisible for days (DECISIONS §64).
+    details = _validation_errors(data)
+    if details:
+        message = details
     return code or "http_error", message or "The ERP server rejected the request."
+
+
+def _validation_errors(data: dict) -> str:
+    """Flatten a ``ValidationProblemDetails.errors`` map into one line."""
+    errors = data.get("errors")
+    if not isinstance(errors, dict) or not errors:
+        return ""
+    parts: list[str] = []
+    for field, messages in list(errors.items())[:4]:
+        if isinstance(messages, (list, tuple)):
+            text = "; ".join(str(item) for item in list(messages)[:2])
+        else:
+            text = str(messages)
+        text = text.strip()
+        if not text:
+            continue
+        parts.append(f"{field}: {text}" if field else text)
+    return " | ".join(parts)

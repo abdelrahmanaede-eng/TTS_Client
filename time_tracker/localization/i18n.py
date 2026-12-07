@@ -779,6 +779,11 @@ TRANSLATIONS["en"].update({
         "closed automatically. Clock in again on the mobile app so the rest of "
         "your hours are counted."
     ),
+    "banner_quit_closed_title": "You were clocked out when TTS closed",
+    "banner_quit_closed_message": (
+        "Closing the app ends the session it was tracking, so this one was "
+        "closed. Clock in again on the mobile app to keep counting your hours."
+    ),
     "banner_expected_project": "Expected project: {project}",
     "banner_btn_retry": "I clocked in — Retry",
     "banner_btn_optout": "I don't want to record work",
@@ -819,6 +824,11 @@ TRANSLATIONS["ar"].update({
     "banner_auto_closed_message": (
         "مفيش نشاط على الجهاز من {minutes} دقائق، فتم تسجيل الخروج تلقائيًا. "
         "اعمل Clock-in تاني من الموبايل علشان باقي ساعاتك تتحسب."
+    ),
+    "banner_quit_closed_title": "تم تسجيل خروجك لما قفلت TTS",
+    "banner_quit_closed_message": (
+        "قفل التطبيق بينهي الجلسة اللي كان بيتابعها، فاتقفلت. اعمل Clock-in "
+        "تاني من الموبايل علشان ساعاتك تتحسب."
     ),
     "banner_expected_project": "المشروع المتوقع: {project}",
     "banner_btn_retry": "عملت Clock-in — إعادة المحاولة",

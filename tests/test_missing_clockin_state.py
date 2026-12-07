@@ -589,3 +589,63 @@ class TestAutomaticClose:
             close_reason="autoClockOut",
             closed_attendance_id="900",
         ) == MCState.MISSING_CLOCKIN_DISMISSED
+
+    def test_a_quit_close_is_explained_as_a_quit(self, tmp_path: Path) -> None:
+        """The prompt must not tell someone who quit that they were idle.
+
+        ``closeReason`` from the Server only says "the system closed it"; the
+        local record is the only thing that knows the employee closed the app.
+        """
+        contexts: list[dict] = []
+        sm = MissingClockinStateMachine(
+            tmp_path / "opt.json",
+            tmp_path / "sig.json",
+            on_state_changed=lambda _old, _new, ctx: contexts.append(ctx),
+        )
+        sm.mark_auto_closed("137", reason="quit")
+
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="employeeClockOut",
+            closed_attendance_id="137",
+        )
+
+        assert sm.state == MCState.MISSING_CLOCKIN_PROMPTED
+        assert contexts[-1]["auto_closed"] is True
+        assert contexts[-1]["auto_close_reason"] == "quit"
+
+    def test_the_away_guard_close_keeps_the_away_wording(self, tmp_path: Path) -> None:
+        contexts: list[dict] = []
+        sm = MissingClockinStateMachine(
+            tmp_path / "opt.json",
+            tmp_path / "sig.json",
+            on_state_changed=lambda _old, _new, ctx: contexts.append(ctx),
+        )
+        sm.mark_auto_closed("137")
+
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=False,
+            tracker_allowed=True,
+            shift_id="2026-12-07",
+            clocked_out=True,
+            close_reason="employeeClockOut",
+            closed_attendance_id="137",
+        )
+
+        assert contexts[-1]["auto_close_reason"] == "away"
+
+    def test_the_close_reason_survives_a_restart(self, tmp_path: Path) -> None:
+        path = tmp_path / "opt.json"
+        MissingClockinStateMachine(path, tmp_path / "sig.json").mark_auto_closed(
+            "137", reason="quit"
+        )
+
+        restarted = MissingClockinStateMachine(path, tmp_path / "sig.json")
+
+        assert restarted._auto_closed is not None
+        assert restarted._auto_closed.reason == "quit"

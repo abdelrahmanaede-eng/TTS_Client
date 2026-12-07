@@ -125,6 +125,13 @@ NOTIFIED_OVERTIME_DECISIONS_LIMIT = 100
 DEVICE_CLAIM_REFRESHED_SETTING = "device_claim_refreshed_v1"
 HELLO_REFRESH_SECONDS = 600
 SERVER_AUTHORITY_MAX_AGE_SECONDS = 150
+#: What Quit tells the Server when it closes the open session itself. The
+#: Server's own sweep would close it five minutes later anyway (FR-08), so the
+#: Desktop says the true thing instead: the employee stopped the application.
+QUIT_CLOCKOUT_REASON = "Auto clock-out: TTS Desktop closed"
+#: How long Quit may wait for that clock-out before exiting anyway. A quit is
+#: the employee's decision; it may never hang on the network.
+QUIT_CLOCKOUT_TIMEOUT_SECONDS = 6
 #: How often the tray re-reads the Server's worked total for today. The number
 #: only has to cover the gap the local database cannot see (a reinstall, a
 #: repaired profile, a day captured on another machine), so it is deliberately
@@ -1356,6 +1363,7 @@ class TrayApp:
 
         if new_state == MCState.MISSING_CLOCKIN_PROMPTED:
             auto_closed = bool(context.get("auto_closed"))
+            auto_close_reason = context.get("auto_close_reason")
             if self._mc_toast_shown_for_shift != shift_id:
                 self._mc_toast_shown_for_shift = shift_id
                 # An automatic close already told the employee what happened,
@@ -1368,7 +1376,10 @@ class TrayApp:
                     )
             dispatch_to_ui(
                 lambda: self._show_missing_clockin_banner(
-                    lang, project_name, auto_closed=auto_closed
+                    lang,
+                    project_name,
+                    auto_closed=auto_closed,
+                    close_reason=auto_close_reason,
                 )
             )
             dispatch_to_ui(self._refresh_server_menu)
@@ -1420,7 +1431,12 @@ class TrayApp:
             self._mc_toast_shown_for_shift = None
 
     def _show_missing_clockin_banner(
-        self, lang: str, project_name: str | None, *, auto_closed: bool = False
+        self,
+        lang: str,
+        project_name: str | None,
+        *,
+        auto_closed: bool = False,
+        close_reason: str | None = None,
     ) -> None:
         """Create (or keep) the warning banner. Runs on the UI thread."""
         with self._mc_banner_lock:
@@ -1435,6 +1451,7 @@ class TrayApp:
                     lang=lang,
                     project_name=project_name,
                     auto_closed=auto_closed,
+                    close_reason=close_reason,
                     away_minutes=max(1, AUTO_CLOCKOUT_GRACE_SECONDS // 60),
                     on_retry=self._handle_mc_retry,
                     on_opt_out=self._handle_mc_opt_out,
@@ -3274,13 +3291,26 @@ class TrayApp:
             daemon=True,
         ).start()
 
-    def _stop_overtime_worker(self, attendance_id: str, overtime_request_id: str) -> None:
-        """Flush -> clock out -> force upload -> refresh Server state."""
+    def _stop_overtime_worker(
+        self,
+        attendance_id: str,
+        overtime_request_id: str,
+        *,
+        reason: str = "Stopped overtime from TTS Desktop",
+        timeout: int | None = None,
+    ) -> bool:
+        """Flush -> clock out -> force upload -> refresh Server state.
+
+        Returns ``True`` only when the Server confirmed the clock-out, so a
+        caller that must not leave the session open (the quit path) can tell
+        "closed" from "we tried". ``reason``/``timeout`` let that caller speak
+        for itself instead of borrowing the menu wording and blocking forever.
+        """
         lang = self.config.language
         api_client = self.api_client
         if api_client is None:
             self._on_notification(t("remote_ot_not_signed_in", lang), t("remote_ot_error_title", lang))
-            return
+            return False
 
         try:
             self._remote_collector.flush(int(time.time()), str(attendance_id))
@@ -3297,7 +3327,9 @@ class TrayApp:
                     "invalid_response",
                     f"Attendance id {attendance_id!r} is not numeric.",
                 ) from exc
-            result = api_client.clock_out_remote(numeric_attendance_id)
+            result = api_client.clock_out_remote(
+                numeric_attendance_id, reason=reason, timeout=timeout
+            )
             if not result.success:
                 raise TrackerApiError(
                     200,
@@ -3309,7 +3341,7 @@ class TrayApp:
             self._on_notification(self._overtime_error_message(exc), t("remote_ot_error_title", lang))
             self._refresh_capture_authority()
             self._on_server_state_change()
-            return
+            return False
         except Exception:
             logger.exception("Unexpected failure during remote overtime clock-out.")
             self._on_notification(
@@ -3317,7 +3349,7 @@ class TrayApp:
             )
             self._refresh_capture_authority()
             self._on_server_state_change()
-            return
+            return False
 
         # The clock-out is confirmed: drain every pending segment immediately so
         # the Employee Dashboard shows the overtime hours on its next refresh.
@@ -3341,6 +3373,7 @@ class TrayApp:
             t("remote_ot_success_title", lang),
         )
         self._on_server_state_change()
+        return True
 
     def _toggle_pause(self) -> None:
         if self.tracker.is_paused():
@@ -3617,14 +3650,115 @@ class TrayApp:
                 daemon=True,
             ).start()
             return
+        self._clock_out_before_quit()
         self._finish_quit()
 
+    def _clock_out_before_quit(self) -> None:
+        """Close the open attendance, then let the process go.
+
+        Quitting used to leave the session open and hand it to the Server's
+        FR-08 sweep, which closes a client's session five minutes after its
+        uploads stop. The employee closed the application — that *is* the end of
+        the session — so the Desktop says so now, exactly like the away guard
+        does (``departure="break"``: nothing is charged, and the day is judged
+        at the shift end if they never come back).
+
+        Bounded on purpose: a quit may never hang on the network, so the call
+        gets ``QUIT_CLOCKOUT_TIMEOUT_SECONDS`` and a failure is only logged. The
+        Server's sweep still closes the session later in that case.
+
+        The close is recorded as ours (``mark_auto_closed(reason="quit")``), so
+        the next start explains it — "You were clocked out when TTS closed" and
+        the way back to a clock-in — instead of looking like a finished day.
+        """
+        if self.api_client is None:
+            return
+        attendance_id = self._active_attendance_id()
+        if not attendance_id:
+            return
+        try:
+            numeric_attendance_id = int(attendance_id)
+        except (TypeError, ValueError):
+            logger.warning(
+                "Quit: attendance id %r is not numeric; not clocking out.", attendance_id
+            )
+            return
+        try:
+            self._remote_collector.flush(int(time.time()), attendance_id)
+        except Exception as exc:
+            # Segments stay in the SQLite outbox; never discard them.
+            logger.warning("Could not flush segments before the quit clock-out: %s", exc)
+
+        logger.info("Quit: closing attendance %s before exit.", attendance_id)
+        try:
+            result = self.api_client.clock_out_remote(
+                numeric_attendance_id,
+                reason=QUIT_CLOCKOUT_REASON,
+                departure="break",
+                timeout=QUIT_CLOCKOUT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Quit: clock-out failed (%s): %s",
+                getattr(exc, "code", type(exc).__name__),
+                getattr(exc, "message", str(exc)),
+            )
+            return
+        if not result.success:
+            logger.warning(
+                "Quit: the Server did not confirm the clock-out: %s",
+                result.message or "no reason given",
+            )
+            return
+
+        self._record_quit_clockout(attendance_id)
+        try:
+            if self._remote_uploader is not None:
+                self._remote_uploader.upload_pending(force=True)
+        except Exception as exc:
+            logger.warning("Quit: could not upload segments after the clock-out: %s", exc)
+
+    def _record_quit_clockout(self, attendance_id: str) -> None:
+        """Remember that *we* closed the session, so the next start explains it.
+
+        Shared by both quit paths (plain quit and quit-during-overtime) so they
+        cannot drift: the close is always ours, always ``reason="quit"``, and it
+        always suppresses the Server's own clock-out notification for the same
+        attendance.
+        """
+        self._mc_state_machine.mark_auto_closed(attendance_id, reason="quit")
+        with self._server_state_lock:
+            self._clockout_notifications_seen.add(attendance_id)
+        logger.info("Quit: attendance %s closed; the next start will say so.", attendance_id)
+
     def _quit_after_overtime_stop(self) -> None:
-        """Auto clock-out (with flush/upload) before closing the tray icon."""
+        """Auto clock-out (with flush/upload) before closing the tray icon.
+
+        Quitting during overtime takes the overtime stop's own clock-out, which
+        is why it is handed the quit's reason and timeout: without them this
+        branch closed the session while the Server still owed the "you were
+        clocked out when TTS closed" record, and it could block the quit on a
+        dead network. When that clock-out cannot be confirmed, the ordinary
+        bounded quit clock-out gets one more try; ``_finish_quit`` runs either
+        way.
+        """
+        closed = False
         try:
             active = self._active_overtime()
             if active is not None:
-                self._stop_overtime_worker(active[0], active[1])
+                # Same line the plain quit writes, so the log reads the same
+                # whichever way the employee closed the app.
+                logger.info("Quit: closing attendance %s before exit.", active[0])
+                closed = self._stop_overtime_worker(
+                    active[0],
+                    active[1],
+                    reason=QUIT_CLOCKOUT_REASON,
+                    timeout=QUIT_CLOCKOUT_TIMEOUT_SECONDS,
+                )
+                if closed:
+                    self._record_quit_clockout(active[0])
+            if not closed:
+                self._clock_out_before_quit()
         finally:
             self._finish_quit()
 

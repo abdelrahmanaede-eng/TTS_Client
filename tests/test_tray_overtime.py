@@ -282,16 +282,20 @@ def test_stop_overtime_sequence_flush_clock_out_upload_and_cache_clear(tmp_path:
     uploader = app._remote_uploader
     assert uploader is not None
     uploader.upload_pending = lambda force: events.append(("upload", force))  # type: ignore[method-assign]
-    api.clock_out_remote.side_effect = lambda att: (
-        events.append(("clock_out", att)) or TrackerClockOutResult(True, str(att), None, None)
-    )
     app._refresh_capture_authority = lambda: events.append(("refresh",))  # type: ignore[method-assign]
     app._sync_remote_work_snapshot = lambda session, source: events.append(("sync", source))  # type: ignore[method-assign]
     app._update_remote_sync_status = lambda failed: events.append(("sync_status", failed))  # type: ignore[method-assign]
     monkeypatch.setattr(tray_module, "clear_dashboard_cache", lambda: events.append(("clear_cache",)))
     app._on_server_state_change = lambda: None  # type: ignore[method-assign]
 
-    app._stop_overtime_worker("900", "456")
+    clock_out_calls: list[dict[str, object]] = []
+    api.clock_out_remote.side_effect = lambda att, **kwargs: (
+        events.append(("clock_out", att))
+        or clock_out_calls.append({"att": att, **kwargs})
+        or TrackerClockOutResult(True, str(att), None, None)
+    )
+
+    assert app._stop_overtime_worker("900", "456") is True
 
     assert events == [
         ("flush", "900"),
@@ -301,6 +305,11 @@ def test_stop_overtime_sequence_flush_clock_out_upload_and_cache_clear(tmp_path:
         ("refresh",),
         ("sync", "clock_out"),
         ("clear_cache",),
+    ]
+    # The menu's Stop keeps its own wording and its unbounded (foreground) call;
+    # the quit path is the one that overrides both.
+    assert clock_out_calls == [
+        {"att": 900, "reason": "Stopped overtime from TTS Desktop", "timeout": None}
     ]
 
 
@@ -318,7 +327,7 @@ def test_clock_out_failure_keeps_retry_available_and_local_outbox(
     app._refresh_capture_authority = lambda: events.append(("refresh",))  # type: ignore[method-assign]
     app._on_server_state_change = lambda: None  # type: ignore[method-assign]
 
-    app._stop_overtime_worker("900", "456")
+    assert app._stop_overtime_worker("900", "456") is False
 
     assert events == [("flush", "900"), ("refresh",)]
     assert notifications == [(t("overtime.network_error", "en"), t("remote_ot_error_title", "en"))]

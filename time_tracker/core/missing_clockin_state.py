@@ -117,15 +117,20 @@ class DismissRecord:
 
 @dataclass(frozen=True)
 class AutoCloseRecord:
-    """An attendance the Desktop closed itself after the employee went away.
+    """An attendance the Desktop closed itself, and why.
 
     The Server may label our clock-out as an employee clock-out (we call the
     same endpoint the phone does), so the local record is what keeps the
     distinction: this close was not a decision to stop working.
+
+    ``reason`` is ``"away"`` when the five-minute guard closed it and ``"quit"``
+    when the employee closed the application — the prompt must not tell someone
+    who quit that "there was no activity for five minutes".
     """
 
     attendance_id: str
     closed_at_utc: str
+    reason: str = "away"
 
 
 @dataclass(frozen=True)
@@ -236,6 +241,11 @@ class MissingClockinStateMachine:
             if new_state == old_state:
                 return self._state
             self._state = new_state
+            auto_closed = bool(
+                clocked_out
+                and new_state == MCState.MISSING_CLOCKIN_PROMPTED
+                and self._is_auto_close(close_reason, closed_attendance_id)
+            )
             context = {
                 "shift_active": shift_active,
                 "attendance_active": attendance_active,
@@ -247,10 +257,11 @@ class MissingClockinStateMachine:
                 "project_id": project_id,
                 "clocked_out": clocked_out,
                 "close_reason": close_reason,
-                "auto_closed": bool(
-                    clocked_out
-                    and new_state == MCState.MISSING_CLOCKIN_PROMPTED
-                    and self._is_auto_close(close_reason, closed_attendance_id)
+                "auto_closed": auto_closed,
+                "auto_close_reason": (
+                    self._auto_close_reason(close_reason, closed_attendance_id)
+                    if auto_closed
+                    else None
                 ),
             }
             logger.info(
@@ -340,17 +351,21 @@ class MissingClockinStateMachine:
             self._dismissed = None
             self._remove_file(self._dismiss_path)
 
-    def mark_auto_closed(self, attendance_id: str) -> None:
-        """Record that the Desktop closed this attendance after the employee left.
+    def mark_auto_closed(self, attendance_id: str, reason: str = "away") -> None:
+        """Record that the Desktop closed this attendance itself.
 
         Persisted because the Server may label the same clock-out as a normal
         employee clock-out, and the distinction has to survive a restart: an
         attendance closed by the away guard is not "I finished for the day".
+
+        ``reason`` keeps the wording honest — ``"away"`` (the five-minute guard)
+        or ``"quit"`` (the employee closed the application).
         """
         with self._lock:
             record = AutoCloseRecord(
                 attendance_id=str(attendance_id),
                 closed_at_utc=datetime.now(timezone.utc).isoformat(),
+                reason=str(reason or "away").strip().casefold() or "away",
             )
             self._auto_closed = record
             self._save_auto_closed(record)
@@ -591,6 +606,21 @@ class MissingClockinStateMachine:
             return False
         return record.attendance_id == str(closed_attendance_id)
 
+    def _auto_close_reason(
+        self, close_reason: str | None, closed_attendance_id: str | None
+    ) -> str:
+        """``"away"`` or ``"quit"`` — the wording the prompt will use.
+
+        A ``closeReason`` from the Server only ever means "the system closed it",
+        which the away guard explains; the local record is the only thing that
+        can tell a quit apart from idleness.
+        """
+        record = self._auto_closed
+        if record is not None and closed_attendance_id:
+            if record.attendance_id == str(closed_attendance_id):
+                return record.reason
+        return "away"
+
     @staticmethod
     def _record_covers_shift(record_shift_id: str, shift_id: str | None) -> bool:
         """Whether a local record still applies to the shift being evaluated.
@@ -611,6 +641,7 @@ class MissingClockinStateMachine:
             return AutoCloseRecord(
                 attendance_id=str(data["attendanceId"]),
                 closed_at_utc=str(data["closedAtUtc"]),
+                reason=str(data.get("reason") or "away"),
             )
         except Exception as exc:
             logger.warning("Could not load last_auto_clockout: %s", exc)
@@ -623,6 +654,7 @@ class MissingClockinStateMachine:
                     {
                         "attendanceId": record.attendance_id,
                         "closedAtUtc": record.closed_at_utc,
+                        "reason": record.reason,
                     },
                     ensure_ascii=False,
                     indent=2,

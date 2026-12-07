@@ -2390,3 +2390,100 @@ Two smaller defects sat in the same banner:
   (on-site clock-in is silent, retry closes the prompt, the cached name is used)
   and 3 in `tests/test_banner_hide.py` (no `Project: None`, the project is shown
   when known, the duration starts at the check-in). 934 tests pass.
+
+---
+
+## 64. Every Desktop clock-out was refused: the body had no `userId` (2026-12-07)
+
+### Observation
+
+The employee left the machine for more than five minutes. The away guard fired
+on schedule and tried to close attendance 137 three times, one minute apart:
+
+```
+15:16:27 AwayClockOut: closing attendance 137 after 300s away.
+15:16:29 AwayClockOut: clock-out rejected (http_error): One or more validation errors occurred.
+15:17:27 AwayClockOut: closing attendance 137 after 360s away.
+15:17:29 AwayClockOut: clock-out rejected (http_error): One or more validation errors occurred.
+15:18:27 AwayClockOut: closing attendance 137 after 420s away.
+15:18:29 AwayClockOut: clock-out rejected (http_error): One or more validation errors occurred.
+```
+
+Nothing was closed, so nothing was recorded locally, so the return said
+nothing — the feature worked exactly as designed up to the HTTP call and never
+past it. Ten minutes later the employee clocked out by hand on the phone and
+the Server reported `employeeClockOut`, which is why the session finally ended.
+
+**The cause.** `POST api/Attendance/clock-out` binds
+`LegacyUnifiedClockOutRequestDto`, whose `UserId` is declared
+
+```csharp
+public string UserId { get; set; } = default!;   // non-nullable
+```
+
+in a project built with `<Nullable>enable</Nullable>`. Under `[ApiController]`,
+a non-nullable reference-type member is **implicitly `[Required]`**, so a body
+without `userId` is rejected by model validation before the action runs. The
+answer is the framework's generic `ValidationProblemDetails` —
+`title: "One or more validation errors occurred."` — and the Desktop's
+`problem_details()` read `detail`, `message`, then `title`, never `errors`. The
+field that was missing never appeared in the log.
+
+The phone always sends `userId` (the DTO was written for it), so the Server
+never had a reason to tolerate its absence. The Desktop never sent it: the
+overtime clock-out, the away guard and (from today) Quit all go through the same
+`clock_out_remote()`. **No Desktop clock-out has ever succeeded**, and nothing
+caught it because every test mocks the client and every other tracker endpoint
+takes nullable DTOs (`TrackerSignalRequestDto` and friends).
+
+### Decision
+
+1. **`clock_out_remote()` sends `userId`** from the signed-in session
+   (`session.user_id`). It is omitted only when the session carries none, which
+   is logged as a warning because the Server will refuse that request.
+2. **`problem_details()` reads `errors`.** A model-state rejection now surfaces
+   as `UserId: The UserId field is required.` instead of the framework's title,
+   so the next payload mistake names itself. A domain `code` still wins.
+3. **Quit closes the session.** `TrayApp._quit()` now flushes, calls the same
+   clock-out with `departure="break"` and `reason="Auto clock-out: TTS Desktop
+   closed"`, uploads, and only then exits — bounded by
+   `QUIT_CLOCKOUT_TIMEOUT_SECONDS = 6`, because a quit may never hang on the
+   network. Leaving it open only meant the Server's FR-08 sweep closed it five
+   minutes later, which is the same outcome with a worse timestamp and no
+   explanation.
+4. **The prompt says which close it was.** `AutoCloseRecord` gains `reason`
+   (`away` / `quit`), persisted in `last_auto_clockout.json`, and the state
+   machine hands it to the banner as `auto_close_reason`. Quitting is explained
+   with `banner_quit_closed_*` — telling someone who closed the app that "there
+   was no activity for five minutes" would be the same kind of small lie as
+   "Project: None" (§63).
+5. **Quitting during overtime closes it too, and says so.** `_quit()` routes an
+   active overtime session through `_quit_after_overtime_stop`, which used to
+   call `_stop_overtime_worker` with the *menu's* wording, no timeout, and no
+   record of the close — the one quit path that still left the session to the
+   sweep and the next start unable to explain it. The stop now receives the
+   quit's `reason` and `timeout`, returns whether the Server confirmed the
+   close, and the quit's own bounded clock-out gets one more try when it did
+   not. Both paths book the close through `_record_quit_clockout()`, so the
+   plain quit and the overtime quit cannot drift apart again.
+
+### Consequences
+
+- The away guard, the overtime clock-out and Quit all work against the real
+  Server for the first time.
+- A refused clock-out is now legible: the log names the field.
+- Quitting at 17:00 closes the day at 17:00 rather than at 17:05, and the next
+  start explains it ("You were clocked out when TTS closed") with the way back
+  to a clock-in.
+- The close is recorded locally, so the Server labelling it `employeeClockOut`
+  does not turn the next start into a silent "finished day".
+- Tests: 1 new in `tests/test_tts_api.py` (the id is sent; omitted when
+  unknown), 2 in `tests/test_tts_auth.py` (a validation problem names its
+  field, a domain code still wins), 5 in `tests/test_away_clockout.py`
+  (`TestQuitClockOut`, including quit-during-overtime and its fallback), 3 in
+  `tests/test_missing_clockin_state.py` (quit vs away wording, the reason
+  survives a restart) and 2 in `tests/test_banner_hide.py`; the two
+  `tests/test_tray_overtime.py` stop-sequence tests now also assert the return
+  value the quit path relies on. 951 tests pass.
+- Still open: a Windows logoff/shutdown never runs `_quit`, so that case keeps
+  depending on the Server's sweep.
