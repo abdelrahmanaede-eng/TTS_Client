@@ -22,6 +22,8 @@ __pycache__/
 *.pfx
 *.p12
 github_token.bin
+# Build-machine signing choice (thumbprint + timestamp URL). Never portable.
+signing.json
 
 # Ad-hoc test / debug capture files that must never be committed
 stdout.txt

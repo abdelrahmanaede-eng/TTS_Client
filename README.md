@@ -29,7 +29,7 @@ Bussma_EA/                      <- workspace root
     ├── assets/                <- icons, official logo, egypt_holidays.json
     ├── docs/                  <- DECISIONS.md, USER_GUIDE.md, test_checklist.md
     ├── scripts/               <- aggregate_reports.py and development/release tools
-    ├── tests/                 <- test files / 895 tests (pytest, fully offline)
+    ├── tests/                 <- test files / 920 tests (pytest, fully offline)
     ├── dist/                  <- built artifacts: TimeTracker\ app folder,
     │                             TimeTracker_Setup.exe, version.json
     ├── build_installer.bat    <- real build script (PyInstaller + Inno Setup 6)
@@ -74,7 +74,7 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 ### Current status
 - Version **1.5.4**.
 - The Desktop scope now follows the reduced TTS Server-controlled client described above.
-- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**895 passed**), `python scripts/smoke_test.py` (**18/18 checks passed**) and `python scripts/benchmark.py` (see *Measurements* below).
+- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**920 passed**), `python scripts/smoke_test.py` (**18/18 checks passed**) and `python scripts/benchmark.py` (see *Measurements* below).
 - The installer has not been rebuilt, and the tests do not validate against a live/deployed TTS Server.
 - Previously published test counts and installer artifacts describe earlier revisions only; they do not verify the current source.
 
@@ -379,7 +379,7 @@ The `What's changed` sections below are **historical release notes**: their test
 - **Smaller fixes.** The outbox drain interval is 60 s; `clock_out_remote()` no longer claims
   `departure: "leavingEarly"` for an overtime punch (the Server never scores overtime
   sessions as early, and the field is now an explicit parameter); the archived-project
-  message names the project; tests: 895 pass.
+  message names the project; tests: 920 pass.
 - **One palette for the dashboard and the windows (2026-12-07).** `ui/theme.py` mirrors the
   dashboard's light/dark/warm tokens; `UI` reads the active palette when a dialog opens, so
   choosing "dark" no longer leaves white Tkinter windows behind. The light theme keeps the
@@ -410,6 +410,21 @@ The `What's changed` sections below are **historical release notes**: their test
   Server calls are in flight, and `aria-*` coverage from 12 to 54 (live status bar, KPI groups,
   a real tablist). The Official tab's three Server reads now run concurrently, so it opens
   after the slowest one instead of their sum.
+- **The updater's signature check was asking PowerShell for the status of nothing.** The file
+  path was passed as a trailing argument after `-Command`, which PowerShell concatenates into
+  the command *text* — so `$args[0]` was `$null`, the query returned an empty string, and the
+  check failed. Invisible while `required_update_publisher` is empty; the moment it was pinned,
+  **every update would have been refused**, including correctly signed ones. The path now travels
+  through the environment and the command string is a constant.
+- **The build refuses to publish an installer the updater would reject.** `scripts/signing.py`
+  resolves the certificate from `signing.json` or the store, `build_installer.bat` signs and then
+  verifies, and `upload_release.py` re-checks before uploading — so pinning a publisher can no
+  longer strand every employee on an old version. Signing now timestamps (`/tr`), without which
+  every published installer would start failing on the certificate's expiry date.
+  `docs/SIGNING.md` covers the part that cannot be engineered away: **Smart App Control only
+  trusts certificates from a CA in the Microsoft Trusted Root Program**, so a self-signed
+  certificate secures the update channel but does not clear a fresh-install block.
+  `tests/test_update_signing.py` (25).
 
 ## What's changed in 1.4.8
 

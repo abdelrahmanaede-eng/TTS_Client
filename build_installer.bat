@@ -119,10 +119,24 @@ if errorlevel 1 (
 ::    the CurrentUser store) so no password ever appears in argv or build logs.
 ::    SIGN_CERT_PATH + SIGN_CERT_PASSWORD still work but are deprecated and
 ::    warn loudly. Signing is skipped when neither configuration is present.
+::
+::    The thumbprint is resolved automatically (scripts\signing.py reads
+::    signing.json, then the certificate store), so a normal build needs no
+::    environment variables at all -- just run this file.
 :: ------------------------------------------------------------------
 set "SIGN_ARGS="
 set "SIGNTOOL="
 set "SIGN_MODE="
+set "SIGN_TIMESTAMP_URL="
+
+if not defined SIGN_CERT_THUMBPRINT if not defined SIGN_CERT_PATH (
+    for /f "tokens=1,* delims==" %%a in ('python scripts\signing.py resolve 2^>nul') do (
+        if /i "%%a"=="THUMBPRINT" set "SIGN_CERT_THUMBPRINT=%%b"
+        if /i "%%a"=="TIMESTAMP" set "SIGN_TIMESTAMP_URL=%%b"
+    )
+)
+if not defined SIGN_TIMESTAMP_URL set "SIGN_TIMESTAMP_URL=http://timestamp.digicert.com"
+
 if defined SIGN_CERT_THUMBPRINT set "SIGN_MODE=thumbprint"
 if not defined SIGN_MODE if defined SIGN_CERT_PATH if defined SIGN_CERT_PASSWORD set "SIGN_MODE=pfx"
 if not defined SIGN_MODE goto :no_signing
@@ -135,6 +149,7 @@ if not defined SIGNTOOL if exist "%ProgramFiles%\Windows Kits\10\bin\x64\signtoo
 
 if not defined SIGNTOOL (
     echo [3/4] [WARN] signtool.exe not found - skipping code signing.
+    echo       Install the Windows SDK: winget install Microsoft.WindowsSDK.10.0.22621
     goto :build_setup
 )
 
@@ -142,30 +157,36 @@ if "%SIGN_MODE%"=="thumbprint" goto :sign_thumbprint
 echo [3/4] [WARN] SIGN_CERT_PASSWORD is deprecated: the password is visible in process listings.
 echo       Import the certificate into the CurrentUser store and set SIGN_CERT_THUMBPRINT instead.
 echo [3/4] Signing TimeTracker.exe with the configured certificate...
-"%SIGNTOOL%" sign /fd SHA256 /f "%SIGN_CERT_PATH%" /p "%SIGN_CERT_PASSWORD%" "dist\TimeTracker\TimeTracker.exe"
+:: /tr + /td stamp an RFC 3161 timestamp. Without it the signature stops being
+:: valid the day the certificate expires, so every published installer would
+:: start failing verification (NotTimeValid) at once.
+"%SIGNTOOL%" sign /fd SHA256 /f "%SIGN_CERT_PATH%" /p "%SIGN_CERT_PASSWORD%" /tr %SIGN_TIMESTAMP_URL% /td SHA256 "dist\TimeTracker\TimeTracker.exe"
 if errorlevel 1 goto :sign_failed
 :: Pass the same signing tool to Inno Setup so the Setup.exe and the uninstaller
 :: are signed too (see the SIGNING_ENABLED block in installer.iss).
-set "SIGN_ARGS=/DSIGNING_ENABLED /Sbycert="%SIGNTOOL%" sign /fd SHA256 /f "%SIGN_CERT_PATH%" /p "%SIGN_CERT_PASSWORD%" $f"
+set "SIGN_ARGS=/DSIGNING_ENABLED /Sbycert="%SIGNTOOL%" sign /fd SHA256 /f "%SIGN_CERT_PATH%" /p "%SIGN_CERT_PASSWORD%" /tr %SIGN_TIMESTAMP_URL% /td SHA256 $f"
 set "SIGN_CERT_PASSWORD="
 goto :build_setup
 
 :sign_thumbprint
 echo [3/4] Signing TimeTracker.exe with the certificate store entry...
-"%SIGNTOOL%" sign /fd SHA256 /sha1 "%SIGN_CERT_THUMBPRINT%" "dist\TimeTracker\TimeTracker.exe"
+"%SIGNTOOL%" sign /fd SHA256 /sha1 "%SIGN_CERT_THUMBPRINT%" /tr %SIGN_TIMESTAMP_URL% /td SHA256 "dist\TimeTracker\TimeTracker.exe"
 if errorlevel 1 goto :sign_failed
-set "SIGN_ARGS=/DSIGNING_ENABLED /Sbycert="%SIGNTOOL%" sign /fd SHA256 /sha1 "%SIGN_CERT_THUMBPRINT%" $f"
+set "SIGN_ARGS=/DSIGNING_ENABLED /Sbycert="%SIGNTOOL%" sign /fd SHA256 /sha1 "%SIGN_CERT_THUMBPRINT%" /tr %SIGN_TIMESTAMP_URL% /td SHA256 $f"
 goto :build_setup
 
 :sign_failed
 echo.
 echo [ERROR] Signing dist\TimeTracker\TimeTracker.exe failed!
 echo Verify the certificate configuration and that the certificate is valid.
+echo Run: python scripts\signing.py doctor
 pause
 exit /b 1
 
 :no_signing
-echo [3/4] Code signing skipped: set SIGN_CERT_PATH and SIGN_CERT_PASSWORD to enable it.
+echo [3/4] Code signing skipped: no certificate found.
+echo       Run: python scripts\signing.py doctor
+echo       Setup: docs\SIGNING.md
 
 :build_setup
 echo.
@@ -186,6 +207,35 @@ if errorlevel 1 (
     exit /b 1
 )
 
+:: ------------------------------------------------------------------
+:: 4b. Refuse to ship an installer the updater will reject.
+::
+::     When required_update_publisher is set, every installed client checks
+::     the signature before running an update. Publishing an unsigned (or
+::     wrongly signed) installer would leave every employee stuck on the old
+::     version with no remote way back. This guard is the last line of defence.
+:: ------------------------------------------------------------------
+echo.
+echo Verifying the installer signature...
+set "SIGN_STATUS="
+set "SIGN_PUBLISHABLE="
+set "SIGN_REASON="
+for /f "tokens=1,* delims==" %%a in ('python scripts\signing.py verify "dist\TimeTracker_Setup.exe" 2^>nul') do (
+    if /i "%%a"=="STATUS" set "SIGN_STATUS=%%b"
+    if /i "%%a"=="PUBLISHABLE" set "SIGN_PUBLISHABLE=%%b"
+    if /i "%%a"=="REASON" set "SIGN_REASON=%%b"
+)
+echo     Signature: %SIGN_STATUS%
+echo     %SIGN_REASON%
+if /i not "%SIGN_PUBLISHABLE%"=="yes" (
+    echo.
+    echo [ERROR] This installer must not be published.
+    echo         %SIGN_REASON%
+    echo         Run: python scripts\signing.py doctor
+    pause
+    exit /b 1
+)
+
 :: Publish a version.json next to the installer so the local/network update
 :: source (update_source_path) can detect and verify the new release offline.
 echo.
@@ -201,8 +251,8 @@ echo [SUCCESS] Setup Installer built successfully!
 echo.
 echo Installer file:
 echo %~dp0dist\TimeTracker_Setup.exe
-if defined SIGN_ARGS echo Signed: yes (signtool)
-if not defined SIGN_ARGS echo Signed: no (set SIGN_CERT_PATH and SIGN_CERT_PASSWORD to sign)
+if defined SIGN_ARGS echo Signed: yes (signtool) - %SIGN_STATUS%
+if not defined SIGN_ARGS echo Signed: no - %SIGN_STATUS%
 echo.
 echo You can now send TimeTracker_Setup.exe directly to employees,
 echo or copy it with version.json to your local update share.

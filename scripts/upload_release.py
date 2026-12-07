@@ -35,6 +35,22 @@ except Exception:  # store unavailable (e.g. non-Windows) -> simply skip it
     def get_stored_token() -> str:
         return ""
 
+
+#: Build-time signing helper, living next to this file. It is optional: a
+#: machine without PowerShell still builds and uploads, it just cannot report
+#: the signature state.
+try:
+    from signing import release_guard, required_publisher, signature_info
+except Exception:  # pragma: no cover - only when the helper is missing
+    def required_publisher() -> str:
+        return ""
+
+    def signature_info(path: Path) -> dict:
+        return {"status": "Unavailable", "subject": "", "thumbprint": ""}
+
+    def release_guard(path: Path) -> tuple[bool, str]:
+        return True, "signing helper unavailable; guard skipped"
+
 DEFAULT_REPO = "abdelrahmanaede-eng/TimeTracker-Updates"
 
 
@@ -219,6 +235,34 @@ def main() -> None:
     sha256 = sha256_file(installer_path)
     print(f"SHA-256:      {sha256}")
 
+    # Signature check. The hash is computed *after* signing (the build signs
+    # TimeTracker.exe and then Inno Setup signs the Setup.exe), so this reads
+    # the exact bytes that will be published.
+    info = signature_info(installer_path)
+    print(f"Signature:    {info['status']}")
+    if info["subject"]:
+        print(f"Publisher:    {info['subject']}")
+    if info["thumbprint"]:
+        print(f"Cert thumb:   {info['thumbprint']}")
+
+    ok, reason = release_guard(installer_path)
+    if not ok:
+        print("\n[ERROR] Refusing to publish this release.")
+        print(f"        {reason}")
+        print("        Every installed client validates the signature before running")
+        print("        an update, so publishing it would strand them on the old version.")
+        print("        Run: python scripts/signing.py doctor")
+        sys.exit(1)
+
+    pinned = required_publisher()
+    if not pinned and info["status"] != "Valid":
+        print("\n[WARN] Publishing an UNSIGNED installer.")
+        print("       Windows Smart App Control blocks unsigned apps outright, with no")
+        print("       'Run anyway' button, so a fresh install on such a machine fails.")
+        print("       Two ways out: sign with a CA-issued certificate (docs/SIGNING.md),")
+        print("       or turn Smart App Control off on the affected machines.")
+        print("       Existing installs are unaffected: their updater trusts the hash.")
+
     notes = args.notes.strip()
     if not notes and sys.stdin.isatty():
         try:
@@ -242,6 +286,11 @@ def main() -> None:
         "installer": installer_path.name,
         "download_url": download_url,
         "sha256": sha256,
+        # Informational only. Trust is decided by the client's own
+        # required_update_publisher setting -- a manifest that carried its own
+        # expected publisher would let whoever controls it control the check.
+        "signed": info["status"] == "Valid",
+        "publisher": info["subject"],
         "notes": notes,
     }
 

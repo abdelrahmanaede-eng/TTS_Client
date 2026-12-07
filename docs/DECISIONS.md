@@ -2247,3 +2247,73 @@ employee sees "not recording" with no cause anywhere in the logs.
   readable.
 - The value is not sent back to the Server; correcting the project's zone is a
   Server-side data fix, which is where it belongs.
+
+---
+
+## 62. The updater asked PowerShell for the status of nothing (2026-12-07)
+
+### Problem
+
+`verify_authenticode()` built its command like this:
+
+```python
+["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+ "(Get-AuthenticodeSignature -LiteralPath $args[0]).Status",
+ str(path)]
+```
+
+Arguments appended after `-Command` are **concatenated into the command text and
+executed as extra statements**; they do not bind to `$args`. Verified directly:
+
+```
+> powershell -Command 'Write-Output "count=$($args.Count)"' hello
+count=0
+hello
+```
+
+So `$args[0]` was `$null`, `Get-AuthenticodeSignature` failed on a null
+`-LiteralPath`, stdout came back empty, `status != "Valid"` held, and the function
+returned `False`.
+
+The consequence was invisible while `required_update_publisher` stayed empty —
+the function short-circuits before touching PowerShell. The moment an operator
+pinned a publisher, **every update would have been refused**, including correctly
+signed ones, with no remote way to fix it: the updater is the only delivery
+channel. It was never caught because nothing tested this function.
+
+### Decision
+
+1. **The path travels through the environment.** `query_signature()` sets
+   `TT_SIGN_PATH` and the script reads `$env:TT_SIGN_PATH`. The command string is
+   then a module constant with nothing interpolated into it, so a path
+   containing spaces (`C:\Users\HP 95\…`), quotes, `$` or `;` cannot corrupt it.
+2. **One PowerShell call, not two.** The old code ran a second process just to
+   read the subject; the single script now prints status and subject separated by
+   a newline.
+3. **Silence is never success.** Empty or unreadable output maps to
+   `Unavailable`, which fails the check. The previous code also failed on empty
+   output, but by accident.
+4. **`build_installer.bat` refuses to finish** when the installer is not
+   publishable, and **`upload_release.py` refuses to upload** one. Both call
+   `scripts/signing.py`, so the build-time rule and the run-time rule cannot
+   drift apart.
+5. **The manifest records the signature but does not decide trust.**
+   `version.json` gains `signed` and `publisher` for diagnostics only. The
+   expected publisher stays in the client, because a manifest that carried its own
+   expected value would let whoever controls the manifest control the check.
+
+### Consequences
+
+- Pinning `required_update_publisher` is now safe, and a signed release passes.
+- `tests/test_update_signing.py` pins the pattern:
+  `test_the_path_travels_through_the_environment` fails if the path ever returns
+  to being a trailing argument.
+- `scripts/signing.py doctor` reports certificate, signtool, pinned publisher and
+  the current `dist` installer in one screen.
+- Signing commands now pass `/tr` and `/td`, so a signature survives the
+  certificate's expiry. Without a timestamp every previously published installer
+  would start failing with `NotTimeValid` on that date.
+- `docs/SIGNING.md` records the part that cannot be engineered away: **Smart App
+  Control only trusts certificates issued by a CA in the Microsoft Trusted Root
+  Program**, so a self-signed certificate secures the update channel but does not
+  clear that block.

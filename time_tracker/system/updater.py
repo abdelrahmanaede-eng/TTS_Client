@@ -23,6 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -110,34 +111,61 @@ def verify_authenticode(path: Path, expected_publisher: str = "") -> bool:
         logger.warning("Authenticode verification requested on a non-Windows host; refusing update.")
         return False
     try:
-        result = subprocess.run(
-            [
-                "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                "(Get-AuthenticodeSignature -LiteralPath $args[0]).Status",
-                str(path),
-            ],
-            capture_output=True, text=True, timeout=30, check=False,
-        )
-        status = (result.stdout or "").strip()
-        if status != "Valid":
-            logger.warning("Installer Authenticode status is %r, expected Valid", status)
-            return False
-        if expected_publisher:
-            subject = subprocess.run(
-                [
-                    "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
-                    "(Get-AuthenticodeSignature -LiteralPath $args[0]).SignerCertificate.Subject",
-                    str(path),
-                ],
-                capture_output=True, text=True, timeout=30, check=False,
-            ).stdout or ""
-            if expected_publisher.lower() not in subject.lower():
-                logger.warning("Installer publisher %r does not match %r", subject, expected_publisher)
-                return False
-        return True
+        status, subject = query_signature(path)
     except Exception as exc:
         logger.warning("Authenticode verification failed: %s", exc)
         return False
+    if status != "Valid":
+        logger.warning("Installer Authenticode status is %r, expected Valid", status)
+        return False
+    if expected_publisher.lower() not in subject.lower():
+        logger.warning("Installer publisher %r does not match %r", subject, expected_publisher)
+        return False
+    return True
+
+
+#: Reads the signature state of ``%TT_SIGN_PATH%`` and prints
+#: ``STATUS`` or ``STATUS<newline>SUBJECT``.
+#:
+#: The path travels through the environment on purpose. Arguments appended after
+#: ``-Command`` are concatenated into the command *text* and executed as extra
+#: statements, so ``$args`` is always empty and ``$args[0]`` is ``$null`` — the
+#: previous implementation asked PowerShell for the status of nothing, got an
+#: empty string back, and rejected every update. Nothing is interpolated into
+#: this string, so a path with spaces or quotes cannot break it either.
+_SIGNATURE_QUERY = (
+    "$s = Get-AuthenticodeSignature -LiteralPath $env:TT_SIGN_PATH "
+    "-ErrorAction SilentlyContinue; "
+    "if ($null -eq $s) { 'Unavailable' } "
+    "elseif ($s.SignerCertificate) { "
+    "$s.Status.ToString() + [char]10 + $s.SignerCertificate.Subject } "
+    "else { $s.Status.ToString() }"
+)
+
+
+def query_signature(path: Path) -> tuple[str, str]:
+    """Return ``(status, subject)`` for a file's Authenticode signature.
+
+    ``status`` is a ``SignatureStatus`` name such as ``Valid``, ``NotSigned`` or
+    ``HashMismatch``; ``subject`` is empty for anything unsigned.
+    """
+    env = dict(os.environ)
+    env["TT_SIGN_PATH"] = str(path)
+    result = subprocess.run(
+        [
+            "powershell.exe", "-NoProfile", "-NonInteractive",
+            "-Command", _SIGNATURE_QUERY,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+        env=env,
+    )
+    lines = [line.strip() for line in (result.stdout or "").splitlines() if line.strip()]
+    status = lines[0] if lines else "Unavailable"
+    subject = lines[1] if len(lines) > 1 else ""
+    return status, subject
 
 
 def _launch_post_update_prompt(installer_pid: int, application_path: Path, language: str) -> bool:

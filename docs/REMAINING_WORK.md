@@ -4,7 +4,7 @@
 التقرير الكامل (طلبات السيرفر تيم + اللي برّه الكود): `Bussma_EA/CODE_REVIEW_2026-12-06.md`.
 السجل الكامل للي اتعمل موجود في `timetracker/DECISIONS.md`.
 
-**آخر نتيجة مرجعية:** `python -m pytest tests -q` → **895 passed / 0 failed** (~50 ثانية).
+**آخر نتيجة مرجعية:** `python -m pytest tests -q` → **920 passed / 0 failed** (~58 ثانية).
 
 ---
 
@@ -12,8 +12,12 @@
 - **SEC-01 — Revoke توكن GitHub:** التوكن القديم اتشال من `scripts/upload_release.py`،
   بس لسه لازم تعمل Revoke/rotation في GitHub وتراجع سجل النشاط.
   أي تأخير هنا يقلّل من قيمة باقي الإصلاحات الأمنية.
-- **شهادة توقيع الـ installer:** الكود جاهز (`verify_authenticode` + `required_update_publisher`)،
-  الناقص شهادة code signing بس.
+- **شهادة توقيع الـ installer:** الكود والـ pipeline جاهزين بالكامل (`scripts/signing.py` +
+  `build_installer.bat` + `upload_release.py`)، ومفيش environment variables مطلوبة.
+  الناقص **قرار** واحد: الموظفين اللي بيجلهم "Smart App Control blocked" محتاجين إما
+  **شهادة من CA** (~$220/سنة، Sectigo OV — وAzure رخيصة بس مصر مش مؤهّلة)، أو
+  **إطفاء Smart App Control** على أجهزتهم. الشهادة الذاتية **مش** بتعدّي الـ block ده.
+  التفاصيل كلها في `docs/SIGNING.md`، والفحص بـ `scripts/smart_app_control.ps1`.
 - **مجلد `dist_build_1203c/`:** بقايا build قديم (44 ميجا) — امسحه من الـ Explorer.
 - **قرار FR-04.5:** تسجيل النشاط خارج الـ Clock-in كـ Uncounted ولا منع؟ (بيوقف بندين في الـ BRD).
 
@@ -84,6 +88,23 @@
 - **`/api/official` بقى متوازي:** الـ 3 قراءات (day dashboard · timeline · 14-day trend) بقوا
   على pool واحد، فوقت الفتح بقى **أطول قراءة** بدل مجموعهم — `DECISIONS.md` §58،
   `tests/test_official_parallel.py` (2).
+
+## اتقفل في جولة 2026-12-07 (التوقيع و Smart App Control)
+
+- **باگ في فحص التوقيع:** `verify_authenticode` كان بيبعت مسار الملف كـ argument بعد
+  `-Command`، وباورشل بتحوّلهم **نص أمر** مش `$args` — فـ `$args[0]` كان `null`، والاستعلام
+  بيرجع فاضي، والفحص بيرفض. ده كان مستخبي طول ما `required_update_publisher` فاضي؛
+  أول ما يتظبّط، **كل تحديث كان هيترفض** حتى الموقّع صح. المسار بقى بيمرّ في environment
+  والـ command بقى ثابت. `DECISIONS.md` §62، و`tests/test_update_signing.py` (25).
+- **الـ build بقى يرفض ينشر installer الـ updater هيرفضه:** `scripts/signing.py` بيحل الشهادة
+  من `signing.json` أو من الـ store، `build_installer.bat` بيوقّع وبعدها بيتحقق،
+  و`upload_release.py` بيعيد الفحص قبل الرفع. يعني تثبيت publisher مش ممكن يحجز الموظفين
+  على نسخة قديمة. والتوقيع بقى فيه `/tr` — من غيره كل installer هيفشل يوم ما الشهادة تنتهي.
+- **التوقيع بقى تلقائي:** `build_installer.bat` بينادي `signing.py resolve` لو مفيش
+  `SIGN_CERT_THUMBPRINT`، فمفيش environment variables مطلوبة — شغّل الملف وخلاص.
+- **`docs/SIGNING.md`:** الحاجة اللي مش ممكن هندستها: **Smart App Control بيقبل بس شهادات
+  من CA جوه Microsoft Trusted Root Program**. الشهادة الذاتية بتأمّن قناة التحديث
+  لكن **مش** بتعدّي الـ block. و`scripts/smart_app_control.ps1` بيقول حالة الجهاز فورًا.
 
 ## اتقفل في جولة 2026-12-07 (P3)
 - **PERF-02:** اتصال SQLite واحد متخزّن لكل قاعدة بدل اتصال لكل عملية، والـ `sleep` بقى برّه الـ lock.
