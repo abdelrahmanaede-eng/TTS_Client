@@ -12,12 +12,15 @@
 - **SEC-01 — Revoke توكن GitHub:** التوكن القديم اتشال من `scripts/upload_release.py`،
   بس لسه لازم تعمل Revoke/rotation في GitHub وتراجع سجل النشاط.
   أي تأخير هنا يقلّل من قيمة باقي الإصلاحات الأمنية.
-- **شهادة توقيع الـ installer:** الكود والـ pipeline جاهزين بالكامل (`scripts/signing.py` +
-  `build_installer.bat` + `upload_release.py`)، ومفيش environment variables مطلوبة.
-  الناقص **قرار** واحد: الموظفين اللي بيجلهم "Smart App Control blocked" محتاجين إما
-  **شهادة من CA** (~$220/سنة، Sectigo OV — وAzure رخيصة بس مصر مش مؤهّلة)، أو
-  **إطفاء Smart App Control** على أجهزتهم. الشهادة الذاتية **مش** بتعدّي الـ block ده.
-  التفاصيل كلها في `docs/SIGNING.md`، والفحص بـ `scripts/smart_app_control.ps1`.
+- **شهادة توقيع الـ installer — القرار (2026-12-07): مش هنجيب شهادة مدفوعة دلوقتي.**
+  الـ pipeline جاهز بالكامل (`scripts/signing.py` + `build_installer.bat` + `upload_release.py`)،
+  ومفيش environment variables مطلوبة. يعني **مفيش حاجة متعطّلة** — التحديثات شغالة بالـ hash،
+  والموظفين اللي البرنامج عندهم مش متأثرين خالص.
+  الأثر الوحيد: أول تنزيل على جهاز فيه **Smart App Control** بيتوقف. الحل المجاني =
+  إطفاء SAC على الجهاز، أو الجهاز يكون enterprise-managed (Windows بيقفلها لوحده).
+  الشهادة الذاتية **مش** بتعدّي الـ block ده. النص الجاهز للإرسال للموظفين:
+  `docs/INSTALL_NOTE.md` · التفاصيل: `docs/SIGNING.md` · الفحص: `scripts/smart_app_control.ps1`.
+  **متظبطش `required_update_publisher`** لحد ما الشهادة تبقى موجودة.
 - **مجلد `dist_build_1203c/`:** بقايا build قديم (44 ميجا) — امسحه من الـ Explorer.
 - **قرار FR-04.5:** تسجيل النشاط خارج الـ Clock-in كـ Uncounted ولا منع؟ (بيوقف بندين في الـ BRD).
 
