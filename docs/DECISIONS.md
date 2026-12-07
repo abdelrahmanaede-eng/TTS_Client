@@ -2487,3 +2487,83 @@ takes nullable DTOs (`TrackerSignalRequestDto` and friends).
   value the quit path relies on. 951 tests pass.
 - Still open: a Windows logoff/shutdown never runs `_quit`, so that case keeps
   depending on the Server's sweep.
+
+## 65. Overtime is only for the hours outside the project's schedule (2026-12-07)
+
+### Report
+
+> «الـ overtime المفروض معرفش اعمل overtime وانا شغال بالفعل علي مشروع لازم اكون
+> عامل clockout علشان اعرف اقدم طلب overtime. والـ overtime علي اي مشروع بيبقي
+> خارج وقت العمل بتاع المشروع، فلو في مشروع من 1 الظهر ل 5 الساعة 3 مقدرش اعمل
+> overtime — فيظهر للموظف ان دا وقت شغل فالمفروض يشتغل اصلا مش يقدم overtime.»
+
+Two rules, stated by the product owner, and neither was enforced by the Desktop:
+
+1. **Nothing open.** An overtime request opens a *new* attendance. The Desktop only
+   refused when an **overtime** was already running (`_active_overtime()`); with a
+   normal on-site or remote session open it still built the picker, let the employee
+   write a reason, and only then forwarded the Server's
+   `overtime.conflicting_attendance`.
+2. **Not during working hours.** Overtime is the work done *outside* a project's
+   schedule. A project that runs 13:00-17:00 already owns 15:00: the employee is
+   supposed to clock in and work. The Desktop never looked at the project's hours at
+   all — it offered every `workFromHomeAllowed` project at any hour.
+
+The second rule matters even when the Server rejects the request: the Server answers
+`overtime.outside_window` (*"outside the allowed before/after shift window"*), which
+describes the ±120-minute window, not the fact that **this is working time**. The
+employee reads "try again later" where the truth is "clock in normally".
+
+### Decision
+
+1. **A new pure module, `core/overtime_policy.py`.** `evaluate_overtime_request()`
+   answers allowed / `clocked_in` / `working_hours`; `working_window()` returns the
+   project's window only when `now` is inside it; `in_hours_projects()` splits the
+   picker's options. It takes `now` as an argument and reads nothing else, so the
+   rule cannot be evaluated for a different moment than the one reported to the
+   employee. `utc_now()` is the single clock read the callers share, which is what
+   lets the tests pin the time.
+2. **The hours are the employee's own attendance plan on that project**
+   (`GET api/projects/attendance-plans/me`), the same per-project source the remote
+   work day already uses (§ the `resolve_shift_window` decision). `Hello.shift` is a
+   single employee-wide shift and can describe a different project entirely.
+   An **unknown** plan never blocks: the Server stays the authority for a project
+   the Desktop has no schedule for.
+3. **Yesterday's window is checked too.** A night shift (22:00-06:00) is stored on the
+   day it starts, so at 02:00 the employee is inside a window that began yesterday.
+   `plan_shift_window()` reads one local date; reading only today's would have
+   called 02:00 "free overtime" and let a request be filed for hours the project is
+   already paying for.
+4. **Refused at the door, and again at the door that matters.** The open-session
+   check runs before the picker is built (menu click *and* worker), and both rules
+   are re-checked at submit time: the dialog can sit on screen while the employee
+   clocks in from the phone or while their working day starts at 13:00. Only the
+   submit-time check guards the `POST overtime-requests`.
+5. **The picker only offers projects where overtime is real.** Projects inside their
+   hours are dropped with a log line, and when nothing is left the dialog names them
+   with their hours: *"This is working time: Remote Project (13:00-17:00). Overtime
+   is for the hours outside a project's schedule, so clock in normally…"*. The hours
+   are printed in the **project's own zone**, not the machine's.
+6. **A half-open window.** `start <= now < end`: at 13:00 the shift has begun; at
+   17:00 it is over and 17:00-18:00 is the overtime hour.
+7. **A day off has no window**, so any hour is legitimate overtime — which is what a
+   day off means.
+
+### Consequences
+
+- An employee clocked in anywhere is told to clock out before filing overtime, and
+  one inside their project's hours is told to clock in normally — instead of both
+  being answered by the Server's generic window error after they typed a reason.
+- No `POST overtime-requests` is sent for a request the Desktop can already prove is
+  wrong, so no dangling `pending` request is left for a manager to reject.
+- The Server is unchanged and still authoritative: the Desktop is now stricter about
+  *when* it asks, never about *whether* the Server accepts.
+- Tests: 22 in `tests/test_overtime_policy.py` (window inside/outside/edge, day off,
+  night shift after midnight, plan in the project's zone, unknown plan, option
+  splitting) and 6 in `tests/test_tray_overtime.py` (refused while clocked in, picker
+  filters in-hours projects, explains when every project is in hours, submit re-check
+  after the working day starts, submit re-check after a phone clock-in, and the
+  outside-hours path still files). 979 tests pass.
+- Still open, and worth a Server-side ticket: the **mobile** app is the surface the
+  employee actually files overtime from, so these two rules must hold there as well.
+  The Desktop can only speak for the Desktop.

@@ -335,6 +335,17 @@ def _zone(time_zone_id: object):
         return None
 
 
+def plan_time_zone(plan: object | None):
+    """The plan's ``tzinfo``, or ``None`` when it is missing or unusable.
+
+    Public so the overtime rules can print a working window in the project's
+    own zone instead of the machine's — the two differ for a remote employee
+    working across zones, and a window quoted in the wrong zone would send them
+    to file an overtime request for hours they are not working.
+    """
+    return _zone(getattr(plan, "time_zone_id", None))
+
+
 def _parse_clock(value: object):
     """Parse a Server "HH:MM:SS" wall-clock string into a ``time``."""
     text = str(value or "").strip()

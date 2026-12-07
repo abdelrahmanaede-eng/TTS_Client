@@ -33,6 +33,7 @@ Latest verified result: **521 passed** (2026-12-01).
 | **10** | "Open Data Folder" and its callback are absent; diagnostics/log access and the database remain | `test_attendance_boundaries.py::test_open_data_folder_is_not_exposed_in_the_ui` | **PASS** |
 | **11** | No client-side Excel/CSV/PDF report generation, and no Target/Progress/Remaining KPI in the tray, the dashboard or any output | `test_attendance_boundaries.py::test_no_client_work_targets_or_calculations`, `test_retired_features.py::test_retired_local_workflow_methods_are_not_exposed`, `test_improvements.py::TestProposal2DashboardServerAndApi` | **PASS** |
 | **12** | Live Server and official target figures are not invented locally | `test_tracking_clock.py` clock gating; `test_autostart_gate.py` policy tests | **PASS** |
+| **13** | Overtime is refused while any session is open, and inside the project's working hours | `test_overtime_policy.py` (window, day off, night shift, unknown plan, option split), `test_tray_overtime.py::test_start_is_refused_while_a_session_is_already_open`, `test_picker_skips_a_project_that_is_inside_its_working_hours`, `test_submit_refuses_when_the_working_day_started_meanwhile` | **PASS** |
 
 ---
 
@@ -76,6 +77,21 @@ Latest verified result: **521 passed** (2026-12-01).
    remote session` and never `MC: REMOTE_ACTIVE started` for that attendance.
 5. Clock in remotely afterwards. Confirm the green banner appears, with the
    project name and a **Duration** that matches the session (not `00:00:00`).
+
+### B3. Overtime is only for the hours outside the project's schedule
+1. Clock in on the mobile on a project whose plan runs, say, 13:00-17:00 and open the tray menu.
+   Confirm **Start Remote Overtime** shows the clocked-in message
+   ("You are clocked in on … Clock out first") and that no project picker opens.
+2. Clock out. At 15:00 (inside 13:00-17:00) press **Start Remote Overtime**. Confirm the dialog
+   says *"This is working time: {project} (13:00-17:00)"* and no picker opens.
+3. With two projects — one inside its hours, one outside — confirm the picker offers **only** the
+   one outside, and the log lists the skipped project
+   (`Overtime picker: 1 project(s) inside their working hours now: …`).
+4. Repeat at 12:30 and at 18:00 (outside the window). Confirm the picker opens and the request is
+   filed normally.
+5. Open the picker at 12:58 and submit at 13:05. Confirm the submit is refused with the same
+   working-hours message and that no `POST overtime-requests` was sent (log + Server audit).
+6. On a day off (no working window), confirm the picker opens at any hour.
 
 ### C. Pause and Resume
 1. Choose **Pause Tracking...** and a duration.

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -14,6 +15,7 @@ from time_tracker.core.tracker import ActivityTracker
 from time_tracker.localization.i18n import t
 from time_tracker.system.tts_api import (
     TrackerApiError,
+    TrackerAttendancePlan,
     TrackerAttendanceState,
     TrackerClockInResult,
     TrackerClockOutResult,
@@ -333,3 +335,190 @@ def test_clock_out_failure_keeps_retry_available_and_local_outbox(
     assert notifications == [(t("overtime.network_error", "en"), t("remote_ot_error_title", "en"))]
     # Server state was untouched, so the Stop action stays available for retry.
     assert app._active_overtime() == ("900", "456")
+
+
+# ---------------------------------------------------------------------------
+# The two rules: nothing open, and never inside working hours
+# ---------------------------------------------------------------------------
+
+ALL_DAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _plan(
+    project_id: str = "123",
+    clock_in: str = "13:00",
+    clock_out: str = "17:00",
+    name: str = "Remote Project",
+) -> TrackerAttendancePlan:
+    return TrackerAttendancePlan(
+        project_id=project_id,
+        project_name=name,
+        time_zone_id="UTC",
+        work_type="remote",
+        tracker_allowed=True,
+        plan_name=None,
+        plan_type=None,
+        clock_in=clock_in,
+        clock_out=clock_out,
+        working_days=ALL_DAYS,
+    )
+
+
+def _clocked_out(app: TrayApp) -> None:
+    """The employee is signed in with nothing open and no pending request."""
+    _set_server_state(app, active=False, request_id=None)
+
+
+def test_start_is_refused_while_a_session_is_already_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, api, _ = _make_tray(tmp_path)
+    # Clocked in on the mobile, no overtime: an overtime request would open a
+    # second attendance, so it must be refused before the picker is even built.
+    _set_server_state(app, request_id=None)
+    dialogs: list[object] = []
+    infos: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_overtime_dialog_async",
+        lambda *args, **kwargs: dialogs.append((args, kwargs)),
+    )
+    monkeypatch.setattr(
+        tray_module,
+        "show_info_dialog_async",
+        lambda title, message, **kwargs: infos.append((title, message)),
+    )
+
+    app._start_remote_overtime()
+
+    assert dialogs == []
+    assert infos == [
+        (
+            t("overtime.not_available_title", "en"),
+            t("overtime.clocked_in_blocked", "en", project="Remote Project"),
+        )
+    ]
+    api.get_clock_in_options.assert_not_called()
+
+
+def test_picker_skips_a_project_that_is_inside_its_working_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, api, _ = _make_tray(tmp_path)
+    _clocked_out(app)
+    evening = TrackerProjectOption(456, "Evening", "remote", False, True, False, None, None)
+    api.get_clock_in_options.return_value = [OPTION, evening]
+    with app._server_state_lock:
+        app._remote_plans = (
+            _plan("123", "13:00", "17:00"),
+            _plan("456", "20:00", "23:00", name="Evening"),
+        )
+    app._refresh_capture_authority = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        tray_module, "utc_now", lambda: datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
+    )
+    offered: list[list[int]] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_overtime_dialog_async",
+        lambda options, *args, **kwargs: offered.append([option.project_id for option in options]),
+    )
+
+    app._prepare_remote_overtime_dialog_inner()
+
+    # 15:00 is inside 13:00-17:00, so that project is work time, not overtime.
+    assert offered == [[456]]
+
+
+def test_picker_explains_when_every_project_is_inside_its_working_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, api, _ = _make_tray(tmp_path)
+    _clocked_out(app)
+    api.get_clock_in_options.return_value = [OPTION]
+    with app._server_state_lock:
+        app._remote_plans = (_plan("123", "09:00", "17:00"),)
+    app._refresh_capture_authority = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        tray_module, "utc_now", lambda: datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)
+    )
+    infos: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_info_dialog_async",
+        lambda title, message, **kwargs: infos.append((title, message)),
+    )
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_overtime_dialog_async",
+        lambda *args, **kwargs: pytest.fail("no project is available for overtime"),
+    )
+
+    app._prepare_remote_overtime_dialog_inner()
+
+    assert infos == [
+        (
+            t("overtime.not_available_title", "en"),
+            t("overtime.working_hours_blocked", "en", projects="Remote Project (09:00-17:00)"),
+        )
+    ]
+
+
+def test_submit_refuses_when_the_working_day_started_meanwhile(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The picker can sit on screen until 13:00; the filed request must still be
+    # judged by the clock at the moment of filing.
+    app, api, _ = _make_tray(tmp_path)
+    with app._server_state_lock:
+        app._remote_plans = (_plan("123", "13:00", "17:00"),)
+    monkeypatch.setattr(
+        tray_module, "utc_now", lambda: datetime(2026, 12, 7, 13, 5, tzinfo=timezone.utc)
+    )
+    errors: list[str] = []
+
+    app._remote_overtime_worker(OPTION, "Hotfix", None, errors.append, lambda: None)
+
+    api.create_overtime_request.assert_not_called()
+    api.clock_in_remote_overtime.assert_not_called()
+    assert errors == [
+        t("overtime.working_hours_blocked", "en", projects="Remote Project (13:00-17:00)")
+    ]
+
+
+def test_submit_refuses_when_a_session_was_opened_from_the_phone(
+    tmp_path: Path,
+) -> None:
+    app, api, _ = _make_tray(tmp_path)
+    _set_server_state(app, request_id=None)
+    errors: list[str] = []
+
+    app._remote_overtime_worker(OPTION, "Hotfix", None, errors.append, lambda: None)
+
+    api.create_overtime_request.assert_not_called()
+    assert errors == [t("overtime.clocked_in_blocked", "en", project="Remote Project")]
+
+
+def test_submit_still_works_outside_the_working_hours(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, api, _ = _make_tray(tmp_path)
+    with app._server_state_lock:
+        app._remote_plans = (_plan("123", "13:00", "17:00"),)
+    monkeypatch.setattr(
+        tray_module, "utc_now", lambda: datetime(2026, 12, 7, 18, 0, tzinfo=timezone.utc)
+    )
+    api.create_overtime_request.return_value = TrackerOvertimeRequest(
+        456, "afterShift", "pending", "Hotfix", True, 123, "remote"
+    )
+    api.clock_in_remote_overtime.return_value = TrackerClockInResult(True, "900", "123", None)
+    app._refresh_capture_authority = lambda: True  # type: ignore[method-assign]
+    app._start_server_request = lambda load_hello: None  # type: ignore[method-assign]
+    app._on_server_state_change = lambda: None  # type: ignore[method-assign]
+    closed: list[bool] = []
+    errors: list[str] = []
+
+    app._remote_overtime_worker(OPTION, "Hotfix", None, errors.append, lambda: closed.append(True))
+
+    assert errors == []
+    assert closed == [True]

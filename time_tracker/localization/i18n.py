@@ -703,6 +703,16 @@ TRANSLATIONS["en"].update({
     "overtime.outside_window": (
         "The overtime request is outside the allowed before/after shift window."
     ),
+    "overtime.not_available_title": "Overtime Not Available",
+    "overtime.clocked_in_blocked": (
+        'You are clocked in on "{project}". Clock out first — an overtime request '
+        "starts a new session, and only one session can be open at a time."
+    ),
+    "overtime.working_hours_blocked": (
+        "This is working time: {projects}. Overtime is for the hours outside a "
+        "project's schedule, so clock in normally for the shift instead of "
+        "requesting overtime."
+    ),
     "overtime.no_shift": "There is no scheduled shift for today, so overtime cannot be started.",
     "overtime.conflicting_attendance": (
         "Another attendance session is already open. Close it before starting overtime."
@@ -749,6 +759,15 @@ TRANSLATIONS["ar"].update({
     "remote_ot_quit_title": "جلسة وقت إضافي نشطة",
     "remote_ot_quit_message": "توجد جلسة وقت إضافي نشطة. هل تريد إيقافها وتسجيل الخروج قبل الإغلاق؟",
     "overtime.outside_window": "طلب الوقت الإضافي خارج النافذة المسموحة قبل/بعد الشيفت.",
+    "overtime.not_available_title": "الوقت الإضافي غير متاح",
+    "overtime.clocked_in_blocked": (
+        'أنت مسجّل حضور على "{project}". سجّل الخروج أولًا — طلب الوقت الإضافي يفتح '
+        "جلسة جديدة، وجلسة واحدة فقط يمكن أن تكون مفتوحة في نفس الوقت."
+    ),
+    "overtime.working_hours_blocked": (
+        "هذا وقت عمل: {projects}. الوقت الإضافي مخصّص للساعات الخارجة عن جدول "
+        "المشروع، فسجّل حضورك العادي للشيفت بدل تقديم طلب وقت إضافي."
+    ),
     "overtime.no_shift": "لا يوجد شيفت مجدول اليوم، لذا لا يمكن بدء وقت إضافي.",
     "overtime.conflicting_attendance": "توجد جلسة حضور مفتوحة بالفعل. أغلقها قبل بدء الوقت الإضافي.",
     "overtime.work_type_mismatch": (

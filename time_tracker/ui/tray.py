@@ -39,6 +39,13 @@ from time_tracker.core.missing_clockin_state import (
     MCState,
     MissingClockinStateMachine,
 )
+from time_tracker.core.overtime_policy import (
+    evaluate_overtime_request,
+    in_hours_projects,
+    plan_for_project,
+    utc_now,
+    working_window,
+)
 from time_tracker.core.remote_capture import RemoteSegmentCollector
 from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
@@ -3028,6 +3035,70 @@ class TrayApp:
             return t("overtime.network_error", lang)
         return t("overtime.generic", lang, code=code or "http_error", message=exc.message)
 
+    def _remote_plans_snapshot(self) -> tuple[Any, ...]:
+        """The cached per-project attendance plans (empty until the Server answers)."""
+        with self._server_state_lock:
+            return tuple(getattr(self, "_remote_plans", ()) or ())
+
+    def _overtime_plans(self, api_client: Any) -> tuple[Any, ...]:
+        """Plans for the overtime rules, fetched once while the cache is empty.
+
+        The cache is refreshed with every Hello, so a failure here only means
+        "hours unknown" for this dialog — never a blocked overtime request.
+        """
+        plans = self._remote_plans_snapshot()
+        if plans:
+            return plans
+        try:
+            plans = tuple(api_client.get_my_attendance_plans())
+        except Exception as exc:
+            logger.info("Could not load the attendance plans for the overtime rules: %s", exc)
+            return ()
+        with self._server_state_lock:
+            self._remote_plans = plans
+        return plans
+
+    def _overtime_open_session_block(self) -> str | None:
+        """Why an open session blocks a new overtime request, or ``None``.
+
+        An overtime request opens a *new* attendance, so any session already
+        open — on site, mission, remote or another overtime — has to be closed
+        first (rule 1 of ``core/overtime_policy``). The Server would answer
+        ``overtime.conflicting_attendance``; saying it before the employee
+        picks a project and writes a reason is the whole point.
+        """
+        lang = self.config.language
+        verdict = evaluate_overtime_request(
+            now_utc=utc_now(),
+            attendance_active=self._active_attendance_id() is not None,
+        )
+        if verdict.allowed:
+            return None
+        _project_id, project_name = self._active_session_project()
+        return t(
+            "overtime.clocked_in_blocked",
+            lang,
+            project=project_name or t("menu_project_none", lang),
+        )
+
+    def _overtime_working_hours_block(self, option: Any, plans: Any) -> str | None:
+        """Why ``option`` is inside its own working hours now, or ``None``.
+
+        Overtime is the work done outside a project's schedule: at 15:00 on a
+        13:00-17:00 project the employee is meant to clock in and work, not to
+        file overtime for an hour the project already pays for.
+        """
+        plan = plan_for_project(plans, getattr(option, "project_id", None))
+        window = working_window(plan, utc_now())
+        if window is None:
+            return None
+        name = str(getattr(option, "name", "") or "").strip() or str(option.project_id)
+        return t(
+            "overtime.working_hours_blocked",
+            self.config.language,
+            projects=f"{name} ({window.label})",
+        )
+
     def _start_remote_overtime(self) -> None:
         """Fetch allowed projects off the UI thread, then open the dialog."""
         lang = self.config.language
@@ -3043,6 +3114,19 @@ class TrayApp:
             show_info_dialog_async(
                 t("remote_ot_error_title", lang),
                 t("remote_ot_project_change_blocked", lang),
+                lang=lang,
+                is_success=False,
+            )
+            return
+        # Rule 1: an overtime request starts a new attendance, so a session that
+        # is already open has to be closed first. Say so here, before the
+        # picker and the reason box, instead of letting the Server refuse the
+        # finished request with `overtime.conflicting_attendance`.
+        clocked_in_block = self._overtime_open_session_block()
+        if clocked_in_block is not None:
+            show_info_dialog_async(
+                t("overtime.not_available_title", lang),
+                clocked_in_block,
                 lang=lang,
                 is_success=False,
             )
@@ -3086,6 +3170,15 @@ class TrayApp:
                 is_success=False,
             )
             return
+        clocked_in_block = self._overtime_open_session_block()
+        if clocked_in_block is not None:
+            show_info_dialog_async(
+                t("overtime.not_available_title", lang),
+                clocked_in_block,
+                lang=lang,
+                is_success=False,
+            )
+            return
         try:
             # Remote-only mode: an on-site project is not offered here, so the
             # overtime request can only be filed against a project the employee
@@ -3118,6 +3211,27 @@ class TrayApp:
             show_info_dialog_async(
                 t("remote_ot_error_title", lang),
                 t("overtime.work_type_mismatch", lang),
+                lang=lang,
+                is_success=False,
+            )
+            return
+
+        # Rule 2: overtime is the work done outside a project's schedule, so a
+        # project that is inside its working hours right now is not an overtime
+        # project at all — it is where the employee should clock in and work.
+        options, in_hours = in_hours_projects(
+            self._overtime_plans(api_client), options, utc_now()
+        )
+        if in_hours:
+            logger.info(
+                "Overtime picker: %d project(s) inside their working hours now: %s",
+                len(in_hours),
+                ", ".join(in_hours),
+            )
+        if not options:
+            show_info_dialog_async(
+                t("overtime.not_available_title", lang),
+                t("overtime.working_hours_blocked", lang, projects=", ".join(in_hours)),
                 lang=lang,
                 is_success=False,
             )
@@ -3206,6 +3320,24 @@ class TrayApp:
             )
             self._on_notification(message, t("notif_project_switch_blocked_title", lang))
             report_error(message)
+            return
+        # Rules 1 and 2 are re-checked here, not only when the picker opened:
+        # the dialog can sit on screen while the employee clocks in from the
+        # phone or while their working day starts. This is the check the filed
+        # request is actually judged by.
+        clocked_in_block = self._overtime_open_session_block()
+        if clocked_in_block is not None:
+            report_error(clocked_in_block)
+            return
+        working_hours_block = self._overtime_working_hours_block(
+            option, self._overtime_plans(api_client)
+        )
+        if working_hours_block is not None:
+            logger.info(
+                "Overtime refused locally: project %s is inside its working hours.",
+                option.project_id,
+            )
+            report_error(working_hours_block)
             return
         try:
             if pending_request_id:
