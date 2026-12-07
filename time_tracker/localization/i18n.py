@@ -211,6 +211,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "erp_session": "Server session: {session}",
         "erp_project": "Server project: {project}",
         "erp_tracking_access": "Tracker allowed: {allowed}",
+        "erp_recording": "Recording: {state}",
+        "erp_recording_ok": "on",
+        "erp_last_sync": "Last sync: {time}",
+        "erp_last_sync_never": "not yet",
+        "reason_no_session": "no open Remote session",
+        "reason_tracking_off": "activity tracking is off for your account",
+        "reason_project_blocked": "this project does not allow the tracker",
+        "reason_offline": "the Server is unreachable",
         "erp_value_unavailable": "Unavailable",
         "erp_allowed_yes": "Yes",
         "erp_allowed_no": "No",
@@ -513,6 +521,14 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "erp_session": "جلسة الخادم: {session}",
         "erp_project": "مشروع الخادم: {project}",
         "erp_tracking_access": "السماح بالتتبع: {allowed}",
+        "erp_recording": "التسجيل: {state}",
+        "erp_recording_ok": "شغال",
+        "erp_last_sync": "آخر مزامنة: {time}",
+        "erp_last_sync_never": "لم تحدث بعد",
+        "reason_no_session": "لا توجد جلسة عمل عن بُعد مفتوحة",
+        "reason_tracking_off": "تتبع النشاط متوقف لحسابك",
+        "reason_project_blocked": "هذا المشروع لا يسمح بالتتبع",
+        "reason_offline": "تعذّر الوصول إلى الخادم",
         "erp_value_unavailable": "غير متاح",
         "erp_allowed_yes": "نعم",
         "erp_allowed_no": "لا",
@@ -695,6 +711,7 @@ TRANSLATIONS["en"].update({
         "This project is on-site only and does not support remote overtime from the desktop."
     ),
     "overtime.reason_required": "A reason is required to start overtime.",
+    "overtime.in_progress": "An overtime request is already being sent. Please wait.",
     "overtime.clock_in_blocked": "The server blocked clock-in on this overtime request.",
     "overtime.project_closed": (
         'The project "{project}" is archived and no longer accepts attendance. '
@@ -738,6 +755,7 @@ TRANSLATIONS["ar"].update({
         "هذا المشروع داخل المقر فقط ولا يدعم العمل الإضافي عن بُعد من التطبيق."
     ),
     "overtime.reason_required": "يلزم إدخال سبب لبدء الوقت الإضافي.",
+    "overtime.in_progress": "جارٍ إرسال طلب الوقت الإضافي بالفعل. يُرجى الانتظار.",
     "overtime.clock_in_blocked": "منع السيرفر تسجيل الحضور على طلب الوقت الإضافي هذا.",
     "overtime.project_closed": (
         "المشروع «{project}» مؤرشف ولم يعد يقبل تسجيل الحضور. "
@@ -765,8 +783,8 @@ TRANSLATIONS["en"].update({
     "banner_btn_retry": "I clocked in — Retry",
     "banner_btn_optout": "I don't want to record work",
     "banner_dismiss_hint": (
-        "Not clocked in yet? You can close this and check again any time from "
-        "the tray icon."
+        "Closing this reminds you again in 30 minutes. You can also check any "
+        "time from the tray icon."
     ),
     "action_clockin_check": "Clock-in — check again",
     "banner_help_link": "Why do I need to Clock-in?",
@@ -806,8 +824,8 @@ TRANSLATIONS["ar"].update({
     "banner_btn_retry": "عملت Clock-in — إعادة المحاولة",
     "banner_btn_optout": "مش عايز أسجل الشغل",
     "banner_dismiss_hint": (
-        "لسه مش عامل Clock-in؟ تقدر تقفل الرسالة دي وتتحقق تاني في أي وقت "
-        "من أيقونة التطبيق في شريط المهام."
+        "لو قفلت الرسالة دي هنفكّرك تاني بعد 30 دقيقة. وتقدر كمان تتحقق في أي "
+        "وقت من أيقونة التطبيق في شريط المهام."
     ),
     "action_clockin_check": "Clock-in — تحقق مرة أخرى",
     "banner_help_link": "ليه محتاج Clock-in؟",

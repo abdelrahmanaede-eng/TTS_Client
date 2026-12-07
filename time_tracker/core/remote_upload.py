@@ -126,6 +126,14 @@ class RemoteUploader:
         self._rate_lock = threading.Lock()
         self._last_forced_flush_monotonic: float | None = None
         self._recent_call_monotonic: list[float] = []
+        #: When a cycle last moved at least one item to the Server. The tray
+        #: shows it so "my data is not arriving" can be answered at a glance.
+        self._last_success_utc: datetime | None = None
+
+    @property
+    def last_success_utc(self) -> datetime | None:
+        """UTC time of the last upload cycle that sent something, if any."""
+        return self._last_success_utc
 
     @property
     def last_upload_failed(self) -> bool:
@@ -160,6 +168,10 @@ class RemoteUploader:
         counts["segments"] = self.send_segments(force=force)
         counts["events"] = self.send_events(force=force)
         counts["client_sessions"] = self.send_client_sessions(force=force)
+        # "Last sync" in the tray: a cycle that actually moved something and
+        # raised no failure. An empty cycle is not a sync worth reporting.
+        if any(counts.values()) and not self.last_upload_failed:
+            self._last_success_utc = self._now_fn()
         return counts
 
     # ------------------------------------------------------------------

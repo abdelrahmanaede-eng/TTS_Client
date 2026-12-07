@@ -221,6 +221,73 @@ class TestDismiss:
         ) == MCState.MISSING_CLOCKIN_DISMISSED
 
 
+class TestSnooze:
+    """✕ hides the prompt for 30 minutes, not for the rest of the shift."""
+
+    def test_snooze_still_hidden_inside_the_window(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        )
+        sm.set_dismissed("s1", snooze_minutes=30)
+        assert sm.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.MISSING_CLOCKIN_DISMISSED
+
+    def test_snooze_until_is_persisted(self, sm: MissingClockinStateMachine) -> None:
+        sm.set_dismissed("s1", snooze_minutes=30)
+        data = json.loads(sm._dismiss_path.read_text(encoding="utf-8"))
+        assert data["snoozeUntilUtc"]
+
+    def test_permanent_dismissal_has_no_snooze_field(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        sm.set_dismissed("s1")
+        data = json.loads(sm._dismiss_path.read_text(encoding="utf-8"))
+        assert "snoozeUntilUtc" not in data
+
+    def test_expired_snooze_brings_the_prompt_back(self, tmp_path: Path) -> None:
+        path = tmp_path / "dismissed.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "shiftId": "s1",
+                    "dismissedAtUtc": "2026-12-07T08:00:00+00:00",
+                    "snoozeUntilUtc": "2026-12-07T08:30:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        machine = MissingClockinStateMachine(
+            tmp_path / "opt.json", tmp_path / "sig.json", dismiss_path=path
+        )
+        assert machine.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.MISSING_CLOCKIN_PROMPTED
+        # The stale record must be dropped, not left to expire again.
+        assert not path.exists()
+
+    def test_unreadable_snooze_stays_hidden(self, tmp_path: Path) -> None:
+        path = tmp_path / "dismissed.json"
+        path.write_text(
+            json.dumps(
+                {
+                    "shiftId": "s1",
+                    "dismissedAtUtc": "2026-12-07T08:00:00+00:00",
+                    "snoozeUntilUtc": "not-a-timestamp",
+                }
+            ),
+            encoding="utf-8",
+        )
+        machine = MissingClockinStateMachine(
+            tmp_path / "opt.json", tmp_path / "sig.json", dismiss_path=path
+        )
+        assert machine.evaluate(
+            shift_active=True, attendance_active=False, tracker_allowed=True, shift_id="s1"
+        ) == MCState.MISSING_CLOCKIN_DISMISSED
+
+
 class TestSignalIdempotency:
     def test_signal_not_sent_twice(self, sm: MissingClockinStateMachine) -> None:
         assert not sm.signal_already_sent("2026-11-30")

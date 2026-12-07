@@ -34,6 +34,7 @@ from time_tracker.core.config import Config
 from time_tracker.localization.i18n import t
 from time_tracker.system.tts_api import TrackerProjectOption
 from time_tracker.system.updater import safe_version_slug
+from time_tracker.ui.theme import UI, apply_ttk_theme, palette_for
 
 logger = logging.getLogger(__name__)
 
@@ -542,7 +543,13 @@ def frame_scale(window: tk.Misc) -> float:
 
 
 def fit_dialog(window: tk.Misc, base_w: int, base_h: int) -> tuple[int, int]:
-    """Size a dialog from its base size + DPI, center it, and cap it to the screen."""
+    """Size a dialog from its base size + DPI, center it, and cap it to the screen.
+
+    Also the single place where the shared ttk widgets pick up the active
+    palette: every dialog calls this before it draws, and the call is a no-op
+    on the light theme (which keeps the native platform widgets).
+    """
+    apply_ttk_theme(window)
     width, height = compute_dialog_geometry(
         base_w, base_h, frame_scale(window),
         window.winfo_screenwidth(), window.winfo_screenheight(),
@@ -559,12 +566,13 @@ def fit_dialog(window: tk.Misc, base_w: int, base_h: int) -> tuple[int, int]:
     return width, height
 
 
-def make_scrollable(parent: tk.Misc, bg: str = "#f8f9fa") -> tuple[tk.Frame, tk.Frame]:
+def make_scrollable(parent: tk.Misc, bg: str | None = None) -> tuple[tk.Frame, tk.Frame]:
     """Canvas + scrollbar wrapper. Returns ``(inner_frame, outer_frame)``.
 
     ``outer_frame`` is what gets packed or added to a notebook; widgets are built
     into ``inner_frame`` so existing code keeps working unchanged.
     """
+    bg = bg or UI.bg
     outer = tk.Frame(parent, bg=bg)
     canvas = tk.Canvas(outer, bg=bg, highlightthickness=0, bd=0)
     vbar = tk.Scrollbar(outer, orient="vertical", command=canvas.yview)
@@ -853,7 +861,7 @@ def show_active_check_dialog_async(
 
             # v1.3.2: sized from the screen DPI and centered on the cursor monitor.
             fit_dialog(root, 360, 180)
-            root.configure(bg="#ffffff")
+            root.configure(bg=UI.card)
 
             # Show above fullscreen apps (Teams/Zoom/PowerPoint) without taking
             # keyboard focus away from whatever the user is typing in.
@@ -861,14 +869,14 @@ def show_active_check_dialog_async(
             root.update_idletasks()
             make_window_non_activating(root)
 
-            header_frame = tk.Frame(root, bg="#eff6ff", padx=15, pady=10)
+            header_frame = tk.Frame(root, bg=UI.info_bg, padx=15, pady=10)
             header_frame.pack(fill="x")
 
             tk.Label(
                 header_frame,
                 text="🔔 " + t("active_dialog_prompt", lang),
                 font=("Segoe UI", 11, "bold"),
-                bg="#eff6ff",
+                bg=UI.info_bg,
                 fg="#1d4ed8",
             ).pack(anchor="center")
 
@@ -876,8 +884,8 @@ def show_active_check_dialog_async(
                 root,
                 text=t("active_dialog_sub", lang),
                 font=("Segoe UI", 8),
-                bg="#ffffff",
-                fg="#64748b",
+                bg=UI.card,
+                fg=UI.muted,
                 wraplength=320,
                 justify="center",
             ).pack(anchor="center", pady=(12, 10), padx=15)
@@ -913,7 +921,7 @@ def show_active_check_dialog_async(
                     except Exception as e:
                         logger.error("Error in on_timeout callback: %s", e)
 
-            btn_frame = tk.Frame(root, bg="#ffffff")
+            btn_frame = tk.Frame(root, bg=UI.card)
             btn_frame.pack(pady=8)
 
             confirm_btn = tk.Button(
@@ -1084,7 +1092,7 @@ def show_overtime_prompt_async(
             root.attributes("-topmost", True)
 
             fit_dialog(root, 460, 230)
-            root.configure(bg="#f8f9fa")
+            root.configure(bg=UI.bg)
 
             # Localize prompt message if standard
             display_msg = prompt_message
@@ -1097,22 +1105,22 @@ def show_overtime_prompt_async(
                 root,
                 text=display_msg,
                 font=("Segoe UI", 10, "bold"),
-                bg="#f8f9fa",
-                fg="#212529",
+                bg=UI.bg,
+                fg=UI.text,
                 wraplength=420,
                 justify="center",
             )
             msg_label.pack(pady=(15, 10), padx=15)
 
-            reason_frame = tk.Frame(root, bg="#f8f9fa")
+            reason_frame = tk.Frame(root, bg=UI.bg)
             reason_frame.pack(pady=5)
 
             tk.Label(
                 reason_frame,
                 text=t("ot_reason_label", lang),
                 font=("Segoe UI", 9),
-                bg="#f8f9fa",
-                fg="#495057",
+                bg=UI.bg,
+                fg=UI.text,
             ).pack(side="left", padx=5)
 
             if lang == "ar":
@@ -1131,7 +1139,7 @@ def show_overtime_prompt_async(
             )
             reason_cb.pack(side="left", padx=5)
 
-            btn_frame = tk.Frame(root, bg="#f8f9fa")
+            btn_frame = tk.Frame(root, bg=UI.bg)
             btn_frame.pack(pady=15)
 
             def on_yes() -> None:
@@ -1176,8 +1184,8 @@ def show_overtime_prompt_async(
                 text=t("ot_no", lang),
                 font=("Segoe UI", 10),
                 width=10,
-                bg="#e9ecef",
-                fg="#212529",
+                bg=UI.surface_3,
+                fg=UI.text,
                 relief="flat",
                 command=on_no,
             )
@@ -1302,32 +1310,32 @@ def show_smart_meeting_prompt_async(
             root.resizable(False, False)
             root.attributes("-topmost", True)
             fit_dialog(root, 380, 190)
-            root.configure(bg="#ffffff")
+            root.configure(bg=UI.card)
             apply_rtl(root, lang)
             make_window_non_activating(root)
 
             # Header
-            header_frame = tk.Frame(root, bg="#f0fdf4", padx=15, pady=10)
+            header_frame = tk.Frame(root, bg=UI.success_bg, padx=15, pady=10)
             header_frame.pack(fill="x")
             title_lbl = tk.Label(
                 header_frame,
                 text="📹 " + t("smart_meeting_title", lang),
                 font=("Segoe UI", 11, "bold"),
-                bg="#f0fdf4",
+                bg=UI.success_bg,
                 fg="#166534",
             )
             title_lbl.pack(anchor="w" if lang != "ar" else "e")
 
             # Body text
-            body_frame = tk.Frame(root, bg="#ffffff", padx=15, pady=12)
+            body_frame = tk.Frame(root, bg=UI.card, padx=15, pady=12)
             body_frame.pack(fill="both", expand=True)
             msg_text = t("smart_meeting_prompt", lang, app=app_label)
             prompt_lbl = tk.Label(
                 body_frame,
                 text=msg_text,
                 font=("Segoe UI", 9),
-                bg="#ffffff",
-                fg="#1e293b",
+                bg=UI.card,
+                fg=UI.text,
                 wraplength=340,
                 justify="left" if lang != "ar" else "right",
             )
@@ -1368,7 +1376,7 @@ def show_smart_meeting_prompt_async(
             root.protocol("WM_DELETE_WINDOW", do_ignore)
 
             # Buttons
-            btn_frame = tk.Frame(root, bg="#ffffff", padx=15, pady=10)
+            btn_frame = tk.Frame(root, bg=UI.card, padx=15, pady=10)
             btn_frame.pack(fill="x")
 
             start_btn = tk.Button(
@@ -1391,10 +1399,10 @@ def show_smart_meeting_prompt_async(
                 btn_frame,
                 text=t("smart_meeting_ignore", lang),
                 font=("Segoe UI", 9),
-                bg="#e2e8f0",
-                fg="#334155",
-                activebackground="#cbd5e1",
-                activeforeground="#1e293b",
+                bg=UI.surface_3,
+                fg=UI.text,
+                activebackground=UI.hover,
+                activeforeground=UI.text,
                 relief="flat",
                 padx=12,
                 pady=5,
@@ -1450,13 +1458,13 @@ def show_meeting_end_note_dialog_async(
             root.attributes("-topmost", True)
 
             fit_dialog(root, 420, 200)
-            root.configure(bg="#f8f9fa")
+            root.configure(bg=UI.bg)
 
             tk.Label(
                 root,
                 text=t("note_dialog_prompt", lang, duration=f"{duration_min} min"),
                 font=("Segoe UI", 10, "bold"),
-                bg="#f8f9fa",
+                bg=UI.bg,
                 fg="#28a745",
                 justify="center",
             ).pack(pady=(15, 5))
@@ -1465,7 +1473,7 @@ def show_meeting_end_note_dialog_async(
             note_entry.pack(pady=8, padx=20)
             note_entry.focus_set()
 
-            btn_frame = tk.Frame(root, bg="#f8f9fa")
+            btn_frame = tk.Frame(root, bg=UI.bg)
             btn_frame.pack(pady=8)
 
             def on_save() -> None:
@@ -1493,7 +1501,7 @@ def show_meeting_end_note_dialog_async(
                 text=t("note_skip", lang),
                 font=("Segoe UI", 9),
                 width=10,
-                bg="#e9ecef",
+                bg=UI.surface_3,
                 relief="flat",
                 command=on_skip,
             ).pack(side="left", padx=5)
@@ -1538,39 +1546,39 @@ def show_past_meeting_dialog_async(
             root.attributes("-topmost", True)
 
             fit_dialog(root, 460, 400)
-            root.configure(bg="#f8f9fa")
+            root.configure(bg=UI.bg)
 
             tk.Label(
                 root,
                 text=t("past_dialog_title", lang),
                 font=("Segoe UI", 11, "bold"),
-                bg="#f8f9fa",
-                fg="#212529",
+                bg=UI.bg,
+                fg=UI.text,
             ).pack(pady=(12, 10))
 
-            form = tk.Frame(root, bg="#f8f9fa")
+            form = tk.Frame(root, bg=UI.bg)
             form.pack(padx=20, pady=5)
 
             # Date
-            tk.Label(form, text=t("past_label_date", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=0, column=0, sticky="e", pady=4, padx=5)
+            tk.Label(form, text=t("past_label_date", lang), font=("Segoe UI", 9), bg=UI.bg).grid(row=0, column=0, sticky="e", pady=4, padx=5)
             date_entry = tk.Entry(form, font=("Segoe UI", 9), width=18)
             date_entry.insert(0, date.today().isoformat())
             date_entry.grid(row=0, column=1, sticky="w", pady=4, padx=5)
 
             # Start time
-            tk.Label(form, text=t("past_label_start", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=1, column=0, sticky="e", pady=4, padx=5)
+            tk.Label(form, text=t("past_label_start", lang), font=("Segoe UI", 9), bg=UI.bg).grid(row=1, column=0, sticky="e", pady=4, padx=5)
             start_entry = tk.Entry(form, font=("Segoe UI", 9), width=18)
             start_entry.insert(0, "10:00")
             start_entry.grid(row=1, column=1, sticky="w", pady=4, padx=5)
 
             # End time
-            tk.Label(form, text=t("past_label_end", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=2, column=0, sticky="e", pady=4, padx=5)
+            tk.Label(form, text=t("past_label_end", lang), font=("Segoe UI", 9), bg=UI.bg).grid(row=2, column=0, sticky="e", pady=4, padx=5)
             end_entry = tk.Entry(form, font=("Segoe UI", 9), width=18)
             end_entry.insert(0, "11:00")
             end_entry.grid(row=2, column=1, sticky="w", pady=4, padx=5)
 
             # Note
-            tk.Label(form, text=t("past_label_note", lang), font=("Segoe UI", 9), bg="#f8f9fa").grid(row=3, column=0, sticky="e", pady=4, padx=5)
+            tk.Label(form, text=t("past_label_note", lang), font=("Segoe UI", 9), bg=UI.bg).grid(row=3, column=0, sticky="e", pady=4, padx=5)
             note_entry = tk.Entry(form, font=("Segoe UI", 9), width=24)
             note_entry.grid(row=3, column=1, sticky="w", pady=4, padx=5)
 
@@ -1585,7 +1593,7 @@ def show_past_meeting_dialog_async(
             ).grid(row=4, column=0, columnspan=2, sticky="we", pady=(8, 2), padx=5)
 
             tk.Label(
-                form, text=t("past_label_reason", lang), font=("Segoe UI", 9), bg="#f8f9fa"
+                form, text=t("past_label_reason", lang), font=("Segoe UI", 9), bg=UI.bg
             ).grid(row=5, column=0, sticky="e", pady=4, padx=5)
             if lang == "ar":
                 past_reasons = ["إنجاز مشروع", "حالة طارئة", "تعويض ساعات", "عمل عام"]
@@ -1626,7 +1634,7 @@ def show_past_meeting_dialog_async(
                         parent=root,
                     )
 
-            btn_frame = tk.Frame(root, bg="#f8f9fa")
+            btn_frame = tk.Frame(root, bg=UI.bg)
             btn_frame.pack(pady=15)
 
             tk.Button(
@@ -1645,7 +1653,7 @@ def show_past_meeting_dialog_async(
                 text=t("past_btn_cancel", lang),
                 font=("Segoe UI", 9),
                 width=10,
-                bg="#e9ecef",
+                bg=UI.surface_3,
                 relief="flat",
                 command=root.destroy,
             ).pack(side="left", padx=5)
@@ -1688,16 +1696,16 @@ def show_pause_dialog_async(
             root.attributes("-topmost", True)
 
             fit_dialog(root, 440, 350)
-            root.configure(bg="#ffffff")
+            root.configure(bg=UI.card)
 
-            header_frame = tk.Frame(root, bg="#fef2f2", padx=20, pady=12)
+            header_frame = tk.Frame(root, bg=UI.danger_bg, padx=20, pady=12)
             header_frame.pack(fill="x")
 
             tk.Label(
                 header_frame,
                 text="⏸ " + t("pause_dialog_title", lang),
                 font=("Segoe UI", 12, "bold"),
-                bg="#fef2f2",
+                bg=UI.danger_bg,
                 fg="#b91c1c",
             ).pack(anchor="center")
 
@@ -1705,14 +1713,14 @@ def show_pause_dialog_async(
                 header_frame,
                 text=t("pause_prompt", lang),
                 font=("Segoe UI", 8),
-                bg="#fef2f2",
-                fg="#64748b",
+                bg=UI.danger_bg,
+                fg=UI.muted,
                 wraplength=390,
                 justify="center",
             ).pack(anchor="center", pady=(4, 0))
 
             choice_var = tk.IntVar(value=30)
-            opt_frame = tk.Frame(root, bg="#ffffff", padx=30, pady=12)
+            opt_frame = tk.Frame(root, bg=UI.card, padx=30, pady=12)
             opt_frame.pack(fill="x")
 
             options = [
@@ -1737,7 +1745,7 @@ def show_pause_dialog_async(
                 root.destroy()
                 on_pause_selected(dur)
 
-            btn_frame = tk.Frame(root, bg="#ffffff", padx=20, pady=10)
+            btn_frame = tk.Frame(root, bg=UI.card, padx=20, pady=10)
             btn_frame.pack(fill="x", side="bottom")
 
             ok_btn = tk.Button(
@@ -1760,10 +1768,10 @@ def show_pause_dialog_async(
                 btn_frame,
                 text=t("pause_btn_cancel", lang),
                 font=("Segoe UI", 9),
-                bg="#f1f5f9",
-                fg="#475569",
-                activebackground="#e2e8f0",
-                activeforeground="#1e293b",
+                bg=UI.surface_3,
+                fg=UI.muted,
+                activebackground=UI.hover,
+                activeforeground=UI.text,
                 relief="flat",
                 cursor="hand2",
                 padx=12,
@@ -1839,14 +1847,18 @@ def show_settings_dialog_async(
             lang = config.language
             family = ui_font_family(lang)
 
-            BG = "#eef2f7"
-            CARD = "#ffffff"
-            BORDER = "#e3e8ef"
-            NAVY = "#0f2b48"
-            TEXT = "#1f2937"
-            MUTED = "#6b7280"
-            ACCENT = "#2563eb"
-            PRIMARY = "#16a34a"
+            # One palette for the whole desktop: the Settings choice that paints
+            # the dashboard also paints this window, so "dark" no longer means
+            # a dark page and a bright white dialog.
+            _pal = palette_for(config)
+            BG = _pal.bg
+            CARD = _pal.card
+            BORDER = _pal.border
+            NAVY = _pal.navy
+            TEXT = _pal.text
+            MUTED = _pal.muted
+            ACCENT = _pal.accent
+            PRIMARY = _pal.primary
             # Private ttk family: the shared "RTL" styles paint the default
             # theme background, which shows as a grey box on a white card.
             SELECT_STYLE = "SettingsRTL"
@@ -1864,10 +1876,10 @@ def show_settings_dialog_async(
             header_row = tk.Frame(header, bg=NAVY)
             header_row.pack(fill="x", padx=20, pady=14)
 
-            badge = tk.Frame(header_row, bg="#1d4d7c", width=40, height=40)
+            badge = tk.Frame(header_row, bg=UI.navy_soft, width=40, height=40)
             badge.pack(side="left")
             badge.pack_propagate(False)
-            tk.Label(badge, text="⚙", font=(family, 16), bg="#1d4d7c", fg="#ffffff").pack(expand=True)
+            tk.Label(badge, text="⚙", font=(family, 16), bg=UI.navy_soft, fg="#ffffff").pack(expand=True)
 
             header_text = tk.Frame(header_row, bg=NAVY)
             header_text.pack(side="left", padx=(12, 0), fill="x", expand=True)
@@ -1878,7 +1890,7 @@ def show_settings_dialog_async(
             header_title.pack(fill="x")
             header_sub = tk.Label(
                 header_text, text=t("server_schedule_note", lang),
-                font=(family, 8), bg=NAVY, fg="#9db3c8",
+                font=(family, 8), bg=NAVY, fg=UI.on_navy_muted,
                 anchor="w", justify="left", wraplength=520,
             )
             header_sub.pack(fill="x", pady=(3, 0))
@@ -1992,13 +2004,13 @@ def show_settings_dialog_async(
 
             def _button(parent: tk.Misc, key: str, command: Callable[[], None],
                         *, primary: bool = False, prefix: str = "") -> tk.Button:
-                bg = PRIMARY if primary else "#eef2f7"
-                hover = "#15803d" if primary else "#e2e8f0"
+                bg = PRIMARY if primary else _pal.surface_3
+                hover = "#15803d" if primary else _pal.hover
                 btn = tk.Button(
                     parent, text=prefix + bidi_text(t(key, lang), lang), command=command,
                     font=(family, 10, "bold" if primary else "normal"),
-                    bg=bg, fg="#ffffff" if primary else "#334155",
-                    activebackground=hover, activeforeground="#ffffff" if primary else "#0f172a",
+                    bg=bg, fg="#ffffff" if primary else TEXT,
+                    activebackground=hover, activeforeground="#ffffff" if primary else TEXT,
                     relief="flat", bd=0, highlightthickness=0, cursor="hand2",
                     padx=20 if primary else 16, pady=8 if primary else 7,
                 )
@@ -2043,9 +2055,9 @@ def show_settings_dialog_async(
                 ttk.Style().configure(
                     "Settings.TSpinbox",
                     padding=(6, 4), arrowsize=11,
-                    fieldbackground="#f8fafc", background="#eef2f7",
+                    fieldbackground=UI.field, background=UI.surface_3,
                     bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
-                    arrowcolor="#334155", foreground=TEXT,
+                    arrowcolor=UI.text, foreground=TEXT,
                 )
             except Exception as exc:
                 logger.debug("Could not style the settings spinboxes: %s", exc)
@@ -2160,7 +2172,7 @@ def show_settings_dialog_async(
             _reg(update_lbl, "lbl_update_source")
             update_entry = tk.Entry(
                 update_body, font=(family, 9), relief="flat", bd=0,
-                bg="#f8fafc", fg=TEXT, insertbackground=TEXT,
+                bg=UI.field, fg=TEXT, insertbackground=TEXT,
                 highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT,
             )
             update_entry.insert(0, getattr(config, "update_source_path", ""))
@@ -2189,7 +2201,7 @@ def show_settings_dialog_async(
             project_listbox = tk.Listbox(
                 list_wrap, font=(family, 9), selectmode="single", height=6,
                 relief="flat", bd=0, highlightthickness=0, activestyle="none",
-                bg="#fbfdff", fg=TEXT, selectbackground="#dbeafe", selectforeground="#0f172a",
+                bg=UI.field, fg=TEXT, selectbackground=UI.surface_3, selectforeground=UI.text,
             )
             project_listbox.pack(fill="x", padx=2, pady=2)
 
@@ -2382,7 +2394,7 @@ def show_settings_dialog_async(
             refresh_btn = tk.Button(
                 proj_controls, text=bidi_text(t("btn_refresh_projects", lang), lang),
                 command=refresh_from_server, font=(family, 8),
-                bg="#eef2f7", fg="#334155", activebackground="#e2e8f0",
+                bg=UI.surface_3, fg=UI.text, activebackground=UI.hover,
                 relief="flat", bd=0, highlightthickness=0, cursor="hand2", padx=10, pady=4,
             )
             refresh_btn.pack(side="right")
@@ -2512,27 +2524,27 @@ def show_update_dialog_async(
             root.attributes("-topmost", True)
 
             fit_dialog(root, 480, 300)
-            root.configure(bg="#ffffff")
+            root.configure(bg=UI.card)
 
-            header = tk.Frame(root, bg="#0f2b48", padx=20, pady=14)
+            header = tk.Frame(root, bg=UI.navy, padx=20, pady=14)
             header.pack(fill="x")
             tk.Label(
                 header,
                 text="⬆ " + t("update_dialog_title", lang),
                 font=("Segoe UI", 12, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
             ).pack(anchor="w")
 
-            card = tk.Frame(root, bg="#ffffff", padx=20, pady=15)
+            card = tk.Frame(root, bg=UI.card, padx=20, pady=15)
             card.pack(fill="both", expand=True)
 
             tk.Label(
                 card,
                 text=t("update_available_msg", lang, version=version),
                 font=("Segoe UI", 9, "bold"),
-                bg="#ffffff",
-                fg="#1f2937",
+                bg=UI.card,
+                fg=UI.text,
                 wraplength=420,
                 justify="left",
             ).pack(anchor="w")
@@ -2542,15 +2554,15 @@ def show_update_dialog_async(
                     card,
                     text=t("update_notes_label", lang),
                     font=("Segoe UI", 8, "bold"),
-                    bg="#ffffff",
-                    fg="#374151",
+                    bg=UI.card,
+                    fg=UI.text,
                 ).pack(anchor="w", pady=(10, 2))
-                notes_box = tk.Text(card, height=5, wrap="word", font=("Segoe UI", 8), relief="flat", bg="#f8fafc")
+                notes_box = tk.Text(card, height=5, wrap="word", font=("Segoe UI", 8), relief="flat", bg=UI.field)
                 notes_box.insert("1.0", notes)
                 notes_box.configure(state="disabled")
                 notes_box.pack(fill="both", expand=True)
 
-            btn_frame = tk.Frame(root, bg="#ffffff", padx=20, pady=10)
+            btn_frame = tk.Frame(root, bg=UI.card, padx=20, pady=10)
             btn_frame.pack(fill="x")
 
             def do_install() -> None:
@@ -2578,8 +2590,8 @@ def show_update_dialog_async(
                 btn_frame,
                 text=t("update_btn_later", lang),
                 font=("Segoe UI", 9),
-                bg="#e2e8f0",
-                fg="#334155",
+                bg=UI.surface_3,
+                fg=UI.text,
                 relief="flat",
                 padx=12,
                 pady=5,
@@ -2617,27 +2629,27 @@ def show_download_progress_dialog(
             root.attributes("-topmost", True)
 
             fit_dialog(root, 480, 240)
-            root.configure(bg="#ffffff")
+            root.configure(bg=UI.card)
 
-            header = tk.Frame(root, bg="#0f2b48", padx=20, pady=14)
+            header = tk.Frame(root, bg=UI.navy, padx=20, pady=14)
             header.pack(fill="x")
             tk.Label(
                 header,
                 text="⬇ " + t("update_download_title", lang) + f" — v{info.version}",
                 font=("Segoe UI", 12, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
             ).pack(anchor="w")
 
-            card = tk.Frame(root, bg="#ffffff", padx=20, pady=15)
+            card = tk.Frame(root, bg=UI.card, padx=20, pady=15)
             card.pack(fill="both", expand=True)
 
             status_lbl = tk.Label(
                 card,
                 text=t("update_downloading", lang, version=info.version),
                 font=("Segoe UI", 9, "bold"),
-                bg="#ffffff",
-                fg="#1f2937",
+                bg=UI.card,
+                fg=UI.text,
                 anchor="w",
             )
             status_lbl.pack(fill="x", pady=(0, 10))
@@ -2649,21 +2661,21 @@ def show_download_progress_dialog(
                 card,
                 text="0.0 MB / ... (0%)",
                 font=("Segoe UI", 8),
-                bg="#ffffff",
-                fg="#6b7280",
+                bg=UI.card,
+                fg=UI.muted,
                 anchor="w",
             )
             details_lbl.pack(fill="x")
 
-            btn_frame = tk.Frame(root, bg="#ffffff", padx=20, pady=10)
+            btn_frame = tk.Frame(root, bg=UI.card, padx=20, pady=10)
             btn_frame.pack(fill="x")
 
             cancel_btn = tk.Button(
                 btn_frame,
                 text=t("btn_cancel", lang),
                 font=("Segoe UI", 9),
-                bg="#e2e8f0",
-                fg="#334155",
+                bg=UI.surface_3,
+                fg=UI.text,
                 relief="flat",
                 padx=14,
                 pady=5,
@@ -2770,9 +2782,9 @@ def show_info_dialog_async(
             root.attributes("-topmost", True)
 
             fit_dialog(root, 440, 220)
-            root.configure(bg="#ffffff")
+            root.configure(bg=UI.card)
 
-            header_bg = "#0f2b48" if is_success else "#991b1b"
+            header_bg = UI.navy if is_success else UI.danger
             header = tk.Frame(root, bg=header_bg, padx=20, pady=12)
             header.pack(fill="x")
 
@@ -2785,7 +2797,7 @@ def show_info_dialog_async(
                 fg="#ffffff",
             ).pack(anchor="w")
 
-            card = tk.Frame(root, bg="#ffffff", padx=20, pady=16)
+            card = tk.Frame(root, bg=UI.card, padx=20, pady=16)
             card.pack(fill="both", expand=True)
 
             align = "right" if lang == "ar" else "left"
@@ -2795,21 +2807,21 @@ def show_info_dialog_async(
                 card,
                 text=message,
                 font=("Segoe UI", 9),
-                bg="#ffffff",
-                fg="#1f2937",
+                bg=UI.card,
+                fg=UI.text,
                 wraplength=390,
                 justify=align,
                 anchor=anchor,
             ).pack(fill="both", expand=True)
 
-            btn_frame = tk.Frame(root, bg="#f8fafc", padx=16, pady=10)
+            btn_frame = tk.Frame(root, bg=UI.field, padx=16, pady=10)
             btn_frame.pack(fill="x")
 
             btn = tk.Button(
                 btn_frame,
                 text=t("btn_ok", lang),
                 font=("Segoe UI", 9, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
                 relief="flat",
                 padx=20,
@@ -2844,16 +2856,16 @@ def show_about_dialog_async(version: str = "1.2.0", lang: str = "en") -> None:
             root.attributes("-topmost", True)
 
             fit_dialog(root, 580, 520)
-            root.configure(bg="#ffffff")
+            root.configure(bg=UI.card)
 
-            header_frame = tk.Frame(root, bg="#0f2b48", padx=20, pady=16)
+            header_frame = tk.Frame(root, bg=UI.navy, padx=20, pady=16)
             header_frame.pack(fill="x")
 
             title_label = tk.Label(
                 header_frame,
                 text="BUSSMA_TTS",
                 font=("Segoe UI", 16, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
             )
             title_label.pack(anchor="w")
@@ -2862,20 +2874,20 @@ def show_about_dialog_async(version: str = "1.2.0", lang: str = "en") -> None:
                 header_frame,
                 text=t("about_company_sub", lang, version=version),
                 font=("Segoe UI", 9),
-                bg="#0f2b48",
-                fg="#94a3b8",
+                bg=UI.navy,
+                fg=UI.muted,
             )
             sub_label.pack(anchor="w", pady=(2, 0))
 
-            card_frame = tk.Frame(root, bg="#ffffff", padx=20, pady=15)
+            card_frame = tk.Frame(root, bg=UI.card, padx=20, pady=15)
             card_frame.pack(fill="both", expand=True)
 
             text_area = tk.Text(
                 card_frame,
                 wrap="word",
                 font=("Segoe UI", 9),
-                bg="#f8fafc",
-                fg="#334155",
+                bg=UI.field,
+                fg=UI.text,
                 relief="flat",
                 padx=12,
                 pady=12,
@@ -2911,14 +2923,14 @@ def show_about_dialog_async(version: str = "1.2.0", lang: str = "en") -> None:
             text_area.insert("1.0", about_text)
             text_area.configure(state="disabled")
 
-            btn_frame = tk.Frame(root, bg="#ffffff", padx=20, pady=10)
+            btn_frame = tk.Frame(root, bg=UI.card, padx=20, pady=10)
             btn_frame.pack(fill="x")
 
             close_btn = tk.Button(
                 btn_frame,
                 text=t("about_btn_close", lang),
                 font=("Segoe UI", 9, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
                 relief="flat",
                 padx=16,
@@ -2956,17 +2968,17 @@ def show_consent_dialog_async(
             win.attributes("-topmost", True)
 
             fit_dialog(win, 580, 540)
-            win.configure(bg="#f8f9fa")
+            win.configure(bg=UI.bg)
 
             # Top Header Banner
-            header_frame = tk.Frame(win, bg="#0f2b48", padx=20, pady=16)
+            header_frame = tk.Frame(win, bg=UI.navy, padx=20, pady=16)
             header_frame.pack(fill="x")
 
             tk.Label(
                 header_frame,
                 text=t("consent_header", lang),
                 font=("Segoe UI", 12, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
             ).pack(anchor="w" if lang == "en" else "e")
 
@@ -2974,13 +2986,13 @@ def show_consent_dialog_async(
                 header_frame,
                 text=t("consent_sub", lang),
                 font=("Segoe UI", 9),
-                bg="#0f2b48",
-                fg="#94a3b8",
+                bg=UI.navy,
+                fg=UI.muted,
             ).pack(anchor="w" if lang == "en" else "e", pady=(4, 0))
 
             # Localised Arabic copy is longer than English; keep the privacy
             # text reachable with the wheel/keyboard instead of clipping it.
-            content_frame, content_outer = make_scrollable(win, bg="#f8f9fa")
+            content_frame, content_outer = make_scrollable(win, bg=UI.bg)
             content_outer.pack(fill="both", expand=True, padx=20, pady=12)
 
             # Tracked Box (Green accent)
@@ -2988,7 +3000,7 @@ def show_consent_dialog_async(
                 content_frame,
                 text=f" {t('consent_tracked_title', lang)} ",
                 font=("Segoe UI", 9, "bold"),
-                bg="#ffffff",
+                bg=UI.card,
                 fg="#047857",
                 padx=12,
                 pady=8,
@@ -3000,8 +3012,8 @@ def show_consent_dialog_async(
                 box_tracked,
                 text=t("consent_tracked_body", lang),
                 font=("Segoe UI", 9),
-                bg="#ffffff",
-                fg="#1f2937",
+                bg=UI.card,
+                fg=UI.text,
                 justify="left" if lang == "en" else "right",
                 anchor="w" if lang == "en" else "e",
             ).pack(fill="x")
@@ -3011,7 +3023,7 @@ def show_consent_dialog_async(
                 content_frame,
                 text=f" {t('consent_never_tracked_title', lang)} ",
                 font=("Segoe UI", 9, "bold"),
-                bg="#ffffff",
+                bg=UI.card,
                 fg="#b91c1c",
                 padx=12,
                 pady=8,
@@ -3023,14 +3035,14 @@ def show_consent_dialog_async(
                 box_never,
                 text=t("consent_never_tracked_body", lang),
                 font=("Segoe UI", 9),
-                bg="#ffffff",
-                fg="#1f2937",
+                bg=UI.card,
+                fg=UI.text,
                 justify="left" if lang == "en" else "right",
                 anchor="w" if lang == "en" else "e",
             ).pack(fill="x")
 
             # Buttons
-            btn_frame = tk.Frame(win, bg="#f8f9fa", padx=20, pady=12)
+            btn_frame = tk.Frame(win, bg=UI.bg, padx=20, pady=12)
             btn_frame.pack(fill="x")
 
             def accept() -> None:
@@ -3072,8 +3084,8 @@ def show_consent_dialog_async(
                 btn_frame,
                 text=t("consent_exit_btn", lang),
                 font=("Segoe UI", 9),
-                bg="#e2e8f0",
-                fg="#334155",
+                bg=UI.surface_3,
+                fg=UI.text,
                 relief="flat",
                 padx=12,
                 pady=6,
@@ -3119,19 +3131,19 @@ def show_tracker_login_dialog_async(
             win.resizable(False, False)
             win.attributes("-topmost", True)
             fit_dialog(win, 460, 430 if error_message else 390)
-            win.configure(bg="#f8f9fa")
+            win.configure(bg=UI.bg)
 
-            header = tk.Frame(win, bg="#0f2b48", padx=22, pady=11)
+            header = tk.Frame(win, bg=UI.navy, padx=22, pady=11)
             header.pack(fill="x")
             tk.Label(
                 header,
                 text=t("tracker_login_title", lang),
                 font=("Segoe UI", 11, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
             ).pack(anchor="w" if lang == "en" else "e")
 
-            body = tk.Frame(win, bg="#f8f9fa", padx=24, pady=12)
+            body = tk.Frame(win, bg=UI.bg, padx=24, pady=12)
             body.pack(fill="both", expand=True)
             align = "left" if lang == "en" else "right"
             anchor = "w" if lang == "en" else "e"
@@ -3139,8 +3151,8 @@ def show_tracker_login_dialog_async(
                 body,
                 text=t("tracker_login_notice", lang),
                 font=("Segoe UI", 9),
-                bg="#f8f9fa",
-                fg="#334155",
+                bg=UI.bg,
+                fg=UI.text,
                 justify=align,
                 anchor=anchor,
                 wraplength=410,
@@ -3150,7 +3162,7 @@ def show_tracker_login_dialog_async(
                 body,
                 text=error_message or "",
                 font=("Segoe UI", 9),
-                bg="#f8f9fa",
+                bg=UI.bg,
                 fg="#b91c1c",
                 justify=align,
                 anchor=anchor,
@@ -3174,8 +3186,8 @@ def show_tracker_login_dialog_async(
                     body,
                     text=t(label_key, lang),
                     font=("Segoe UI", 9, "bold"),
-                    bg="#f8f9fa",
-                    fg="#1f2937",
+                    bg=UI.bg,
+                    fg=UI.text,
                     anchor=anchor,
                 )
                 label.pack(fill="x", pady=(4, 2))
@@ -3187,13 +3199,13 @@ def show_tracker_login_dialog_async(
             add_field("tracker_login_email", email_var)
             _, password_entry = add_field("tracker_login_password", password_var, secret=True)
 
-            server_panel = tk.Frame(body, bg="#f8f9fa")
+            server_panel = tk.Frame(body, bg=UI.bg)
             tk.Label(
                 server_panel,
                 text=t("tracker_login_server_url", lang),
                 font=("Segoe UI", 9, "bold"),
-                bg="#f8f9fa",
-                fg="#1f2937",
+                bg=UI.bg,
+                fg=UI.text,
             ).pack(fill="x", pady=(4, 3))
             ttk.Entry(server_panel, textvariable=server_url_var).pack(fill="x")
             server_expanded = [server_url_expanded]
@@ -3220,7 +3232,7 @@ def show_tracker_login_dialog_async(
             if server_expanded[0]:
                 server_panel.pack(fill="x", pady=(0, 5))
 
-            buttons = tk.Frame(win, bg="#f8f9fa", padx=20, pady=10)
+            buttons = tk.Frame(win, bg=UI.bg, padx=20, pady=10)
             buttons.pack(fill="x")
 
             def show_status(message: str) -> None:
@@ -3263,9 +3275,9 @@ def show_tracker_login_dialog_async(
                 text=t("tracker_login_submit", lang),
                 command=submit,
                 font=("Segoe UI", 9, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
-                activebackground="#17456f",
+                activebackground=UI.navy_soft,
                 activeforeground="#ffffff",
                 relief="flat",
                 padx=16,
@@ -3279,9 +3291,9 @@ def show_tracker_login_dialog_async(
                 text=t("tracker_login_exit", lang),
                 command=cancel,
                 font=("Segoe UI", 9),
-                bg="#e2e8f0",
-                fg="#334155",
-                activebackground="#cbd5e1",
+                bg=UI.surface_3,
+                fg=UI.text,
+                activebackground=UI.hover,
                 relief="flat",
                 padx=12,
                 pady=6,
@@ -3339,19 +3351,19 @@ def show_remote_overtime_dialog_async(
             win.resizable(False, False)
             win.attributes("-topmost", True)
             fit_dialog(win, 500, 470)
-            win.configure(bg="#f8f9fa")
+            win.configure(bg=UI.bg)
 
-            header = tk.Frame(win, bg="#0f2b48", padx=22, pady=11)
+            header = tk.Frame(win, bg=UI.navy, padx=22, pady=11)
             header.pack(fill="x")
             tk.Label(
                 header,
                 text=t("remote_ot_dialog_title", lang),
                 font=("Segoe UI", 11, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
             ).pack(anchor="w" if lang == "en" else "e")
 
-            body = tk.Frame(win, bg="#f8f9fa", padx=24, pady=12)
+            body = tk.Frame(win, bg=UI.bg, padx=24, pady=12)
             body.pack(fill="both", expand=True)
             align = "left" if lang == "en" else "right"
             anchor = "w" if lang == "en" else "e"
@@ -3360,7 +3372,7 @@ def show_remote_overtime_dialog_async(
                 body,
                 text="",
                 font=("Segoe UI", 9),
-                bg="#f8f9fa",
+                bg=UI.bg,
                 fg="#b91c1c",
                 justify=align,
                 anchor=anchor,
@@ -3379,8 +3391,8 @@ def show_remote_overtime_dialog_async(
                 body,
                 text=t("remote_ot_project_label", lang),
                 font=("Segoe UI", 9, "bold"),
-                bg="#f8f9fa",
-                fg="#1f2937",
+                bg=UI.bg,
+                fg=UI.text,
                 anchor=anchor,
             )
             project_label.pack(fill="x", pady=(6, 2))
@@ -3403,8 +3415,8 @@ def show_remote_overtime_dialog_async(
                 body,
                 text=t("remote_ot_reason_label", lang),
                 font=("Segoe UI", 9, "bold"),
-                bg="#f8f9fa",
-                fg="#1f2937",
+                bg=UI.bg,
+                fg=UI.text,
                 anchor=anchor,
             )
             reason_label.pack(fill="x", pady=(12, 2))
@@ -3422,7 +3434,7 @@ def show_remote_overtime_dialog_async(
                     options={"anchor": anchor, "justify": align},
                 ).pack(fill="x", pady=(10, 0))
 
-            buttons = tk.Frame(win, bg="#f8f9fa", padx=20, pady=10)
+            buttons = tk.Frame(win, bg=UI.bg, padx=20, pady=10)
             buttons.pack(fill="x")
 
             def set_busy(busy: bool, message: str = "") -> None:
@@ -3489,9 +3501,9 @@ def show_remote_overtime_dialog_async(
                 text=t("remote_ot_start", lang),
                 command=submit,
                 font=("Segoe UI", 9, "bold"),
-                bg="#0f2b48",
+                bg=UI.navy,
                 fg="#ffffff",
-                activebackground="#17456f",
+                activebackground=UI.navy_soft,
                 activeforeground="#ffffff",
                 relief="flat",
                 padx=16,
@@ -3504,9 +3516,9 @@ def show_remote_overtime_dialog_async(
                 text=t("remote_ot_cancel", lang),
                 command=cancel,
                 font=("Segoe UI", 9),
-                bg="#e2e8f0",
-                fg="#334155",
-                activebackground="#cbd5e1",
+                bg=UI.surface_3,
+                fg=UI.text,
+                activebackground=UI.hover,
                 relief="flat",
                 padx=12,
                 pady=6,

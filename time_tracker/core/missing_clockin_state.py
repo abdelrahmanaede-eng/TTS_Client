@@ -35,7 +35,7 @@ import json
 import logging
 import threading
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Callable
@@ -83,10 +83,16 @@ class OptOutRecord:
 
 @dataclass(frozen=True)
 class DismissRecord:
-    """The banner was hidden for this shift, but recording is still wanted."""
+    """The banner was hidden for this shift, but recording is still wanted.
+
+    ``snooze_until_utc`` is set when the employee only asked to be left alone
+    for a while (the ✕ / Escape path). An empty value means "hidden for the
+    rest of this shift", which is still reachable from the tray menu.
+    """
 
     shift_id: str
     dismissed_at_utc: str
+    snooze_until_utc: str | None = None
 
 
 @dataclass(frozen=True)
@@ -261,25 +267,40 @@ class MissingClockinStateMachine:
             logger.info("MissingClockin: User opted out for shift_id=%s", shift_id)
             self._notify(old, self._state, {"shift_id": shift_id})
 
-    def set_dismissed(self, shift_id: str) -> None:
-        """Hide the banner for this shift without declining to record.
+    def set_dismissed(self, shift_id: str, snooze_minutes: int | None = None) -> None:
+        """Hide the banner without declining to record.
 
         Used by the close (✕) button: the employee is on a break, in a meeting,
         or simply not clocked in yet and does not want a topmost window in the
         way. Nothing about recording changes — without a Clock-in there is
         nothing to record — and the flow stays reachable from the tray menu.
+
+        With ``snooze_minutes`` the dismissal expires: the prompt comes back on
+        its own once the window passes, so a ✕ during a long meeting cannot
+        silently hide the reminder for the rest of the shift.
         """
         with self._lock:
+            now = datetime.now(timezone.utc)
+            until = (
+                (now + timedelta(minutes=max(1, int(snooze_minutes)))).isoformat()
+                if snooze_minutes is not None
+                else None
+            )
             record = DismissRecord(
                 shift_id=shift_id,
-                dismissed_at_utc=datetime.now(timezone.utc).isoformat(),
+                dismissed_at_utc=now.isoformat(),
+                snooze_until_utc=until,
             )
             self._dismissed = record
             self._save_dismissed(record)
             old = self._state
             self._state = MCState.MISSING_CLOCKIN_DISMISSED
-            logger.info("MissingClockin: Banner dismissed for shift_id=%s", shift_id)
-            self._notify(old, self._state, {"shift_id": shift_id})
+            logger.info(
+                "MissingClockin: Banner dismissed for shift_id=%s (snooze_until=%s)",
+                shift_id,
+                until or "end-of-shift",
+            )
+            self._notify(old, self._state, {"shift_id": shift_id, "snooze_minutes": snooze_minutes})
 
     def clear_dismissed(self) -> None:
         """Forget the dismissal so the banner may be shown again."""
@@ -444,15 +465,38 @@ class MissingClockinStateMachine:
         ):
             return MCState.MISSING_CLOCKIN_OPTED_OUT
 
-        if self._dismissed is not None and self._record_covers_shift(
-            self._dismissed.shift_id, shift_id
-        ):
+        if self._dismissal_active(shift_id):
             return MCState.MISSING_CLOCKIN_DISMISSED
 
         if self._state == MCState.MISSING_CLOCKIN_RETRY_PENDING:
             return MCState.MISSING_CLOCKIN_RETRY_PENDING
 
         return MCState.MISSING_CLOCKIN_PROMPTED
+
+    def _dismissal_active(self, shift_id: str | None) -> bool:
+        """True while a dismissal (or an unexpired snooze) still applies.
+
+        An expired snooze is dropped here so the prompt can come back on the
+        very next evaluation, without a separate timer to keep in sync.
+        """
+        record = self._dismissed
+        if record is None or not self._record_covers_shift(record.shift_id, shift_id):
+            return False
+        if not record.snooze_until_utc:
+            return True
+        try:
+            until = datetime.fromisoformat(record.snooze_until_utc.replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            # An unreadable timestamp must not resurrect the banner silently.
+            return True
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) < until:
+            return True
+        logger.info("MissingClockin: Snooze expired, prompt may return (shift_id=%s)", shift_id)
+        self._dismissed = None
+        self._remove_file(self._dismiss_path)
+        return False
 
     def _load_opt_out(self) -> OptOutRecord | None:
         if not self._opt_out_path.exists():
@@ -547,25 +591,26 @@ class MissingClockinStateMachine:
             return None
         try:
             data = json.loads(self._dismiss_path.read_text(encoding="utf-8"))
+            snooze_until = data.get("snoozeUntilUtc")
             return DismissRecord(
                 shift_id=str(data["shiftId"]),
                 dismissed_at_utc=str(data["dismissedAtUtc"]),
+                snooze_until_utc=str(snooze_until) if snooze_until else None,
             )
         except Exception as exc:
             logger.warning("Could not load dismissed state: %s", exc)
             return None
 
     def _save_dismissed(self, record: DismissRecord) -> None:
+        payload = {
+            "shiftId": record.shift_id,
+            "dismissedAtUtc": record.dismissed_at_utc,
+        }
+        if record.snooze_until_utc:
+            payload["snoozeUntilUtc"] = record.snooze_until_utc
         try:
             self._dismiss_path.write_text(
-                json.dumps(
-                    {
-                        "shiftId": record.shift_id,
-                        "dismissedAtUtc": record.dismissed_at_utc,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
+                json.dumps(payload, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except Exception as exc:

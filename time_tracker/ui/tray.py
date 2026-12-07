@@ -72,7 +72,8 @@ from time_tracker.system.logging_setup import (
     set_level,
 )
 from time_tracker.core.tracker import ActivityTracker
-from time_tracker.ui.banner import MissingClockinBanner
+from time_tracker.ui.banner import SNOOZE_MINUTES, MissingClockinBanner
+from time_tracker.ui.theme import set_active_theme
 from time_tracker.system.updater import UpdateInfo, check_for_update, launch_installer
 from time_tracker.reporting.visualizer import clear_dashboard_cache, open_dashboard
 from time_tracker.paths import get_app_root
@@ -116,6 +117,12 @@ ELIGIBILITY_POLL_SECONDS = 60
 #: does not repeat the ones Hello replays (the Server keeps them for a while).
 NOTIFIED_OVERTIME_DECISIONS_SETTING = "notified_overtime_decisions"
 NOTIFIED_OVERTIME_DECISIONS_LIMIT = 100
+#: One-shot flag for the access-token refresh that makes the Server link this
+#: device to the token (``tracker_device_id`` claim). The Server's no-contact
+#: auto clock-out only applies to tokens that carry the claim, and a token
+#: issued before that rule has none — while the client only refreshes on a 401,
+#: which may never arrive for a long-lived token.
+DEVICE_CLAIM_REFRESHED_SETTING = "device_claim_refreshed_v1"
 HELLO_REFRESH_SECONDS = 600
 SERVER_AUTHORITY_MAX_AGE_SECONDS = 150
 #: How often the tray re-reads the Server's worked total for today. The number
@@ -260,6 +267,8 @@ class TrayApp:
     ) -> None:
         self.db = db
         self.config = config
+        # Paint the native windows with the same palette the dashboard uses.
+        set_active_theme(getattr(config, "dashboard_theme", "light"))
         self.tracker = tracker
         self.auth_session = auth_session
         self.api_client = api_client
@@ -354,6 +363,12 @@ class TrayApp:
         self._reauth_lock = threading.Lock()
         self._reauth_in_progress = False
         self._quit_in_progress = False
+        # One overtime flow at a time. A double click on the menu used to open
+        # two pickers, and a double click on the dialog's Start button filed two
+        # requests: neither endpoint carries an idempotency key (FR-09).
+        self._overtime_flow_lock = threading.Lock()
+        self._overtime_dialog_opening = False
+        self._overtime_submit_in_progress = False
         self.signalr_client = (
             TrackerSignalRClient(
                 api_client,
@@ -428,12 +443,42 @@ class TrayApp:
         status_key = f"status_{status.lower().replace(' ', '_')}"
         localized_status = t(status_key, lang)
 
-        return t(
+        text = t(
             "tooltip_format",
             lang,
             status=localized_status,
             worked=worked,
         )
+        reason = self._capture_block_reason()
+        if reason:
+            # Windows truncates a tray tooltip around 127 characters, so the
+            # reason is one short line and nothing else is added to it.
+            text = f"{text}\n{self._reason_text(reason)}"
+        return text
+
+    def _capture_block_reason(self) -> str | None:
+        """The Server's single reason recording is off, if it is."""
+        policy = getattr(self, "_capture_policy", None)
+        if policy is None:
+            return None
+        return policy.block_reason
+
+    def _reason_text(self, reason: str) -> str:
+        """Localized one-line explanation for a ``CapturePolicy`` reason code."""
+        lang = self.config.language
+        return t(f"reason_{reason}", lang)
+
+    def _last_sync_text(self) -> str:
+        """``HH:MM`` of the last upload that sent something, in local time."""
+        uploader = getattr(self, "_remote_uploader", None)
+        stamp = getattr(uploader, "last_success_utc", None)
+        lang = self.config.language
+        if stamp is None:
+            return t("erp_last_sync_never", lang)
+        try:
+            return stamp.astimezone().strftime("%H:%M")
+        except (AttributeError, OSError, ValueError):
+            return t("erp_last_sync_never", lang)
 
     def _server_retry_enabled(self) -> bool:
         with self._server_state_lock:
@@ -491,12 +536,22 @@ class TrayApp:
         with self._server_state_lock:
             sync_failed = self._remote_sync_failed
 
+        block_reason = self._capture_block_reason()
+        if block_reason is None and state == "ready":
+            recording_text = mt("erp_recording_ok")
+        elif block_reason is not None:
+            recording_text = self._reason_text(block_reason)
+        else:
+            recording_text = mt("erp_value_unavailable")
+
         items: list[MenuItem] = [
             MenuItem(mt("erp_employee", employee=employee), None, enabled=False),
             MenuItem(mt("erp_connection_status", status=status_text), None, enabled=False),
             MenuItem(mt("erp_session", session=session_text), None, enabled=False),
             MenuItem(mt("erp_project", project=project), None, enabled=False),
             MenuItem(mt("erp_tracking_access", allowed=allowed), None, enabled=False),
+            MenuItem(mt("erp_recording", state=recording_text), None, enabled=False),
+            MenuItem(mt("erp_last_sync", time=self._last_sync_text()), None, enabled=False),
             Menu.SEPARATOR,
             MenuItem(
                 mt("erp_retry"),
@@ -712,6 +767,10 @@ class TrayApp:
         self._announce_overtime_decisions(snapshot.recent_overtime_decisions)
         self._apply_hello_days(snapshot.days)
         self._on_server_state_change()
+        # The hub just (re)opened: push whatever accumulated while it was down
+        # now, instead of waiting for the next 60 s cycle. The upload budget gate
+        # still applies, so a flapping connection cannot hammer the Server.
+        self._request_remote_flush()
 
     def _report_closed_session_from_hello(
         self,
@@ -1479,20 +1538,24 @@ class TrayApp:
         )
 
     def _handle_mc_dismiss(self) -> None:
-        """Close the banner for this shift without declining to record.
+        """Snooze the banner for 30 minutes without declining to record.
 
         The banner is topmost and borderless, so without this the only ways out
         were "opt out of recording" (wrong for a break) or killing the app.
-        Dismissing only hides the prompt; the tray menu keeps the flow
-        reachable, and a clock-in on the phone reopens the session banner.
+        Dismissing only hides the prompt — and only for half an hour, so a ✕
+        during a long meeting cannot hide the reminder for the whole shift.
+        The tray menu keeps the flow reachable in the meantime, and a clock-in
+        on the phone reopens the session banner.
         """
         with self._mc_banner_lock:
             self._mc_banner = None
         # "unknown" is the key the state machine treats as "this shift, whatever
         # its id turns out to be" — the snapshot may not be loaded yet.
         shift_id = self._mc_current_shift_id() or "unknown"
-        self._mc_state_machine.set_dismissed(shift_id)
-        logger.info("MC: Banner dismissed by user (shift_id=%s).", shift_id)
+        self._mc_state_machine.set_dismissed(shift_id, snooze_minutes=SNOOZE_MINUTES)
+        logger.info(
+            "MC: Banner snoozed for %s minutes (shift_id=%s).", SNOOZE_MINUTES, shift_id
+        )
 
     def _mc_current_shift_id(self) -> str | None:
         """Shift key used to scope an opt-out/dismissal to one shift."""
@@ -1895,6 +1958,10 @@ class TrayApp:
             ),
         )
         result = policy.eligibility
+        # Kept for the tray menu and the tooltip: one clear reason recording is
+        # off ("no open Remote session", "tracking is off", ...) instead of a
+        # status the employee has to interpret.
+        self._capture_policy = policy
         # Only log on an actual eligibility change. Comparing against
         # tracker.server_eligible (which is capture_allowed, i.e. also gated by
         # pause / tracking settings) used to re-log the same line every poll.
@@ -2397,6 +2464,52 @@ class TrayApp:
             )
             self._remote_sync_thread.start()
 
+    def _start_device_claim_refresh(self) -> None:
+        """Refresh the access token once so it carries the device claim.
+
+        The Server's no-contact auto clock-out only closes sessions whose token
+        carries ``tracker_device_id``. A token issued before that rule has none,
+        and the client only refreshes after a 401 — which a long-lived token may
+        never produce. One forced refresh per install closes that gap; the flag
+        is persisted so a restart does not repeat it (the token endpoint is rate
+        limited per company).
+        """
+        api_client = self.api_client
+        if api_client is None:
+            return
+        try:
+            if self.db.get_setting(DEVICE_CLAIM_REFRESHED_SETTING) == "1":
+                return
+        except Exception:
+            logger.debug("Could not read the device-claim flag.", exc_info=True)
+            return
+
+        def worker() -> None:
+            client = self.api_client
+            if client is None:
+                return
+            try:
+                client.refresh_access_token(force=True)
+            except TrackerReauthenticationRequired:
+                logger.warning(
+                    "Device-claim refresh needs a new sign-in; the claim stays absent."
+                )
+                return
+            except Exception as exc:
+                # Best effort: a failure just leaves the claim absent, which is
+                # exactly the state we were already in.
+                logger.warning("Could not refresh the access token for the device claim: %s", exc)
+                return
+            try:
+                self.db.set_setting(DEVICE_CLAIM_REFRESHED_SETTING, "1")
+            except Exception:
+                logger.debug("Could not persist the device-claim flag.", exc_info=True)
+            logger.info("Access token refreshed so it carries the device claim.")
+
+        threading.Thread(
+            target=worker, name="DeviceClaimRefresh", daemon=True
+        ).start()
+
     def _remote_sync_worker(self) -> None:
         assert self._remote_uploader is not None
         self._remote_uploader.reset_stale()
@@ -2854,13 +2967,32 @@ class TrayApp:
                 is_success=False,
             )
             return
+        # A second click while the picker is being prepared would open a second
+        # picker (and could file a second request). One flow at a time.
+        with self._overtime_flow_lock:
+            if self._overtime_dialog_opening or self._overtime_submit_in_progress:
+                logger.debug("Ignoring a second overtime start while one is in flight.")
+                return
+            self._overtime_dialog_opening = True
         threading.Thread(
             target=self._prepare_remote_overtime_dialog,
             name="RemoteOvertimeOptions",
             daemon=True,
         ).start()
 
+    def _finish_overtime_dialog_opening(self) -> None:
+        with self._overtime_flow_lock:
+            self._overtime_dialog_opening = False
+
     def _prepare_remote_overtime_dialog(self) -> None:
+        try:
+            self._prepare_remote_overtime_dialog_inner()
+        finally:
+            # The picker is on screen (or the flow failed); the submit guard now
+            # covers the rest of the flow.
+            self._finish_overtime_dialog_opening()
+
+    def _prepare_remote_overtime_dialog_inner(self) -> None:
         api_client = self.api_client
         lang = self.config.language
         if api_client is None:
@@ -2933,6 +3065,15 @@ class TrayApp:
         close_dialog: Callable[[], None],
     ) -> None:
         """The dialog callback runs on the UI thread; do the work in a worker."""
+        lang = self.config.language
+        # Claimed on the UI thread, before the worker starts, so two clicks in
+        # the same tick cannot both get through (POST overtime-requests and
+        # POST WorkFromHome have no idempotency key).
+        with self._overtime_flow_lock:
+            if self._overtime_submit_in_progress:
+                report_error(t("overtime.in_progress", lang))
+                return
+            self._overtime_submit_in_progress = True
         threading.Thread(
             target=self._remote_overtime_worker,
             args=(option, reason, pending_request_id, report_error, close_dialog),
@@ -2940,7 +3081,26 @@ class TrayApp:
             daemon=True,
         ).start()
 
+    def _finish_overtime_submit(self) -> None:
+        with self._overtime_flow_lock:
+            self._overtime_submit_in_progress = False
+
     def _remote_overtime_worker(
+        self,
+        option: TrackerProjectOption,
+        reason: str,
+        pending_request_id: str | None,
+        report_error: Callable[[str], None],
+        close_dialog: Callable[[], None],
+    ) -> None:
+        try:
+            self._remote_overtime_worker_inner(
+                option, reason, pending_request_id, report_error, close_dialog
+            )
+        finally:
+            self._finish_overtime_submit()
+
+    def _remote_overtime_worker_inner(
         self,
         option: TrackerProjectOption,
         reason: str,
@@ -3140,6 +3300,8 @@ class TrayApp:
         def on_save(new_config: Config) -> None:
             self.config = new_config
             self.tracker.set_config(new_config)
+            # A palette change applies to the next window that opens, no restart.
+            set_active_theme(getattr(new_config, "dashboard_theme", "light"))
             # Apply the persisted verbosity immediately (no restart needed).
             set_level(new_config.log_level)
             logging.getLogger(__name__).info("Settings saved; language=%s", new_config.language)
@@ -3464,6 +3626,7 @@ class TrayApp:
         self._hook_icon_menu_events()
 
         logger.info("TrayApp starting event loop.")
+        self._start_device_claim_refresh()
         self._start_eligibility_watch()
         self._start_remote_sync()
         self._start_today_total_sync()

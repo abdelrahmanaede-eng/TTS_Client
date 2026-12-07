@@ -25,6 +25,8 @@ BANNER_SUCCESS_BG = "#E8F5E9"
 BANNER_SUCCESS_FG = "#1B5E20"
 BANNER_SUCCESS_BORDER = "#43A047"
 BANNER_WIDTH = 520
+#: How long ✕ / Escape silences the prompt before it comes back.
+SNOOZE_MINUTES = 30
 
 
 class MissingClockinBanner:
@@ -59,6 +61,8 @@ class MissingClockinBanner:
         self._window: tk.Toplevel | None = None
         self._live_timer_id: str | None = None
         self._start_utc: datetime | None = None
+        #: Pointer offset captured on press, so a borderless window can be moved.
+        self._drag_offset: tuple[int, int] | None = None
         self._build(parent)
 
     def _build(self, parent: tk.Tk | tk.Toplevel) -> None:
@@ -195,6 +199,12 @@ class MissingClockinBanner:
         # Escape is the keyboard twin of the ✕ button: on a break, the banner
         # must never be a window the employee cannot get rid of.
         win.bind("<Escape>", self._handle_dismiss)
+        # Borderless windows cannot be moved by the window manager, and a banner
+        # parked on top of the exact button the employee needs is worse than no
+        # banner at all. Dragging is bound on the Toplevel so it works from any
+        # label in the card.
+        win.bind("<Button-1>", self._drag_start, add="+")
+        win.bind("<B1-Motion>", self._drag_move, add="+")
         self._retry_btn.focus_set()
 
     def _position_window(self) -> None:
@@ -206,6 +216,46 @@ class MissingClockinBanner:
         height = self._window.winfo_reqheight()
         x = max(0, (screen_width - width) // 2)
         self._window.geometry(f"{width}x{height}+{x}+40")
+
+    # ── Dragging (the window is borderless) ──────────────────────────────────
+
+    def _drag_start(self, event: object) -> None:
+        """Remember where inside the window the pointer grabbed it."""
+        win = self._window
+        if win is None:
+            return
+        widget = getattr(event, "widget", None)
+        # A press on a real button belongs to that button, not to a drag.
+        if widget is not None:
+            try:
+                if widget.winfo_class() in ("TButton", "Button"):
+                    self._drag_offset = None
+                    return
+            except tk.TclError:
+                return
+        try:
+            self._drag_offset = (
+                int(event.x_root) - win.winfo_x(),  # type: ignore[attr-defined]
+                int(event.y_root) - win.winfo_y(),  # type: ignore[attr-defined]
+            )
+        except (tk.TclError, AttributeError):
+            self._drag_offset = None
+
+    def _drag_move(self, event: object) -> None:
+        win = self._window
+        if win is None or self._drag_offset is None:
+            return
+        try:
+            x = int(event.x_root) - self._drag_offset[0]  # type: ignore[attr-defined]
+            y = int(event.y_root) - self._drag_offset[1]  # type: ignore[attr-defined]
+            # Never let a drag park the banner completely off the desktop.
+            max_x = max(0, win.winfo_screenwidth() - win.winfo_width())
+            max_y = max(0, win.winfo_screenheight() - win.winfo_height())
+            x = min(max(0, x), max_x)
+            y = min(max(0, y), max_y)
+            win.geometry(f"+{x}+{y}")
+        except tk.TclError:
+            self._drag_offset = None
 
     def show_retry_pending(self) -> None:
         if self._status_label is not None:
@@ -247,6 +297,7 @@ class MissingClockinBanner:
             logger.debug("Could not destroy banner window: %s", exc)
         self._window = None
         self._start_utc = None
+        self._drag_offset = None
         self._retry_btn = None
         self._status_label = None
 

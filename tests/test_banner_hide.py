@@ -105,7 +105,10 @@ def test_dismissing_the_banner_is_recorded_for_the_shift() -> None:
 
     app._handle_mc_dismiss()
 
-    app._mc_state_machine.set_dismissed.assert_called_once_with("unknown")
+    # ✕ is a 30-minute snooze, not a permanent hide for the shift.
+    app._mc_state_machine.set_dismissed.assert_called_once_with(
+        "unknown", snooze_minutes=banner_module.SNOOZE_MINUTES
+    )
     assert app._mc_banner is None
 
 
@@ -146,3 +149,72 @@ def test_the_tray_asks_for_the_auto_closed_wording() -> None:
 
     assert banner_cls.call_args.kwargs["auto_closed"] is True
     assert banner_cls.call_args.kwargs["away_minutes"] == 5
+
+
+# ── Dragging a borderless banner (§5.2.2) ──────────────────────────────────
+
+
+def _drag_banner() -> MissingClockinBanner:
+    banner = object.__new__(MissingClockinBanner)
+    window = mock.MagicMock()
+    window.winfo_x.return_value = 100
+    window.winfo_y.return_value = 40
+    window.winfo_screenwidth.return_value = 1920
+    window.winfo_screenheight.return_value = 1080
+    window.winfo_width.return_value = banner_module.BANNER_WIDTH
+    window.winfo_height.return_value = 200
+    banner._window = window
+    banner._drag_offset = None
+    return banner
+
+
+def test_drag_moves_the_banner_by_the_pointer_delta() -> None:
+    banner = _drag_banner()
+    label = mock.MagicMock()
+    label.winfo_class.return_value = "Label"
+
+    banner._drag_start(SimpleNamespace(widget=label, x_root=150, y_root=60))
+    assert banner._drag_offset == (50, 20)
+
+    banner._drag_move(SimpleNamespace(widget=label, x_root=450, y_root=260))
+    banner._window.geometry.assert_called_once_with("+400+240")
+
+
+def test_drag_ignores_presses_on_a_real_button() -> None:
+    banner = _drag_banner()
+    button = mock.MagicMock()
+    button.winfo_class.return_value = "TButton"
+
+    banner._drag_start(SimpleNamespace(widget=button, x_root=150, y_root=60))
+    banner._drag_move(SimpleNamespace(widget=button, x_root=900, y_root=900))
+
+    assert banner._drag_offset is None
+    banner._window.geometry.assert_not_called()
+
+
+def test_drag_keeps_the_banner_on_screen() -> None:
+    banner = _drag_banner()
+    label = mock.MagicMock()
+    label.winfo_class.return_value = "Label"
+
+    banner._drag_start(SimpleNamespace(widget=label, x_root=150, y_root=60))
+    # Drag far past the bottom-right corner: the banner must stay reachable.
+    banner._drag_move(SimpleNamespace(widget=label, x_root=99999, y_root=99999))
+    banner._window.geometry.assert_called_once_with("+1400+880")
+
+
+def test_drag_is_wired_on_the_window() -> None:
+    win = mock.MagicMock()
+    with (
+        mock.patch.object(banner_module.tk, "Toplevel", return_value=win),
+        mock.patch.object(banner_module.tk, "Frame", return_value=mock.MagicMock()),
+        mock.patch.object(banner_module.tk, "Label", return_value=mock.MagicMock()),
+        mock.patch.object(banner_module.ttk, "Button", return_value=mock.MagicMock()),
+        mock.patch.object(MissingClockinBanner, "_position_window"),
+        mock.patch.object(banner_module, "t", side_effect=lambda key, lang, **kw: key),
+    ):
+        MissingClockinBanner(mock.MagicMock(), "en")
+
+    bound = [call.args[0] for call in win.bind.call_args_list]
+    assert "<Button-1>" in bound
+    assert "<B1-Motion>" in bound

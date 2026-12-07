@@ -714,6 +714,76 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     .kpi-grid { grid-template-columns: minmax(0, 1fr); }
     .brand h1 { font-size: 14.5px; }
   }
+
+  /* ---------------- Skeleton loaders ---------------- */
+  /* Shown while the (slow) Server calls are in flight, so a first open never
+     looks like an empty or broken page. */
+  @keyframes tt-shimmer {
+    0%   { background-position: -240px 0; }
+    100% { background-position: 240px 0; }
+  }
+  .skeleton {
+    display: block;
+    border-radius: 7px;
+    background-color: var(--surface-3);
+    background-image: linear-gradient(90deg, transparent 0%, var(--surface) 50%, transparent 100%);
+    background-repeat: no-repeat;
+    background-size: 240px 100%;
+    animation: tt-shimmer 1.3s ease-in-out infinite;
+  }
+  .skeleton-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 16px 18px;
+    box-shadow: var(--shadow);
+  }
+  .skeleton-kpis {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px; margin-bottom: 16px;
+  }
+  .skeleton-line { height: 11px; margin-bottom: 9px; }
+  .skeleton-line.lg { height: 24px; width: 52%; }
+  .skeleton-line.sm { width: 36%; }
+  .skeleton-line:last-child { margin-bottom: 0; }
+  .skeleton-bars { display: flex; align-items: flex-end; gap: 8px; height: 96px; margin-top: 14px; }
+  .skeleton-bars > .skeleton { flex: 1 1 0; }
+  @media (prefers-reduced-motion: reduce) {
+    .skeleton { animation: none; background-image: none; }
+  }
+
+  /* ---------------- Print / Save as PDF ---------------- */
+  /* A quick printable snapshot — NOT a replacement for the official Server
+     export (FR-15.13). Forces the light palette so a dark-theme user does not
+     burn a cartridge, drops every control, and keeps cards off page breaks. */
+  @media print {
+    @page { margin: 12mm; }
+    html, html[data-theme] {
+      --bg: #ffffff; --surface: #ffffff; --surface-2: #ffffff; --surface-3: #f3f4f6;
+      --border: #d5d9de; --border-soft: #e6e8eb;
+      --text: #111418; --text-dim: #444b54; --text-faint: #6b7280;
+      --accent: #1a5fcc; --shadow: none; --track: rgba(0, 0, 0, 0.07);
+    }
+    html, body { background: #ffffff !important; }
+    body { padding: 0 !important; font-size: 10.5pt; }
+    * { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    .no-print, .topbar-actions, .view-tabs, .toast-wrap, #timeline-tooltip,
+    .day-filter-bar, .filter-arrow-btn, #server-status-banner,
+    #empty-day-banner, #official-refresh-btn, .collapse-head { display: none !important; }
+    .container { max-width: none !important; padding: 0 !important; }
+    .topbar, .daybar { position: static !important; box-shadow: none !important; border: 0 !important; }
+    .daybar { padding: 0 0 8px !important; }
+    .card, .kpi-card, .skeleton-card {
+      box-shadow: none !important;
+      break-inside: avoid; page-break-inside: avoid;
+    }
+    .content-grid { display: block !important; }
+    .content-grid > .card { margin-bottom: 10px; }
+    .kpi-grid { grid-template-columns: repeat(4, minmax(0, 1fr)) !important; gap: 8px; }
+    /* The collapsed activity log is the most useful thing on paper. */
+    #log-body { display: block !important; }
+    a { color: inherit !important; text-decoration: none !important; }
+  }
 </style>
 </head>
 <body>
@@ -798,8 +868,14 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
         </svg>
         <span data-i18n="action.refresh">Refresh</span>
       </button>
-      <span id="live-status-badge" class="pill">● TTS Server</span>
-      <span id="result-finality-badge" class="pill" style="display:none;"></span>
+      <button id="print-btn" class="btn btn-ghost no-print" type="button" data-i18n-title="action.print.title">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M6 9V3h12v6"></path><path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2"></path><rect x="6" y="14" width="12" height="8" rx="1"></rect>
+        </svg>
+        <span data-i18n="action.print">Print</span>
+      </button>
+      <span id="live-status-badge" class="pill" role="status" aria-live="polite" aria-atomic="true">● TTS Server</span>
+      <span id="result-finality-badge" class="pill" style="display:none;" role="status" aria-live="polite"></span>
     </div>
   </header>
 
@@ -821,47 +897,47 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 
   <!-- View Switcher Tabs -->
-  <div class="view-tabs">
-    <button class="tab-btn active" id="tab-summary-btn" type="button" data-view="summary">
-      <span>📊</span><span data-i18n="tab.summary">Summary Dashboard</span>
+  <div class="view-tabs" role="tablist" aria-label="Dashboard view">
+    <button class="tab-btn active" id="tab-summary-btn" type="button" data-view="summary" role="tab" aria-selected="true" aria-controls="view-summary" tabindex="0">
+      <span aria-hidden="true">📊</span><span data-i18n="tab.summary">Summary Dashboard</span>
     </button>
-    <button class="tab-btn" id="tab-timeline-btn" type="button" data-view="timeline">
-      <span>⏱</span><span data-i18n="tab.timeline">Work-Window Timeline</span>
+    <button class="tab-btn" id="tab-timeline-btn" type="button" data-view="timeline" role="tab" aria-selected="false" aria-controls="view-timeline" tabindex="-1">
+      <span aria-hidden="true">⏱</span><span data-i18n="tab.timeline">Work-Window Timeline</span>
     </button>
-    <button class="tab-btn" id="tab-official-btn" type="button" data-view="official">
-      <span>🏛</span><span data-i18n="tab.official">Official TTS Server</span>
+    <button class="tab-btn" id="tab-official-btn" type="button" data-view="official" role="tab" aria-selected="false" aria-controls="view-official" tabindex="-1">
+      <span aria-hidden="true">🏛</span><span data-i18n="tab.official">Official TTS Server</span>
     </button>
   </div>
 
-  <div id="server-status-banner" class="banner banner-warn"></div>
+  <div id="server-status-banner" class="banner banner-warn" role="status" aria-live="polite" aria-atomic="true"></div>
 
   <!-- Empty-day explanation: prevents an accidental day switch from looking
        like the data was lost. -->
-  <div id="empty-day-banner" class="banner banner-info">
-    <div class="banner-text"><span>🗓</span><span id="empty-day-text"></span></div>
+  <div id="empty-day-banner" class="banner banner-info" role="status" aria-live="polite">
+    <div class="banner-text"><span aria-hidden="true">🗓</span><span id="empty-day-text"></span></div>
     <button class="btn btn-ghost btn-sm" id="empty-day-jump" type="button" style="display:none;"></button>
   </div>
 
   <!-- Metric KPI Cards -->
   <div class="kpi-grid" id="kpi-section">
-    <div class="kpi-card kpi-worked">
-      <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="kpi.worked">Worked Time</span></div>
+    <div class="kpi-card kpi-worked" role="group" aria-labelledby="kpi-title-worked">
+      <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-worked" data-i18n="kpi.worked">Worked Time</span></div>
       <div class="kpi-val" id="kpi-val-worked">__TT_WORKED__</div>
       <div class="kpi-sub" id="kpi-sub-worked" data-i18n="kpi.worked.sub">Authoritative TTS Server total</div>
       <div class="kpi-progress"><i id="kpi-worked-progress" style="width:0%"></i></div>
     </div>
-    <div class="kpi-card kpi-ot">
-      <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="kpi.overtime">Overtime</span></div>
+    <div class="kpi-card kpi-ot" role="group" aria-labelledby="kpi-title-ot">
+      <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-ot" data-i18n="kpi.overtime">Overtime</span></div>
       <div class="kpi-val" id="kpi-val-ot">__TT_OVERTIME__</div>
       <div class="kpi-sub" data-i18n="kpi.overtime.sub">Approved by TTS Server</div>
     </div>
-    <div class="kpi-card kpi-meeting">
-      <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="kpi.meeting">Meetings (in Worked)</span></div>
+    <div class="kpi-card kpi-meeting" role="group" aria-labelledby="kpi-title-meeting">
+      <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-meeting" data-i18n="kpi.meeting">Meetings (in Worked)</span></div>
       <div class="kpi-val" id="kpi-val-meeting">__TT_MEETING__</div>
       <div class="kpi-sub" data-i18n="kpi.meeting.sub">Confirmed meetings (included in Worked)</div>
     </div>
-    <div class="kpi-card kpi-break">
-      <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="kpi.break">Break / Idle</span></div>
+    <div class="kpi-card kpi-break" role="group" aria-labelledby="kpi-title-break">
+      <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-break" data-i18n="kpi.break">Break / Idle</span></div>
       <div class="kpi-val" id="kpi-val-break">__TT_BREAK__</div>
       <div class="kpi-sub" data-i18n="kpi.break.sub">Server-calculated breaks &amp; gaps</div>
     </div>
@@ -881,7 +957,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 
   <!-- VIEW 1: SUMMARY DASHBOARD -->
-  <div id="view-summary">
+  <div id="view-summary" role="tabpanel" aria-labelledby="tab-summary-btn">
     <div class="card">
       <div class="card-title">
         <span><span data-i18n="card.comparison">Period Comparison</span> <span class="card-sub" id="cmp-range"></span></span>
@@ -956,7 +1032,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 
   <!-- VIEW 2: TIMELINE VIEW -->
-  <div id="view-timeline" style="display: none;">
+  <div id="view-timeline" style="display: none;" role="tabpanel" aria-labelledby="tab-timeline-btn">
     <div class="card">
       <div class="card-title">
         <span id="timeline-title">Interactive Activity Timeline</span>
@@ -978,36 +1054,57 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   </div>
 
   <!-- VIEW 3: OFFICIAL SERVER DASHBOARD -->
-  <div id="view-official" style="display: none;">
+  <div id="view-official" style="display: none;" role="tabpanel" aria-labelledby="tab-official-btn">
     <div class="card">
       <div class="card-title">
         <span data-i18n="official.title">Official TTS Server Dashboard</span>
         <button id="official-refresh-btn" class="btn btn-primary btn-sm" type="button" data-i18n="official.refresh">Refresh from Server</button>
       </div>
       <div id="official-source-label" class="card-sub" data-i18n="official.sub">Server-authoritative figures</div>
-      <div id="official-state" class="empty-note" data-i18n="official.loading">Loading official server data…</div>
+      <!-- No data-i18n here: JS owns this node. A static key would overwrite an
+           error message with "Loading…" on every language switch. -->
+      <div id="official-state" class="empty-note" role="status" aria-live="polite">Loading official server data…</div>
+      <!-- Skeleton: a placeholder layout while the Server round-trip is in
+           flight, so the tab never looks empty or broken on a slow link. -->
+      <div id="official-skeleton" class="no-print" style="display:none;" aria-hidden="true">
+        <div class="skeleton-kpis">
+          <div class="skeleton-card"><span class="skeleton skeleton-line sm"></span><span class="skeleton skeleton-line lg"></span><span class="skeleton skeleton-line sm"></span></div>
+          <div class="skeleton-card"><span class="skeleton skeleton-line sm"></span><span class="skeleton skeleton-line lg"></span><span class="skeleton skeleton-line sm"></span></div>
+          <div class="skeleton-card"><span class="skeleton skeleton-line sm"></span><span class="skeleton skeleton-line lg"></span><span class="skeleton skeleton-line sm"></span></div>
+          <div class="skeleton-card"><span class="skeleton skeleton-line sm"></span><span class="skeleton skeleton-line lg"></span><span class="skeleton skeleton-line sm"></span></div>
+        </div>
+        <div class="skeleton-card">
+          <span class="skeleton skeleton-line sm"></span>
+          <div class="skeleton-bars">
+            <span class="skeleton" style="height:38%"></span><span class="skeleton" style="height:72%"></span>
+            <span class="skeleton" style="height:54%"></span><span class="skeleton" style="height:88%"></span>
+            <span class="skeleton" style="height:46%"></span><span class="skeleton" style="height:66%"></span>
+            <span class="skeleton" style="height:30%"></span>
+          </div>
+        </div>
+      </div>
       <div id="official-pills" class="official-pills" style="display:none;"></div>
     </div>
 
-    <div id="official-content" style="display:none;">
+    <div id="official-content" style="display:none;" aria-busy="false">
       <div class="kpi-grid">
-        <div class="kpi-card kpi-worked">
-          <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="official.active">Active</span></div>
+        <div class="kpi-card kpi-worked" role="group" aria-labelledby="official-title-active">
+          <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-active" data-i18n="official.active">Active</span></div>
           <div class="kpi-val" id="official-active">-</div>
           <div class="kpi-sub" id="official-active-sub"></div>
         </div>
-        <div class="kpi-card kpi-idle">
-          <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="official.idle">Idle</span></div>
+        <div class="kpi-card kpi-idle" role="group" aria-labelledby="official-title-idle">
+          <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-idle" data-i18n="official.idle">Idle</span></div>
           <div class="kpi-val" id="official-idle">-</div>
           <div class="kpi-sub" id="official-idle-sub"></div>
         </div>
-        <div class="kpi-card kpi-shift">
-          <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="official.shift">Shift</span></div>
+        <div class="kpi-card kpi-shift" role="group" aria-labelledby="official-title-shift">
+          <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-shift" data-i18n="official.shift">Shift</span></div>
           <div class="kpi-val" id="official-shift">-</div>
           <div class="kpi-sub" id="official-shift-sub"></div>
         </div>
-        <div class="kpi-card kpi-overtime">
-          <div class="kpi-title"><span class="kpi-mark"></span><span data-i18n="official.overtime">Overtime</span></div>
+        <div class="kpi-card kpi-overtime" role="group" aria-labelledby="official-title-overtime">
+          <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-overtime" data-i18n="official.overtime">Overtime</span></div>
           <div class="kpi-val" id="official-overtime">-</div>
           <div class="kpi-sub" id="official-overtime-sub"></div>
         </div>
@@ -1067,6 +1164,8 @@ const I18N = {
     "app.subtitle": "Official TTS Server Dashboard (Authoritative)",
     "action.refresh": "Refresh",
     "action.refresh.title": "Refresh from the TTS Server",
+    "action.print": "Print",
+    "action.print.title": "Print or save this view as PDF (a quick snapshot — not the official Server export)",
     "action.syncing": "Syncing…",
     "action.undo": "Undo",
     "theme.light": "Light",
@@ -1231,6 +1330,8 @@ const I18N = {
     "app.subtitle": "لوحة خادم TTS الرسمي (معتمدة)",
     "action.refresh": "تحديث",
     "action.refresh.title": "تحديث البيانات من خادم TTS",
+    "action.print": "طباعة",
+    "action.print.title": "طباعة أو حفظ الصفحة كـ PDF (لقطة سريعة — مش بديل عن تصدير السيرفر الرسمي)",
     "action.syncing": "جارٍ التحديث…",
     "action.undo": "تراجع",
     "theme.light": "فاتح",
@@ -1691,7 +1792,12 @@ function switchView(viewName) {
   };
   Object.keys(views).forEach(key => {
     if (views[key]) views[key].style.display = (key === viewName) ? 'block' : 'none';
-    if (tabs[key]) tabs[key].classList.toggle('active', key === viewName);
+    if (tabs[key]) {
+      tabs[key].classList.toggle('active', key === viewName);
+      // Screen readers need the selected tab announced, not just colour.
+      tabs[key].setAttribute('aria-selected', key === viewName ? 'true' : 'false');
+      tabs[key].setAttribute('tabindex', key === viewName ? '0' : '-1');
+    }
   });
   // The official tab carries its own KPIs, so hide the summary blocks there to
   // avoid showing two different sets of "official" numbers at once.
@@ -2747,10 +2853,18 @@ function renderOfficial(json) {
   }
 }
 
+function showOfficialSkeleton(on) {
+  const skel = document.getElementById('official-skeleton');
+  const content = document.getElementById('official-content');
+  if (skel) skel.style.display = on ? 'block' : 'none';
+  if (content) content.setAttribute('aria-busy', on ? 'true' : 'false');
+}
+
 function showOfficialError(message) {
   const state = document.getElementById('official-state');
   const content = document.getElementById('official-content');
   OFFICIAL_ERROR = message;
+  showOfficialSkeleton(false);
   if (state) {
     state.style.display = 'block';
     state.textContent = t('official.failed', { msg: message });
@@ -2768,11 +2882,13 @@ async function fetchOfficialDashboardData(showLoading) {
   const content = document.getElementById('official-content');
   const refresh = document.getElementById('official-refresh-btn');
   if (showLoading && state) {
-    state.style.display = 'block';
-    state.textContent = t('official.loading');
+    state.style.display = 'none';
+    state.textContent = '';
   }
   // A background refresh (date change, auto-poll) keeps the current figures on
   // screen until the new ones arrive, so stepping through days does not flash.
+  // Only a cold open falls back to the skeleton.
+  if (showLoading) showOfficialSkeleton(true);
   if (showLoading && content) content.style.display = 'none';
   if (!showLoading && content) content.classList.add('is-refreshing');
   if (refresh) refresh.textContent = t('official.refreshing');
@@ -2837,6 +2953,7 @@ async function fetchOfficialDashboardData(showLoading) {
     }
 
     if (state) state.style.display = 'none';
+    showOfficialSkeleton(false);
     if (content) {
       content.classList.remove('is-refreshing');
       content.style.display = 'block';
@@ -2926,8 +3043,27 @@ function bindInlineHandlers() {
   if (refresh) refresh.addEventListener('click', () => fetchLiveDashboardData(true));
   const officialRefresh = document.getElementById('official-refresh-btn');
   if (officialRefresh) officialRefresh.addEventListener('click', () => fetchOfficialDashboardData(true));
+  // Print / Save as PDF: a quick printable snapshot of whatever view is open.
+  // Collapse-only sections are forced open by the @media print rules.
+  const printBtn = document.getElementById('print-btn');
+  if (printBtn) printBtn.addEventListener('click', () => window.print());
   document.querySelectorAll('[data-view]').forEach(btn => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
+    // A role="tab" list is expected to be arrow-navigable.
+    btn.addEventListener('keydown', ev => {
+      const order = ['summary', 'timeline', 'official'];
+      let idx = order.indexOf(btn.dataset.view);
+      if (idx < 0) return;
+      if (ev.key === 'ArrowRight' || ev.key === 'ArrowDown') idx = (idx + 1) % order.length;
+      else if (ev.key === 'ArrowLeft' || ev.key === 'ArrowUp') idx = (idx - 1 + order.length) % order.length;
+      else if (ev.key === 'Home') idx = 0;
+      else if (ev.key === 'End') idx = order.length - 1;
+      else return;
+      ev.preventDefault();
+      switchView(order[idx]);
+      const next = document.getElementById('tab-' + order[idx] + '-btn');
+      if (next) next.focus();
+    });
   });
   document.querySelectorAll('[data-period]').forEach(btn => {
     btn.addEventListener('click', () => setPeriod(btn.dataset.period));

@@ -972,3 +972,108 @@ def test_client_session_batch_response_without_results_is_invalid(monkeypatch: p
         tts_api.TrackerApiClient(_session()).upload_client_sessions([])
 
     assert caught.value.code == "invalid_response"
+
+
+# ---------------------------------------------------------------------------
+# A clock-out for an already-closed attendance is a success, not a failure
+# ---------------------------------------------------------------------------
+
+
+def _raise_http_error(monkeypatch: pytest.MonkeyPatch, code: str, status: int = 400) -> None:
+    def fake_urlopen(request: object, timeout: int) -> object:
+        raise tts_api.HTTPError(
+            "https://apiv2.bussma.com/api/Attendance/clock-out",
+            status,
+            "Bad Request",
+            {},  # type: ignore[arg-type]
+            io.BytesIO(json.dumps({"code": code, "detail": "no session"}).encode("utf-8")),
+        )
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+
+
+@pytest.mark.parametrize(
+    "code",
+    ["AlreadyClockedOut", "already_clocked_out", "attendance.already_clocked_out"],
+)
+def test_clock_out_remote_treats_an_already_closed_attendance_as_success(
+    monkeypatch: pytest.MonkeyPatch, code: str
+) -> None:
+    # The Server's no-contact rule may close the attendance first; reporting
+    # that as a failure would show a sync error for a clock-out that happened.
+    _raise_http_error(monkeypatch, code)
+
+    result = tts_api.TrackerApiClient(_session()).clock_out_remote(900)
+
+    assert result.success is True
+    assert result.attendance_id == "900"
+    assert result.clock_out_at_utc is None
+
+
+def test_clock_out_remote_treats_no_open_attendance_as_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Without an attendanceId the Server answers NoOpenAttendance instead.
+    _raise_http_error(monkeypatch, "NoOpenAttendance")
+
+    assert tts_api.TrackerApiClient(_session()).clock_out_remote(900).success is True
+
+
+def test_clock_out_remote_still_raises_for_real_failures(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _raise_http_error(monkeypatch, "EarlyReasonRequired", status=422)
+
+    with pytest.raises(tts_api.TrackerApiError) as excinfo:
+        tts_api.TrackerApiClient(_session()).clock_out_remote(900)
+
+    assert excinfo.value.code == "EarlyReasonRequired"
+
+
+def test_is_already_closed_error_matching() -> None:
+    assert tts_api.is_already_closed_error("AlreadyClockedOut") is True
+    assert tts_api.is_already_closed_error("NoOpenAttendance") is True
+    assert tts_api.is_already_closed_error("tracker.no_open_attendance") is True
+    assert tts_api.is_already_closed_error("EarlyReasonRequired") is False
+    assert tts_api.is_already_closed_error("") is False
+    assert tts_api.is_already_closed_error(None) is False
+
+
+def test_clock_out_reads_the_server_succeeded_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The Server answers with ``succeeded``; reading only ``success`` defaulted
+    # a ``succeeded: false`` answer to True and hid real failures.
+    captured = _capture(monkeypatch, {
+        "succeeded": True,
+        "status": "AlreadyClockedOut",
+        "attendanceId": 900,
+        "clockOutAtUtc": "2026-11-30T15:00:00Z",
+    })
+
+    result = tts_api.TrackerApiClient(_session()).clock_out_remote(900)
+
+    assert captured["request"] is not None
+    assert result.success is True
+    assert result.attendance_id == "900"
+    assert result.clock_out_at_utc == "2026-11-30T15:00:00.000Z"
+
+
+def test_clock_out_treats_no_open_attendance_200_as_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Without an attendanceId the Server answers 200 with succeeded=false and
+    # status=NoOpenAttendance: the same "nothing to close" outcome.
+    _capture(monkeypatch, {"succeeded": False, "status": "NoOpenAttendance"})
+
+    assert tts_api.TrackerApiClient(_session()).clock_out_remote(900).success is True
+
+
+def test_clock_out_does_not_swallow_a_real_200_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A 200 with succeeded=false for any other reason must stay a failure.
+    _capture(monkeypatch, {"succeeded": False, "status": "EarlyReasonRequired"})
+
+    result = tts_api.TrackerApiClient(_session()).clock_out_remote(900)
+
+    assert result.success is False
+    assert result.message == "EarlyReasonRequired"

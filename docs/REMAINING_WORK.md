@@ -1,8 +1,10 @@
 # الباقي من مراجعة الكود
 
 آخر تحديث: 2026-12-07 — الحالة دي هي المرجع الوحيد للشغل المتبقي في الكود.
-التقرير الكامل (كل الملاحظات + طلبات السيرفر تيم): `Bussma_EA/CODE_REVIEW_2026-12-06.md`.
-السجل الكامل للي اتعمل موجود في `timetracker/DECISIONS.md` (أقسام 31–33).
+التقرير الكامل (طلبات السيرفر تيم + اللي برّه الكود): `Bussma_EA/CODE_REVIEW_2026-12-06.md`.
+السجل الكامل للي اتعمل موجود في `timetracker/DECISIONS.md`.
+
+**آخر نتيجة مرجعية:** `python -m pytest tests -q` → **895 passed / 0 failed** (~50 ثانية).
 
 ---
 
@@ -10,6 +12,10 @@
 - **SEC-01 — Revoke توكن GitHub:** التوكن القديم اتشال من `scripts/upload_release.py`،
   بس لسه لازم تعمل Revoke/rotation في GitHub وتراجع سجل النشاط.
   أي تأخير هنا يقلّل من قيمة باقي الإصلاحات الأمنية.
+- **شهادة توقيع الـ installer:** الكود جاهز (`verify_authenticode` + `required_update_publisher`)،
+  الناقص شهادة code signing بس.
+- **مجلد `dist_build_1203c/`:** بقايا build قديم (44 ميجا) — امسحه من الـ Explorer.
+- **قرار FR-04.5:** تسجيل النشاط خارج الـ Clock-in كـ Uncounted ولا منع؟ (بيوقف بندين في الـ BRD).
 
 ---
 
@@ -28,10 +34,61 @@
 
 ---
 
+## اتقفل في جولة 2026-12-07 (§5 — Logic / UI / Performance)
+
+### §5.1 Logic
+- **سبب توقف التسجيل في التراَي:** `CapturePolicy.block_reason` بيرجّع سبب واحد بأولوية واضحة
+  (`no_session` → `tracking_off` → `project_blocked` → `offline`)، والتراَي بيعرضه في الـ tooltip
+  وفي صف `Recording:` جوه submenu الحالة، مع صف `Last sync:` (`erp_last_sync`).
+- **Flush فوري عند رجوع الاتصال:** `_on_signalr_hello` بينادي `_request_remote_flush()`،
+  فالـ Outbox بيتفضّى أول ما الـ hub يرجع بدل ما يستنى الإيقاع.
+- **منع تكرار طلب الأوفرتايم:** 3 حرّاس (`_overtime_flow_lock` · `_overtime_dialog_opening` ·
+  `_overtime_submit_in_progress`) — دبل كليك بقى بيقول "الطلب شغال" بدل ما يعمل طلبين.
+- **clock-out خسر السباق مش خطأ:** السيرفر بيقفل الجلسة بعد 5 دقايق من غير contact، والـ away guard
+  عندنا بيقفل بعد 5 دقايق idle — فممكن نتأخر عنه. `AlreadyClockedOut` و`NoOpenAttendance`
+  بقوا **نجاح** في `clock_out_remote` بدل `TrackerApiError`، فمفيش "sync failed" لساعة اتقفلت خلاص.
+  `DECISIONS.md` §59، والاختبارات في `tests/test_tts_api.py` (11).
+- **باگ `succeeded`:** الـ parser كان بيقرأ `success` بس، والسيرفر بيبعت **`succeeded`** — فـ
+  `succeeded: false` كان بيتقرأ `None` ويرجع `True` (نجاح كاذب صامت، أسوأ من الفشل الكاذب).
+  بقى يقرأ الاتنين ويمرّرهم على `_optional_bool`، والحقل الغايب يفضل `None` مش `True`. §59.
+- **الـ device claim:** الـ auto clock-out بتاع السيرفر بيشتغل بس على التوكن اللي فيه
+  `tracker_device_id`، والكلاينت ما كانش بيعمل refresh غير على 401 — وتوكن طويل العمر ممكن
+  ما يوصلش لـ 401 أبدًا. بقى فيه **refresh إجباري مرة واحدة لكل تنصيب**
+  (`_start_device_claim_refresh` + فلاج `device_claim_refreshed_v1` بيتحفظ بعد النجاح بس).
+  `DECISIONS.md` §60.
+- **المنطقة الزمنية غير الصالحة:** `_zone()` بترجّع `None` لأي id مش IANA (زي
+  `"Egypt Standard Time"`)، فكل نوافذ الشيفت بتتلغي والتسجيل بيقف — وده كان **صامت**. بقى
+  بيتسجل **مرة لكل id مختلف** مع الإصلاح المطلوب في الرسالة. `DECISIONS.md` §61،
+  واختبارين في `tests/test_tray_status_and_guards.py`.
+- **اختبارات:** `tests/test_tray_status_and_guards.py` (21 + 2).
+
+### §5.2 UI / UX
+- **باليتة واحدة للداشبورد والنوافذ:** `ui/theme.py` فيه light/dark/warm مطابقة لتوكنز الداشبورد،
+  و`UI` proxy بيقرأ الباليتة النشطة وقت فتح النافذة. `set_active_theme` بيتنادى من `TrayApp.__init__`
+  ومن حفظ الإعدادات. الـ light بيسيب widgets الويندوز الأصلية زي ما هي.
+  التفاصيل في `DECISIONS.md` §56، والاختبارات في `tests/test_ui_theme.py` (7).
+- **البانر:** بقى **قابل للسحب** (النافذة borderless، فالسحب بيتم يدويًا ومحدود بشاشة الجهاز)،
+  و**✕ / Escape بقى snooze 30 دقيقة** بدل إخفاء نهائي — `DECISIONS.md` §57.
+  اختبارات: `tests/test_banner_hide.py` (12) + `TestSnooze` في `tests/test_missing_clockin_state.py` (5).
+- **الداشبورد — طباعة:** `@media print` بيحوّل للباليتة الفاتحة، بيشيل كل الكنترولز، بيفتح الـ log،
+  وبيمنع تقسيم الكروت على صفحتين + زرار "طباعة/حفظ PDF" (`action.print`).
+- **الداشبورد — skeleton loader:** بدل الشاشة الفاضية وقت نداءات السيرفر التقيلة،
+  و`aria-busy` على المحتوى.
+- **Accessibility:** `aria-*` من 12 → **54**: `role="status"` + `aria-live` على شريط الحالة
+  والبanners وحالة الـ official، `role="group"` + `aria-labelledby` على كل KPI card،
+  و`role="tablist"`/`tab`/`tabpanel` مع `aria-selected` وتنقّل بالأسهم.
+
+### §5.3 Performance
+- **كاش `/api/data`:** TTL 15 ثانية + `?refresh=1` بيتخطاه، والفحص المزدوج جوه الـ fetch lock
+  بيمنع إن دفعة طلبات تعمل أكتر من نداء سيرفر واحد. زرار التحديث دايمًا بيكسب.
+- **`/api/official` بقى متوازي:** الـ 3 قراءات (day dashboard · timeline · 14-day trend) بقوا
+  على pool واحد، فوقت الفتح بقى **أطول قراءة** بدل مجموعهم — `DECISIONS.md` §58،
+  `tests/test_official_parallel.py` (2).
+
 ## اتقفل في جولة 2026-12-07 (P3)
 - **PERF-02:** اتصال SQLite واحد متخزّن لكل قاعدة بدل اتصال لكل عملية، والـ `sleep` بقى برّه الـ lock.
   **12.5ms → 0.01ms لكل عملية؛ الاختبارات 224 ثانية → 48؛ smoke test 108 → 7.6 ثانية.**
-  التفاصيل في `DECISIONS.md` §52، والاختبارات في `tests/test_database_connection.py` (9).
+  التفاصيل في `DECISIONS.md` §55، والاختبارات في `tests/test_database_connection.py` (9).
 - **QUAL-02:** 49 `except Exception: pass` بقوا بيسجلوا في اللوج (debug + traceback).
 - **نظافة:** 7 imports/متغيرات ميتة اتشالوا + 6 imports ميتة في `scripts/` → `pyflakes` صفر نتائج.
 - **git:** `test_output.txt` و`tests_out.txt` اتشالوا من الـ index واتضافوا لـ `.gitignore`.

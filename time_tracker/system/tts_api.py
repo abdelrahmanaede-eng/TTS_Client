@@ -751,12 +751,52 @@ class TrackerApiClient:
                     "departure must be 'break', 'leavingEarly' or 'movingProject'."
                 )
             body["departure"] = normalized
-        payload = self._authorized_request(
-            "POST",
-            "/api/Attendance/clock-out",
-            body,
-        )
-        return parse_clock_out_result(payload)
+        try:
+            payload = self._authorized_request(
+                "POST",
+                "/api/Attendance/clock-out",
+                body,
+            )
+        except TrackerApiError as exc:
+            # The Server may have closed this attendance *before* us: its
+            # no-contact rule closes a session after five minutes without a
+            # tracked request, and the Desktop's own away guard races it. "There
+            # is nothing open to close" is the outcome we asked for, so it is a
+            # success — reporting it as a failure would show the employee a sync
+            # error for a clock-out that already happened.
+            if is_already_closed_error(exc.code):
+                logger.info(
+                    "Attendance %s was already closed by the Server (%s); nothing to do.",
+                    attendance_id,
+                    exc.code,
+                )
+                return TrackerClockOutResult(
+                    success=True,
+                    attendance_id=str(attendance_id),
+                    clock_out_at_utc=None,
+                    message=exc.message or exc.code,
+                )
+            raise
+        result = parse_clock_out_result(payload)
+        if not result.success:
+            # Same race, reported as a 200 with ``succeeded: false`` and a
+            # ``status`` instead of an HTTP error. Without attendanceId the
+            # Server answers ``NoOpenAttendance``; with it, ``AlreadyClockedOut``
+            # already arrives as ``succeeded: true``.
+            status = _optional_string(payload.get("status")) if isinstance(payload, dict) else None
+            if is_already_closed_error(status):
+                logger.info(
+                    "Attendance %s has no open session (%s); nothing to do.",
+                    attendance_id,
+                    status,
+                )
+                return TrackerClockOutResult(
+                    success=True,
+                    attendance_id=result.attendance_id or str(attendance_id),
+                    clock_out_at_utc=result.clock_out_at_utc,
+                    message=status,
+                )
+        return result
 
     def get_tracker_timeline(self, work_date: date) -> TrackerDayTimeline:
         if not isinstance(work_date, date) or isinstance(work_date, datetime):
@@ -1384,14 +1424,42 @@ def parse_clock_in_result(payload: Any) -> TrackerClockInResult:
     )
 
 
+#: Server codes that mean "this attendance is already closed / there is no open
+#: attendance". The Server returns ``AlreadyClockedOut`` when a repeated
+#: clock-out carries an ``attendanceId`` and ``NoOpenAttendance`` when it does
+#: not — both describe the state we were trying to reach.
+_ALREADY_CLOSED_CODES = frozenset({"alreadyclockedout", "noopenattendance"})
+
+
+def is_already_closed_error(code: str | None) -> bool:
+    """True when a clock-out failed only because there was nothing to close.
+
+    Matched on a suffix of the alphanumeric-normalised code, so
+    ``AlreadyClockedOut``, ``already_clocked_out`` and
+    ``attendance.already_clocked_out`` are all recognised.
+    """
+    normalized = "".join(ch for ch in str(code or "").lower() if ch.isalnum())
+    if not normalized:
+        return False
+    return any(normalized.endswith(token) for token in _ALREADY_CLOSED_CODES)
+
+
 def parse_clock_out_result(payload: Any) -> TrackerClockOutResult:
     data = _require_object(payload, "Remote clock-out response")
-    explicit_success = _optional_bool(data.get("success"))
+    # The Server answers with ``succeeded``; older/other payloads use
+    # ``success``. Reading only one of them silently defaulted a
+    # ``succeeded: false`` answer to "success", which hid real failures.
+    raw_success = data.get("success")
+    if raw_success is None:
+        raw_success = data.get("succeeded")
+    explicit_success = _optional_bool(raw_success)
     return TrackerClockOutResult(
         success=True if explicit_success is None else explicit_success,
         attendance_id=_optional_id(data.get("attendanceId", data.get("id"))),
         clock_out_at_utc=_optional_utc(data.get("clockOutAtUtc"), "clockOutAtUtc"),
-        message=_optional_string(data.get("message") or data.get("detail")),
+        message=_optional_string(
+            data.get("message") or data.get("detail") or data.get("status")
+        ),
     )
 
 

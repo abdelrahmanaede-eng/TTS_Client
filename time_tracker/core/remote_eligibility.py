@@ -20,9 +20,12 @@ reinterpretation.
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta, timezone
 from typing import Iterable, Sequence
+
+logger = logging.getLogger(__name__)
 
 SHIFT_REASON = "shift"
 ATTENDANCE_REASON = "attendance"
@@ -145,6 +148,25 @@ class CapturePolicy:
             and self.remote_session_active
             and self.server_reachable
         )
+
+    @property
+    def block_reason(self) -> str | None:
+        """The single reason recording is off, or ``None`` when it may record.
+
+        The four conditions above are checked in the order the employee can act
+        on them: open a session, ask for tracking to be enabled, pick another
+        project, then wait for the connection. One reason, not a list — a tray
+        tooltip that lists four possibilities tells nobody anything.
+        """
+        if self.capture_allowed:
+            return None
+        if not self.remote_session_active:
+            return "no_session"
+        if not self.tracking_enabled:
+            return "tracking_off"
+        if not self.tracker_allowed:
+            return "project_blocked"
+        return "offline"
 
 
 def evaluate_capture_policy(
@@ -278,8 +300,22 @@ _WEEKDAY_INDEX = {
 }
 
 
+#: Last unusable zone id that was logged, so a bad value is reported once
+#: instead of on every eligibility tick.
+_logged_bad_zone: str | None = None
+
+
 def _zone(time_zone_id: object):
-    """Return a tzinfo for a Server time-zone id, or ``None`` when unusable."""
+    """Return a tzinfo for a Server time-zone id, or ``None`` when unusable.
+
+    The Server passes the project's stored zone text through unchanged, so a
+    Windows id (``"Egypt Standard Time"``) reaches us verbatim. ``zoneinfo``
+    only understands IANA ids, and an unusable zone makes every shift window
+    uncomputable — which stops capture. That used to happen silently, so the
+    employee saw "not recording" with no cause anywhere; the value is logged
+    once per distinct id instead.
+    """
+    global _logged_bad_zone
     name = str(time_zone_id or "").strip()
     if not name:
         return None
@@ -288,6 +324,14 @@ def _zone(time_zone_id: object):
 
         return ZoneInfo(name)
     except Exception:
+        if name != _logged_bad_zone:
+            _logged_bad_zone = name
+            logger.warning(
+                "Server sent an unusable time zone %r (expected an IANA id such as "
+                "'Africa/Cairo'). Shift windows cannot be evaluated, so capture "
+                "stays off until the project's zone is corrected.",
+                name,
+            )
         return None
 
 

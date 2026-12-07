@@ -29,7 +29,7 @@ Bussma_EA/                      <- workspace root
     ├── assets/                <- icons, official logo, egypt_holidays.json
     ├── docs/                  <- DECISIONS.md, USER_GUIDE.md, test_checklist.md
     ├── scripts/               <- aggregate_reports.py and development/release tools
-    ├── tests/                 <- test files / 845 tests (pytest, fully offline)
+    ├── tests/                 <- test files / 895 tests (pytest, fully offline)
     ├── dist/                  <- built artifacts: TimeTracker\ app folder,
     │                             TimeTracker_Setup.exe, version.json
     ├── build_installer.bat    <- real build script (PyInstaller + Inno Setup 6)
@@ -74,7 +74,7 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 ### Current status
 - Version **1.5.4**.
 - The Desktop scope now follows the reduced TTS Server-controlled client described above.
-- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**831 passed**), `python scripts/smoke_test.py` (**18/18 checks passed**) and `python scripts/benchmark.py` (see *Measurements* below).
+- Verified after the scope reduction: `python -m compileall -q time_tracker tests scripts`, `python -m pytest tests -q` (**895 passed**), `python scripts/smoke_test.py` (**18/18 checks passed**) and `python scripts/benchmark.py` (see *Measurements* below).
 - The installer has not been rebuilt, and the tests do not validate against a live/deployed TTS Server.
 - Previously published test counts and installer artifacts describe earlier revisions only; they do not verify the current source.
 
@@ -379,7 +379,37 @@ The `What's changed` sections below are **historical release notes**: their test
 - **Smaller fixes.** The outbox drain interval is 60 s; `clock_out_remote()` no longer claims
   `departure: "leavingEarly"` for an overtime punch (the Server never scores overtime
   sessions as early, and the field is now an explicit parameter); the archived-project
-  message names the project; tests: 845 pass.
+  message names the project; tests: 895 pass.
+- **One palette for the dashboard and the windows (2026-12-07).** `ui/theme.py` mirrors the
+  dashboard's light/dark/warm tokens; `UI` reads the active palette when a dialog opens, so
+  choosing "dark" no longer leaves white Tkinter windows behind. The light theme keeps the
+  native platform widgets untouched. `tests/test_ui_theme.py`.
+- **The tray says why recording stopped.** `CapturePolicy.block_reason` names one cause
+  (`no_session` / `tracking_off` / `project_blocked` / `offline`); the tooltip and the status
+  submenu show it next to `Last sync:`. Reconnecting the hub now flushes the outbox
+  immediately, and a double-click on "start overtime" can no longer open two requests.
+  `tests/test_tray_status_and_guards.py`.
+- **The Missing Clock-in banner can be dragged, and ✕ snoozes it for 30 minutes** instead of
+  hiding it for the rest of the shift; the prompt returns on the next poll after the window
+  passes. `tests/test_banner_hide.py`, `TestSnooze` in `tests/test_missing_clockin_state.py`.
+- **A clock-out that loses the race is not an error.** The Server's no-contact rule and the
+  Desktop's away guard both close a session after five minutes; `AlreadyClockedOut` and
+  `NoOpenAttendance` now count as success instead of surfacing "sync failed" for a clock-out
+  that already happened. The same pass found that `parse_clock_out_result` read `success` while
+  the Server sends **`succeeded`**, so `succeeded: false` parsed as `None` and defaulted to
+  `True` — a silent false-success. `tests/test_tts_api.py` (11 clock-out tests).
+- **The token carries the device claim from the first launch after upgrade.** The Server's
+  no-contact auto clock-out only applies to tokens holding `tracker_device_id`, and the client
+  only refreshes after a 401 — which a long-lived token may never produce. One forced refresh
+  per install, gated on the `device_claim_refreshed_v1` flag and persisted only on success.
+- **An unusable project time zone is no longer silent.** `_zone()` returns `None` for anything
+  `zoneinfo` cannot resolve (a Windows id such as `"Egypt Standard Time"` arrives verbatim), and
+  every shift window then becomes uncomputable — capture stops with no cause in the log. It is
+  now logged once per distinct bad id, naming the fix. `docs/DECISIONS.md` §60–§61.
+- **Dashboard:** print / save-as-PDF with a print stylesheet, a skeleton loader while the
+  Server calls are in flight, and `aria-*` coverage from 12 to 54 (live status bar, KPI groups,
+  a real tablist). The Official tab's three Server reads now run concurrently, so it opens
+  after the slowest one instead of their sum.
 
 ## What's changed in 1.4.8
 

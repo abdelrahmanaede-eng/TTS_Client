@@ -33,6 +33,7 @@ import webbrowser
 from html import escape as html_escape
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 from typing import TYPE_CHECKING
@@ -644,6 +645,47 @@ def generate_dashboard_html(
     return html
 
 
+def _fetch_official_sources(
+    api_client: Any,
+    target_date: date,
+) -> tuple[Any, Any, list[dict[str, Any]]]:
+    """Run the Official tab's three Server reads concurrently.
+
+    The day dashboard, the day timeline and the 14-day trend share no state, so
+    waiting for them one after the other only added their latencies together:
+    with a single Server call in the tens of seconds, the tab used to open after
+    the *sum* of three round-trips. Running them side by side makes the wait the
+    slowest one instead.
+
+    This adds no new concurrency to the client: the page already asks for
+    ``/api/official``, ``/api/data`` and ``/api/ping`` at the same time, and the
+    server is a ``ThreadingTCPServer``, so the same client object is already used
+    from several request threads.
+
+    The trend call is best-effort and swallows its own errors; an exception from
+    either mandatory call propagates unchanged.
+    """
+    with ThreadPoolExecutor(
+        max_workers=3, thread_name_prefix="dash-official"
+    ) as pool:
+        # Lambdas, not bound methods: the attribute lookup has to happen inside
+        # the worker so a client that lacks one of the three reads fails at
+        # ``result()`` — in the priority order below — instead of at submit
+        # time, where it would mask the real Server error.
+        dashboard_future = pool.submit(
+            lambda: api_client.get_tracker_employee_dashboard(target_date, target_date)
+        )
+        timeline_future = pool.submit(
+            lambda: api_client.get_tracker_timeline(target_date)
+        )
+        trend_future = pool.submit(_official_daily_trend, api_client, target_date)
+        # The day dashboard is the one the tab cannot render without, so its
+        # failure is the one reported when several calls fail at once.
+        dashboard = dashboard_future.result()
+        timeline = timeline_future.result()
+        return dashboard, timeline, trend_future.result()
+
+
 class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         # SEC-07: never write the bearer token to the dashboard access log.
@@ -753,9 +795,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(body)
                     return
 
-                dashboard = api_client.get_tracker_employee_dashboard(target_d, target_d)
-                timeline = api_client.get_tracker_timeline(target_d)
-                trend = _official_daily_trend(api_client, target_d)
+                dashboard, timeline, trend = _fetch_official_sources(api_client, target_d)
                 # Build timeline_window from the day's shift data when available.
                 _win = _timeline_window_from_segments(timeline.segments, target_d)
                 _status_blocks, _app_blocks = _build_blocks_from_timeline(

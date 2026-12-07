@@ -1950,7 +1950,7 @@ sync, and the UI. One title read stopped the application.
 - `tests/test_foreground_title_safety.py` (5) pins the own-process guard, the
   timeout budget and the cached label. Full suite: **836 passed**.
 
-## 52. One SQLite connection per database (PERF-02, 2026-12-07)
+## 55. One SQLite connection per database (PERF-02, 2026-12-07)
 
 ### Problem
 
@@ -1999,3 +1999,251 @@ The whole test suite spent 224 s in that path.
 - The tray closes the database in `_finish_quit` so the WAL is checkpointed on exit.
 - Any future code that deletes the database file must close it first; the failure
   mode is loud (`PermissionError`), not silent.
+
+---
+
+## 56. One palette for the dashboard and the native windows (2026-12-07)
+
+### Problem
+
+Settings offered three dashboard palettes (light / dark / warm), but every
+Tkinter window hard-coded its own colours — `#eef2f7` for the Settings body,
+`#0f2b48` for each header band, `#ffffff` for cards. Choosing "dark" gave a dark
+dashboard and bright white dialogs, which reads as a bug rather than a theme.
+
+### Decision
+
+1. **`ui/theme.py` is the single source of truth.** `PALETTES` mirrors the CSS
+   tokens in `dashboard_template.py`; the two files must change together.
+2. **`UI` is a proxy, not a constant.** Dialogs read `UI.card`, `UI.navy`, … at
+   build time, so a window always paints with the palette that is active when it
+   opens. `set_active_theme()` is called from `TrayApp.__init__` and again when
+   Settings is saved — no restart, no stale palette captured at import.
+3. **`fit_dialog()` is the one hook.** Every dialog already calls it before it
+   draws, so it is where `apply_ttk_theme()` runs; no dialog had to be edited to
+   opt in.
+4. **The light theme keeps the native widgets.** `apply_ttk_theme()` returns
+   immediately on light, so the Windows look is unchanged for the default user.
+   Only dark and warm switch ttk to `clam`, because the native theme ignores
+   background colours and would leave white entries on a dark dialog.
+5. **Navy stays the header in every palette.** It is the brand band, not a
+   surface; only its exact shade follows the theme (`#0f2b48` light,
+   `#1b222c` dark, `#4a3728` warm).
+
+### Consequences
+
+- `ui/dialogs.py` no longer contains a single light-only background literal; the
+  remaining hex values are saturated semantic colours (red/amber/green) that read
+  correctly on all three backgrounds.
+- A palette change applies to the next window that opens. Windows already on
+  screen keep their colours — repainting a live Tk widget tree per theme is not
+  worth the failure modes.
+- `tests/test_ui_theme.py` pins the token set, the fallback behaviour and the
+  light-theme no-op.
+
+---
+
+## 57. Closing the Missing Clock-in banner snoozes it for 30 minutes (2026-12-07)
+
+### Problem
+
+The ✕ button called `set_dismissed(shift_id)`, which hid the prompt for the
+**rest of the shift**. One click during a long meeting, or a misclick, silenced
+the only reminder that the employee is working without a Clock-in — the exact
+situation the banner exists for.
+
+### Decision
+
+1. **✕ and Escape snooze, they do not dismiss.** `DismissRecord` gained
+   `snooze_until_utc`; `set_dismissed(shift_id, snooze_minutes=30)` records an
+   expiry. `snooze_minutes=None` still means "end of shift" and remains
+   available for callers that really mean it.
+2. **Expiry is evaluated, not scheduled.** `_dismissal_active()` drops an expired
+   record on the next `evaluate()`, so the prompt returns on the next poll with
+   no timer to keep in sync and no risk of a stray `after` callback firing after
+   a shift ended.
+3. **An unreadable timestamp keeps the banner hidden.** A corrupt record must not
+   resurrect a topmost window; the record is trusted until it can be read.
+4. **The hint text says what will happen** ("Closing this reminds you again in
+   30 minutes") instead of describing a permanent close.
+
+### Consequences
+
+- `SNOOZE_MINUTES` lives in `ui/banner.py`; the tray passes it, so the value is
+  one edit if the product wants a different window.
+- The dismissal file may now carry `snoozeUntilUtc`; older files without it load
+  as permanent dismissals, so no migration is needed.
+- `tests/test_missing_clockin_state.py::TestSnooze` covers the window, the
+  expiry, the unreadable value and the on-disk shape.
+
+---
+
+## 58. The Official tab fetches its three Server reads concurrently (2026-12-07)
+
+### Problem
+
+`/api/official` made three Server calls one after another: the day dashboard, the
+day timeline, and a 14-day trend aggregate. They share no state, but the page
+waited for the sum of their latencies — with a single Server call measured in the
+tens of seconds, that is the whole tab's load time.
+
+### Decision
+
+1. **`_fetch_official_sources()` runs all three on a 3-worker pool.** The wait
+   becomes the slowest read instead of the total.
+2. **This adds no new concurrency class.** The page already asks for
+   `/api/official`, `/api/data` and `/api/ping` simultaneously, and the server is
+   a `ThreadingTCPServer`, so the same client object is already used from several
+   request threads.
+3. **The mandatory read reports first.** The futures are submitted through
+   lambdas (so a client missing one method fails at `result()`, not at submit
+   time) and resolved dashboard-first, so a 401/503 from the day dashboard is
+   what the employee sees rather than a secondary `AttributeError`.
+4. **The trend stays best-effort.** It already swallows its own errors and
+   returns `[]`, so a trend failure still renders the tab.
+
+### Consequences
+
+- Tab latency: sum → max of the three reads (measured 3 × 150 ms → ~150 ms with a
+  fake client in `tests/test_official_parallel.py`).
+- `/api/data` keeps its 15 s TTL cache with a `refresh=1` bypass, double-checked
+  inside the fetch lock, so a burst of requests collapses into one Server call
+  and the Refresh button always wins over the cache.
+
+---
+
+## 59. A clock-out for an already-closed attendance is a success (2026-12-07)
+
+### Problem
+
+The Server closes a remote session on its own after five minutes without a
+tracked request (`closeReason = autoClockOut`), and the Desktop's away guard
+closes one after five minutes idle. The two rules race by design, so the
+Desktop can send `clock-out` for an attendance the Server has already closed.
+
+`clock_out_remote()` sent the request and let any non-2xx become a
+`TrackerApiError`, so the loser of that race showed the employee
+"sync failed" — for a clock-out that had already happened.
+
+### Decision
+
+1. **`AlreadyClockedOut` and `NoOpenAttendance` are successes.** The Server
+   returns the first when the repeated clock-out carries an `attendanceId` and
+   the second when it does not; both mean "there is no open session", which is
+   the state the call was trying to reach.
+2. **Match on the code, not the HTTP status.** `is_already_closed_error()`
+   normalises the code to lowercase alphanumerics and compares suffixes, so
+   `AlreadyClockedOut`, `already_clocked_out` and
+   `attendance.already_clocked_out` all match. The status code is only logged.
+3. **Return a real result, not a silent no-op.** The caller gets
+   `TrackerClockOutResult(success=True, attendance_id=…)` with
+   `clock_out_at_utc=None` (the Server did not tell us when it closed it), so
+   both call sites — the away guard and the overtime stop — continue into their
+   normal success path: mark the close as ours, drain the outbox, refresh state.
+4. **Every other error still raises.** `EarlyReasonRequired`, `network_error`
+   and anything unrecognised behave exactly as before.
+
+### The `succeeded` field (found while writing the Server reply)
+
+`parse_clock_out_result()` read `data["success"]` only. The Server's clock-out
+body uses **`succeeded`**, so `succeeded: false` parsed as `None`, and
+`None` defaulted to `True` — a 200 that reported a failure was recorded as a
+success. A silent false-success is worse than the false-failure this decision
+was written to fix, because it marks the session closed locally while the
+Server still has it open.
+
+The parser now reads `success`, falls back to `succeeded`, and passes the
+result through `_optional_bool()` so a missing or non-boolean field stays
+`None` instead of becoming `True`. The `status` / `message` / `detail` text is
+kept as the result message, which is what `is_already_closed_error()` inspects
+on the 200 path.
+
+### Consequences
+
+- A lost race is now invisible to the employee instead of looking like a sync
+  failure.
+- `clock_out_at_utc` is `None` on this path; nothing reads it today, and the
+  next `/state` poll fills in the authoritative time.
+- A 200 whose `succeeded` is `false` is only a success when its `status`
+  names one of the two already-closed codes. Any other 200 failure keeps
+  `success=False` and surfaces to the caller.
+- `tests/test_tts_api.py` covers both codes, three spellings, a real failure
+  that must still raise, the `succeeded`-field read, the 200-with-status path,
+  and a genuine 200 failure that must **not** be swallowed.
+
+---
+
+## 60. The first run after upgrade forces one token refresh for the device claim (2026-12-07)
+
+### Problem
+
+The Server's no-contact auto clock-out only applies to sessions whose access
+token carries the `tracker_device_id` claim. A token issued before that rule
+has no claim, so the Server's five-minute sweep never touches it — the session
+stays open forever after the employee's machine dies.
+
+`TrackerApiClient` refreshes on a 401. A long-lived token can go months without
+one, so "the claim arrives with the next refresh" was not a schedule, it was a
+hope.
+
+### Decision
+
+1. **One forced refresh per install.** `_start_device_claim_refresh()` runs
+   from `run()` before the eligibility watch, checks the
+   `device_claim_refreshed_v1` setting, and — if unset — spawns a daemon thread
+   that calls `client.refresh_access_token(force=True)`.
+2. **The flag is persisted only on success.** A failed refresh leaves the flag
+   unset, so the next launch retries. That is deliberate: a transient network
+   failure at boot would otherwise permanently strand the install without the
+   claim.
+3. **`TrackerReauthenticationRequired` is terminal, not retried.** The refresh
+   token itself is gone; retrying cannot help, so the warning says the claim
+   stays absent and the employee has to sign in again.
+4. **Everything else is best-effort.** A network error logs a warning and
+   returns — the state is exactly what it already was, so there is nothing to
+   degrade.
+5. **It runs off the UI thread.** `pystray`'s event loop must not block on a
+   token endpoint, and `run()` is already the serial start-up sequence.
+
+### Consequences
+
+- A freshly upgraded install starts sending a claim-carrying token within a
+  second of launch, which is what makes the Server's auto clock-out apply to it.
+- The token endpoint is hit once per install, not once per launch — it is rate
+  limited per company.
+- If the flag write fails the refresh simply repeats next launch; the extra call
+  is cheap and idempotent.
+
+---
+
+## 61. An unusable time zone is logged once, with what to do about it (2026-12-07)
+
+### Problem
+
+`_zone()` returns `None` for any `timeZoneId` `zoneinfo` cannot resolve. The
+Server passes the project's stored zone text through unchanged, so a Windows id
+(`"Egypt Standard Time"`) arrives verbatim and fails. Every shift window then
+becomes uncomputable, `CapturePolicy.capture_allowed` stays `False`, and the
+employee sees "not recording" with no cause anywhere in the logs.
+
+### Decision
+
+1. **Log it — once per distinct bad id.** A module-level `_logged_bad_zone`
+   remembers the last value that failed, so a 60-second poll does not write the
+   same warning 1,440 times a day. A *different* bad id logs again, because that
+   is new information (a second project with the same defect).
+2. **The message names the fix.** It says an IANA id such as `Africa/Cairo` was
+   expected, that shift windows cannot be evaluated, and that capture stays off
+   until the project's zone is corrected. Whoever reads the log should not have
+   to reverse-engineer why tracking stopped.
+3. **The behaviour does not change.** `_zone()` still returns `None`, and
+   capture still fails closed. This decision is about observability only —
+   guessing a zone from a Windows id would silently mis-window an employee's
+   shift, which is worse than not capturing.
+
+### Consequences
+
+- Support gets one actionable line instead of silence, and the log stays
+  readable.
+- The value is not sent back to the Server; correcting the project's zone is a
+  Server-side data fix, which is where it belongs.
