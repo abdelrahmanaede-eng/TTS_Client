@@ -129,15 +129,30 @@ def _official_daily_trend(
     api_client: Any,
     target_date: date,
     days: int = 14,
+    *,
+    today: date | None = None,
 ) -> list[dict[str, Any]]:
-    """Return the Server's per-day active/idle series ending at ``target_date``.
+    """Return the Server's per-day active/idle series for the strip.
 
     The Official tab asks the employee dashboard for a single day so its KPI
     cards stay day-scoped (the endpoint aggregates ``kpis`` over the requested
     range). This second, best-effort call supplies the chart series. Any failure
     yields an empty list so the tab still renders its single-day figures.
+
+    The window is *not* "``days`` ending at the selected day". Selecting an
+    earlier day used to rebuild the strip around that day, so every day after it
+    vanished and the only way forward was the date controls — the summary strip
+    has always stayed anchored to today, and the two now agree: six days after
+    the selection, clamped to today, the selection always inside.
     """
-    start = target_date - timedelta(days=max(1, days) - 1)
+    span = max(1, days)
+    today_d = today or target_date
+    end = min(target_date + timedelta(days=6), today_d)
+    start = end - timedelta(days=span - 1)
+    if target_date < start or target_date > end:
+        # The selection is older than the clamped window: slide back to it.
+        start = target_date - timedelta(days=6)
+        end = start + timedelta(days=span - 1)
 
     def _num(value: object) -> float:
         try:
@@ -146,7 +161,7 @@ def _official_daily_trend(
             return 0.0
 
     try:
-        dashboard = api_client.get_tracker_employee_dashboard(start, target_date)
+        dashboard = api_client.get_tracker_employee_dashboard(start, end)
     except Exception as exc:  # noqa: BLE001 - the chart is optional
         logger.debug("Official daily trend unavailable: %s", exc)
         return []
@@ -648,6 +663,8 @@ def generate_dashboard_html(
 def _fetch_official_sources(
     api_client: Any,
     target_date: date,
+    *,
+    today: date | None = None,
 ) -> tuple[Any, Any, list[dict[str, Any]]]:
     """Run the Official tab's three Server reads concurrently.
 
@@ -678,7 +695,7 @@ def _fetch_official_sources(
         timeline_future = pool.submit(
             lambda: api_client.get_tracker_timeline(target_date)
         )
-        trend_future = pool.submit(_official_daily_trend, api_client, target_date)
+        trend_future = pool.submit(_official_daily_trend, api_client, target_date, today=today)
         # The day dashboard is the one the tab cannot render without, so its
         # failure is the one reported when several calls fail at once.
         dashboard = dashboard_future.result()
@@ -795,7 +812,9 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(body)
                     return
 
-                dashboard, timeline, trend = _fetch_official_sources(api_client, target_d)
+                dashboard, timeline, trend = _fetch_official_sources(
+                    api_client, target_d, today=srv.dashboard_service.today()
+                )
                 # Build timeline_window from the day's shift data when available.
                 _win = _timeline_window_from_segments(timeline.segments, target_d)
                 _status_blocks, _app_blocks = _build_blocks_from_timeline(
