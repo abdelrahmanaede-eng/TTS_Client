@@ -442,7 +442,10 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .official-bars { height: 150px; }
   .official-bars.is-empty-state { display: block; height: auto; min-height: 0; }
   #official-content.is-refreshing { opacity: 0.5; transition: opacity 0.15s ease; }
-  .official-col { cursor: default; }
+  /* The Official strip is a day picker, like the summary trend — so it reads
+     as clickable instead of looking like a static chart. */
+  .official-col { cursor: pointer; }
+  .official-col:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .bar-idle {
     width: 100%; max-width: 44px;
     flex: none;
@@ -2803,6 +2806,12 @@ function renderOfficialTrend(rows) {
     col.className = 'history-col official-col'
       + (isSelected ? ' active-day' : '')
       + (total <= 0 ? ' is-empty' : '');
+    // The Server's strip is a day picker too: clicking a column opens that day
+    // (selectDay refetches the Official payload, since this tab is scoped to
+    // ACTIVE_DATE). Without this the Official tab looked read-only.
+    col.setAttribute('role', 'button');
+    col.setAttribute('tabindex', '0');
+    col.title = t('tip.clickDay', { date: fmtDateLong(row.date) });
 
     const track = document.createElement('div');
     track.className = 'bar-track';
@@ -2839,6 +2848,12 @@ function renderOfficialTrend(rows) {
       );
     });
     col.addEventListener('mouseleave', hideTooltip);
+
+    const open = () => selectDay(row.date);
+    col.addEventListener('click', open);
+    col.addEventListener('keydown', ev => {
+      if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
+    });
     container.appendChild(col);
   });
 }

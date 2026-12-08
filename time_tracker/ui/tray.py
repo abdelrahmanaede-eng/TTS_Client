@@ -755,6 +755,17 @@ class TrayApp:
         # split by tab nor labelled with one — an older Server must never receive
         # a payload it cannot explain.
         include_context = bool(getattr(settings, "activity_context_enabled", False))
+        if include_context != self._remote_collector.include_context or getattr(self, "_context_flag_logged", None) is None:
+            # Logged once on the first settings push and on every change, so the
+            # reason a browser tab title is missing from the dashboard is visible
+            # in the log without spamming it.
+            logger.info(
+                "Activity context (browser tab label): %s — Server %s "
+                "activityContextEnabled.",
+                "enabled" if include_context else "disabled",
+                "advertises" if include_context else "does not advertise",
+            )
+        self._context_flag_logged = include_context
         self._remote_collector.include_context = include_context
         # The Server owns the presence ceiling; 0 means "not configured" and
         # falls back to the 3-minute default (the local switch turns it off).

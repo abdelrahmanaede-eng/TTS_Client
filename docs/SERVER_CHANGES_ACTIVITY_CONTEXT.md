@@ -61,7 +61,7 @@ existing DTO:
 
 | Field | Type | When present | Meaning |
 |---|---|---|---|
-| `context` | `string` (≤ 80 chars) | only when the surface has a label | Short human label of what was on screen inside that application. |
+| `context` | `string` (≤ 80 chars) | only when the surface has a label | Short human label of what was on screen inside that application — the site name for a browser tab (`YouTube`), the provider for a meeting (`Google Meet`). |
 | `isMeeting` | `bool` | always together with `context` | `true` when that label is a live meeting. |
 | `meetingProvider` | `string` (≤ 40 chars) | only when `isMeeting == true` | `Google Meet`, `Zoom`, `Microsoft Teams`, `Webex`, `Jitsi Meet`, `GoTo Meeting`, `Tencent Meeting`. |
 
@@ -115,11 +115,14 @@ existing DTO:
   `excel.exe` or `code.exe` looks exactly like today's payload.
 - `isMeeting` is only sent together with `context`.
 - `meetingProvider` is only sent when `isMeeting` is `true`.
-- `context` is the **provider name** for a meeting, the **page title** for a
-  browser tab, and empty for every other application. A native application's
-  window title is never sent.
-- `context` is already truncated to 80 characters by the Desktop and stripped of
-  browser suffixes (` - Google Chrome`) and unread counters (`(3) Inbox`).
+- `context` is the **provider name** for a meeting, the **site label** for a
+  browser tab (`YouTube`, `Jira`, `Stack Overflow` — the name the site appends to
+  its own page title), and empty for every other application. A native
+  application's window title is never sent.
+- `context` is a **label, not a page title**: the Desktop caps it at 24
+  characters / 3 words, strips browser suffixes (` - Google Chrome`) and unread
+  counters (`(3) Inbox`), and never sends the rest of the title. The 80-character
+  column is a Server-side ceiling, not the expected size.
 
 ---
 
@@ -212,7 +215,7 @@ The Desktop's public promise, unchanged:
 - no keystrokes, no clipboard, no screenshots, no file names;
 - no URLs, no page bodies, no email subjects;
 - no window titles for native applications;
-- `context` only for browsers (page title, ≤ 80 chars) and for detected
+- `context` only for browsers (site label, ≤ 24 chars) and for detected
   meetings (provider name);
 - no context at all when the employee turns off **Show browser tab** in
   Settings, or when `appTracking` is `false` on the Server.

@@ -49,6 +49,18 @@ BROWSER_EXECUTABLES = frozenset(
 #: whole page (and often the whole email subject) ends up.
 MAX_CONTEXT_CHARS = 80
 
+#: Longest label we actually store for a browser surface. :data:`MAX_CONTEXT_CHARS`
+#: is the Server's column limit; this is the product limit. A page title is not a
+#: label — ``chrome.exe · YouTube`` reads at a glance, ``chrome.exe · How to fix
+#: the build - YouTube`` does not, and it also splits one site into dozens of
+#: Segments a day.
+MAX_LABEL_CHARS = 24
+MAX_LABEL_WORDS = 3
+
+#: Separators sites use between the page and their own name: ``Title - YouTube``,
+#: ``Title | Jira``, ``Title — Stack Overflow``, ``Commits · owner/repo``.
+_LABEL_SEPARATOR_RE = re.compile(r"\s+[|·•]\s+|\s+[–—-]\s+")
+
 #: Browsers append their own name to the page title. Longest alternatives come
 #: first so `` - Google Chrome`` is not clipped to ``Chrome``.
 _BROWSER_SUFFIX_RE = re.compile(
@@ -84,6 +96,16 @@ _EMPTY_TITLES = frozenset(
 )
 
 _WHITESPACE_RE = re.compile(r"\s+")
+
+#: Invisible bidi/zero-width controls Windows puts around a window title when
+#: the shell runs with an RTL locale: ``"\u202a<title> - Google Chrome\u202c"``.
+#: They are not whitespace, so they survived :func:`_clean` and defeated both
+#: the anchored browser-suffix regex (``… Chrome\u202c``) and the leading
+#: unread-counter regex (``\u202a(3) Inbox``) — the stored label then kept
+#: `` - Google Chrome`` and the counter, and the marks rendered as stray glyphs.
+#: ZWNJ/ZWJ (U+200C/U+200D) are deliberately left alone: they are meaningful in
+#: Arabic/Persian shaping.
+_BIDI_CONTROL_RE = re.compile(r"[\u200b\u200e\u200f\u202a-\u202e\u2066-\u2069\ufeff]")
 
 
 @dataclass(frozen=True)
@@ -157,7 +179,7 @@ _NATIVE_MEETING_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
 
 
 def _clean(text: str) -> str:
-    return _WHITESPACE_RE.sub(" ", str(text or "")).strip()
+    return _WHITESPACE_RE.sub(" ", _BIDI_CONTROL_RE.sub("", str(text or ""))).strip()
 
 
 def is_browser(app_name: str) -> bool:
@@ -184,15 +206,66 @@ def split_browser_title(title: str) -> tuple[str, str]:
     return text, browser
 
 
-def normalize_page_title(page_title: str) -> str:
-    """Return a short, storable label for a page title (``""`` when useless)."""
-    text = _clean(page_title)
-    text = _LEADING_MARKER_RE.sub("", text)
+def _page_text(page_title: str) -> str:
+    """Clean a page title and drop its unread counter (``""`` when useless)."""
+    text = _LEADING_MARKER_RE.sub("", _clean(page_title)).strip()
     if not text or text.lower() in _EMPTY_TITLES:
         return ""
+    return text
+
+
+def normalize_page_title(page_title: str) -> str:
+    """Return a short, storable label for a page title (``""`` when useless)."""
+    text = _page_text(page_title)
     if len(text) > MAX_CONTEXT_CHARS:
         text = text[: MAX_CONTEXT_CHARS - 1].rstrip() + "…"
     return text
+
+
+def _fit_words(text: str) -> str:
+    """Trim to :data:`MAX_LABEL_WORDS` / :data:`MAX_LABEL_CHARS`, at a word break."""
+    kept: list[str] = []
+    for word in text.split():
+        if kept and (len(" ".join(kept + [word])) > MAX_LABEL_CHARS or len(kept) >= MAX_LABEL_WORDS):
+            break
+        kept.append(word)
+    out = " ".join(kept) or text
+    if len(out) > MAX_LABEL_CHARS:
+        out = out[: MAX_LABEL_CHARS - 1].rstrip() + "…"
+    return out
+
+
+def site_label(page_title: str) -> str:
+    """Return the short site name of a page title, not the page title itself.
+
+    The dashboard shows ``chrome.exe · YouTube``, never ``How to fix X - YouTube``:
+    a label has to be recognisable at a glance, stable across the tabs of one
+    site, and short enough to sit in a table cell.
+
+    Most sites put their own name last (``YouTube``, ``Gmail``, ``Stack Overflow``,
+    ``Jira``), so the trailing segment after a separator wins when it looks like a
+    name. When it does not (``Commits · owner/repo``), the leading segment is used
+    instead, and a title with no separator at all is trimmed at a word break.
+
+    ``""`` when the title carries nothing usable.
+    """
+    text = _page_text(page_title)
+    if not text:
+        return ""
+    parts = [p.strip() for p in _LABEL_SEPARATOR_RE.split(text) if p.strip()]
+    if len(parts) > 1:
+        tail = parts[-1]
+        if (
+            2 <= len(tail) <= MAX_LABEL_CHARS
+            and len(tail.split()) <= MAX_LABEL_WORDS
+            and any(ch.isalpha() for ch in tail)
+            and not tail.endswith((".", "?", "!", "…"))
+        ):
+            return tail
+        if any(ch.isalpha() for ch in parts[0]):
+            return _fit_words(parts[0])
+    label = _fit_words(text)
+    return label if any(ch.isalpha() for ch in label) else ""
 
 
 def detect_meeting(app_name: str, window_title: str) -> MeetingSignal | None:
@@ -226,7 +299,7 @@ def context_label(app_name: str, window_title: str) -> str:
     """Return the short context to store beside ``app_name``.
 
     * a meeting → the provider name (``Google Meet``), for every surface;
-    * a browser → the page title (``YouTube``);
+    * a browser → the site label (``YouTube``), never the page title;
     * anything else → ``""`` (a native app's title is never stored).
 
     Callers still decide *whether* context may be captured at all.
@@ -237,7 +310,7 @@ def context_label(app_name: str, window_title: str) -> str:
     if not is_browser(app_name):
         return ""
     page, _browser = split_browser_title(window_title)
-    return normalize_page_title(page)
+    return site_label(page)
 
 
 #: Every provider :func:`detect_meeting` can return. A stored context equal to
