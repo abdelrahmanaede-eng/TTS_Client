@@ -2968,16 +2968,46 @@ function renderOfficialTrend(rows) {
   });
 }
 
-function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, color, limit) {
+/* The official breakdown aggregates a browser into one row per executable,
+   while the day payload (`app_usage`) is the same Server data split per tab.
+   Joining the two lets the official card keep its total *and* name the surface:
+   without it the card printed `chrome.exe` and nothing about what was open, even
+   though the Server had already sent the tab labels. */
+function contextSlicesByApp(appUsage) {
+  const map = new Map();
+  (appUsage || []).forEach(item => {
+    const name = appBaseName(item);
+    const context = String((item && item.context) || '').trim();
+    if (!name || !context) return;
+    const key = name.toLowerCase();
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push({ context: context, seconds: Number(item.active_seconds) || 0 });
+  });
+  map.forEach(list => list.sort((a, b) => b.seconds - a.seconds));
+  return map;
+}
+
+function slicesForApp(map, name) {
+  if (!map || !name) return [];
+  const key = String(name).trim().toLowerCase();
+  const bare = key.endsWith('.exe') ? key.slice(0, -4) : key + '.exe';
+  return map.get(key) || map.get(bare) || [];
+}
+
+function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, color, limit, slicesByApp) {
   const container = document.getElementById(containerId);
   const sub = document.getElementById(subId);
   if (!container) return;
 
-  const items = (Array.isArray(rows) ? rows : []).map(row => ({
-    name: pickText(row, nameKeys) || t('official.unknownItem'),
-    minutes: pickNumber(row, ['minutes', 'activeMinutes', 'totalMinutes', 'workedMinutes', 'durationMinutes']),
-    percent: pickNumber(row, ['percent', 'sharePercent', 'percentage'])
-  })).filter(item => item.minutes !== null && item.minutes > 0)
+  const items = (Array.isArray(rows) ? rows : []).map(row => {
+    const name = pickText(row, nameKeys) || t('official.unknownItem');
+    return {
+      name: name,
+      minutes: pickNumber(row, ['minutes', 'activeMinutes', 'totalMinutes', 'workedMinutes', 'durationMinutes']),
+      percent: pickNumber(row, ['percent', 'sharePercent', 'percentage']),
+      slices: slicesForApp(slicesByApp, name)
+    };
+  }).filter(item => item.minutes !== null && item.minutes > 0)
     .sort((a, b) => b.minutes - a.minutes)
     .slice(0, limit || 8);
 
@@ -2994,12 +3024,19 @@ function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, c
   container.innerHTML = items.map(item => {
     const share = item.percent === null ? officialPct(item.minutes, total) : item.percent;
     const width = Math.max(2, (item.minutes / max) * 100);
+    const shown = item.slices.slice(0, 3)
+      .map(s => esc(s.context) + ' ' + esc(fmtSlice(s.seconds)));
+    if (item.slices.length > 3) shown.push('+' + (item.slices.length - 3));
+    const slicesHtml = shown.length
+      ? '<div class="app-slices"><span class="app-ctx">' + shown.join(' \u00b7 ') + '</span></div>'
+      : '';
     return '<div class="app-item">' +
       '<div class="app-header">' +
         '<span class="app-name" title="' + esc(item.name) + '">' + esc(item.name) + '</span>' +
         '<span class="app-meta">' + esc(formatOfficialMinutes(item.minutes)) +
           ' \u00b7 <span dir="ltr">' + esc(fmtPctValue(share)) + '</span></span>' +
       '</div>' +
+      slicesHtml +
       '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + width.toFixed(1) +
         '%;background:' + color + '"></div></div>' +
     '</div>';
@@ -3015,9 +3052,12 @@ function renderOfficial(json) {
   renderOfficialComposition(kpis);
   renderOfficialPills(json);
   renderOfficialTrend(json.trend || []);
+  // Only join the tab labels when both sources describe the same day.
+  const sameDay = !json.date || !CURRENT_DATA.date_str || json.date === CURRENT_DATA.date_str;
   renderOfficialBreakdown(
     'official-apps', 'official-apps-sub', dashboard.apps,
-    ['app', 'appName', 'name', 'processName', 'title'], 'official.appsEmpty', 'var(--accent)', 8
+    ['app', 'appName', 'name', 'processName', 'title'], 'official.appsEmpty', 'var(--accent)', 8,
+    sameDay ? contextSlicesByApp(CURRENT_DATA.app_usage) : null
   );
   renderOfficialBreakdown(
     'official-projects', 'official-projects-sub', dashboard.projects,
