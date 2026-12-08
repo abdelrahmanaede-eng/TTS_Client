@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import os
+import ssl
 import sys
 import time
 import urllib.error
@@ -53,6 +54,17 @@ except Exception:  # pragma: no cover - only when the helper is missing
 
 DEFAULT_REPO = "abdelrahmanaede-eng/TimeTracker-Updates"
 
+#: A release upload is a long-lived TLS connection on a consumer link, so it
+#: fails transiently (``SSLEOFError``, DNS blips, proxy resets). Every call is
+#: retried with exponential backoff before the release is declared failed.
+TRANSIENT_ATTEMPTS = 4
+RETRY_BASE_SECONDS = 3.0
+
+#: Uploading a ~15 MB installer needs a much longer socket timeout than a JSON
+#: call: the default was unlimited, which turned a stalled connection into a
+#: hang rather than an error the retry loop could see.
+UPLOAD_TIMEOUT_SECONDS = 600.0
+
 
 def sha256_file(path: Path) -> str:
     """Compute hex SHA-256 digest of a file."""
@@ -69,8 +81,19 @@ def api_request(
     data: bytes | None = None,
     method: str | None = None,
     headers: dict[str, str] | None = None,
+    *,
+    timeout: float = 120.0,
+    attempts: int = TRANSIENT_ATTEMPTS,
 ) -> dict | list | None:
-    """Execute an authenticated GitHub REST API request."""
+    """Execute an authenticated GitHub REST API request, retrying transient failures.
+
+    A release upload is one long-lived TLS connection, and a flaky link (DNS
+    blips, a proxy that resets idle connections, a VPN reconnecting) kills it
+    mid-body with ``SSLEOFError``. That is not a bad token and not a bug in the
+    payload — it is worth retrying, so it is retried with exponential backoff.
+    A 4xx (bad token, duplicate asset, validation) is never retried: repeating it
+    cannot change the answer.
+    """
     req_headers = {
         "Authorization": f"token {token}",
         "User-Agent": "TimeTracker-Release-Uploader",
@@ -79,16 +102,32 @@ def api_request(
     if headers:
         req_headers.update(headers)
 
-    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
-    try:
-        with urllib.request.urlopen(req) as resp:
-            content = resp.read()
-            if not content:
-                return None
-            return json.loads(content.decode("utf-8"))
-    except urllib.error.HTTPError as exc:
-        err_msg = exc.read().decode("utf-8", errors="replace")
-        raise RuntimeError(f"GitHub API error {exc.code} for {url}: {err_msg}") from exc
+    last_error: BaseException | None = None
+    for attempt in range(1, attempts + 1):
+        req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                content = resp.read()
+                if not content:
+                    return None
+                return json.loads(content.decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            err_msg = exc.read().decode("utf-8", errors="replace")
+            if exc.code < 500 and exc.code != 429:
+                raise RuntimeError(f"GitHub API error {exc.code} for {url}: {err_msg}") from exc
+            last_error = RuntimeError(f"GitHub API error {exc.code} for {url}: {err_msg}")
+        except (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError) as exc:
+            last_error = exc
+        if attempt < attempts:
+            delay = RETRY_BASE_SECONDS * (2 ** (attempt - 1))
+            print(
+                f"[!] Network error ({last_error}); retry {attempt}/{attempts - 1} in {delay:.0f}s..."
+            )
+            time.sleep(delay)
+
+    raise RuntimeError(
+        f"GitHub request failed after {attempts} attempts: {last_error}"
+    ) from last_error
 
 
 def get_or_create_release(repo: str, token: str, tag: str, version: str, notes: str) -> dict:
@@ -99,8 +138,12 @@ def get_or_create_release(repo: str, token: str, tag: str, version: str, notes: 
         if isinstance(res, dict):
             print(f"[+] Found existing GitHub Release for {tag}")
             return res
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        # Only "no such release" means create one. A 401/403/5xx must surface:
+        # silently creating after an auth failure turned a clear error into
+        # "Failed to create release", which reads like a permissions problem.
+        if "404" not in str(exc):
+            raise
 
     # Create new release
     print(f"[+] Creating GitHub Release for {tag}...")
@@ -120,35 +163,58 @@ def get_or_create_release(repo: str, token: str, tag: str, version: str, notes: 
 
 
 def upload_release_asset(upload_url_template: str, token: str, file_path: Path, release_info: dict, repo: str) -> str:
-    """Upload setup installer asset to GitHub release."""
+    """Upload setup installer asset to GitHub release.
+
+    Re-running the uploader after a failed attempt must be safe. It used to
+    delete the previous asset first and then upload, so a dropped connection
+    (``SSLEOFError`` on a 15 MB body) left the release with **no installer at
+    all** — the worst possible outcome, and exactly what a retry is supposed to
+    repair. An asset of the same name and the same size is now left alone.
+    """
     installer_name = file_path.name
-    # Remove any existing asset with same name
-    assets = release_info.get("assets", [])
-    for a in assets:
+    file_size = file_path.stat().st_size
+    fallback_url = (
+        f"https://github.com/{repo}/releases/download/{release_info['tag_name']}/{installer_name}"
+    )
+
+    # Idempotent: the asset already there is the one this run would upload.
+    for a in release_info.get("assets", []):
         if a.get("name") == installer_name:
+            if int(a.get("size") or 0) == file_size and a.get("state") == "uploaded":
+                print(f"[=] {installer_name} is already uploaded ({file_size} bytes); skipping.")
+                return a.get("browser_download_url") or fallback_url
             asset_id = a.get("id")
             print(f"[-] Removing previous asset {installer_name} (ID: {asset_id})...")
             del_url = f"https://api.github.com/repos/{repo}/releases/assets/{asset_id}"
             api_request(del_url, token, method="DELETE")
 
     upload_url = upload_url_template.split("{")[0] + f"?name={installer_name}"
-    file_size = file_path.stat().st_size
     print(f"[+] Uploading {installer_name} ({file_size / (1024 * 1024):.2f} MB) to GitHub Releases...")
 
     start_time = time.time()
     with open(file_path, "rb") as f:
         file_bytes = f.read()
 
-    res = api_request(
-        upload_url,
-        token,
-        data=file_bytes,
-        method="POST",
-        headers={
-            "Content-Type": "application/octet-stream",
-            "Content-Length": str(file_size),
-        },
-    )
+    try:
+        res = api_request(
+            upload_url,
+            token,
+            data=file_bytes,
+            method="POST",
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(file_size),
+            },
+            timeout=UPLOAD_TIMEOUT_SECONDS,
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"Could not upload {installer_name} after {TRANSIENT_ATTEMPTS} attempts.\n"
+            f"        {exc}\n"
+            "        The GitHub release exists but has no installer yet.\n"
+            "        Re-run this script when the connection is stable: it will not\n"
+            "        delete anything that is already uploaded."
+        ) from exc
     elapsed = max(0.1, time.time() - start_time)
     speed = (file_size / (1024 * 1024)) / elapsed
     print(f"[+] Upload complete in {elapsed:.1f}s ({speed:.2f} MB/s)!")
@@ -172,8 +238,10 @@ def update_repo_version_manifest(repo: str, token: str, manifest_data: dict) -> 
         res = api_request(url, token)
         if isinstance(res, dict) and "sha" in res:
             sha = res["sha"]
-    except RuntimeError:
-        pass
+    except RuntimeError as exc:
+        # A missing file is expected on the first publish; anything else is not.
+        if "404" not in str(exc):
+            raise
 
     body = {
         "message": f"Release TimeTracker v{manifest_data['version']}",
@@ -313,4 +381,12 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RuntimeError as exc:
+        # A traceback here reads like a code fault; it is almost always the
+        # network. Say what happened and that re-running is safe.
+        print(f"\n[ERROR] {exc}")
+        print("        Re-running the script is safe: an asset that is already")
+        print("        uploaded is never deleted or re-sent.")
+        sys.exit(1)
