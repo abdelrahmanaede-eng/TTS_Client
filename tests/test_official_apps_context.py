@@ -1,13 +1,16 @@
 """Regression tests — the official apps card names the browser tab.
 
-`/api/official` returns `dashboard.apps` aggregated per executable, so the card
-printed `chrome.exe 0س 43د` with no hint of what was open — even after the
-Server started advertising `activityContextEnabled` and the day payload
-(`app_usage`) began carrying `context` per tab.
+Three sources can carry the tab, in this order of preference:
 
-The card keeps the Server's official total and borrows the tab labels from the
-same Server's day payload, matched per executable and only when both describe
-the same day.
+1. `apps[].contexts` on the row itself — the Server added it on 2026-12-08
+   (`TrackerAppTotalDto.Seconds/Formatted/Contexts`), computed with the row, so
+   it can never disagree with the row's total.
+2. `dashboard.appContexts` — the flat list of the same response, for a Server
+   build that has it but not yet `apps[].contexts`.
+3. `CURRENT_DATA.app_usage` — a *different* request and therefore a different
+   snapshot (43m official vs 37m of tabs), kept only as the last resort.
+
+The card keeps the official total and only names the surfaces under it.
 """
 
 from __future__ import annotations
@@ -24,9 +27,24 @@ def test_official_breakdown_can_receive_tab_slices() -> None:
     assert "renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, color, limit, slicesByApp)" in DASHBOARD_TEMPLATE
 
 
-def test_tab_slices_are_only_joined_for_the_same_day() -> None:
+def test_the_row_s_own_contexts_win_over_every_join() -> None:
+    assert "function rowContextLines" in DASHBOARD_TEMPLATE
+    assert "slices: rowContextLines(row) || slicesForApp(slicesByApp, name)" in DASHBOARD_TEMPLATE
+
+
+def test_the_flat_app_contexts_list_is_the_middle_fallback() -> None:
+    assert "function officialContexts" in DASHBOARD_TEMPLATE
+    assert "officialContexts(dashboard) || contextSlicesByApp(CURRENT_DATA.app_usage)" in DASHBOARD_TEMPLATE
+
+
+def test_flat_app_contexts_reads_the_app_key() -> None:
+    # `appContexts` names the executable `app` (report vocabulary), while
+    # `app_usage` names it `app_name` — reading only the latter returned nothing.
+    assert "item.app || item.app_name || item.application" in DASHBOARD_TEMPLATE
+
+
+def test_the_join_is_still_skipped_across_days() -> None:
     assert "json.date === CURRENT_DATA.date_str" in DASHBOARD_TEMPLATE
-    assert "sameDay ? contextSlicesByApp(CURRENT_DATA.app_usage) : null" in DASHBOARD_TEMPLATE
 
 
 def test_official_row_renders_the_slices_it_received() -> None:

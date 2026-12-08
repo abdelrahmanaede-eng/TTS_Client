@@ -2994,6 +2994,45 @@ function slicesForApp(map, name) {
   return map.get(key) || map.get(bare) || [];
 }
 
+/* The Server's own per-tab lines on an `apps[]` row (2026-12-08, additive):
+   `contexts: [{context, seconds, minutes, formatted, percent}]`, already sorted
+   and already capped so they never add up to more than the row. `seconds` is
+   the reference; a build that only sends `minutes` is converted once here. */
+function rowContextLines(row) {
+  const list = row && (row.contexts || row.tabs);
+  if (!Array.isArray(list) || !list.length) return null;
+  const lines = list.map(line => {
+    const context = String((line && line.context) || '').trim();
+    const seconds = Number(line && line.seconds);
+    const minutes = Number(line && line.minutes);
+    return {
+      context: context,
+      seconds: isFinite(seconds) && seconds > 0 ? seconds : (isFinite(minutes) ? minutes * 60 : 0)
+    };
+  }).filter(line => line.context && line.seconds > 0);
+  return lines.length ? lines.sort((a, b) => b.seconds - a.seconds) : null;
+}
+
+/* The flat `appContexts` list of the same official response, for a Server build
+   that has it but not yet `apps[].contexts`: same snapshot, no second request. */
+function officialContexts(dashboard) {
+  const list = dashboard && dashboard.appContexts;
+  if (!Array.isArray(list) || !list.length) return null;
+  const map = new Map();
+  list.forEach(item => {
+    // `appContexts` names the executable `app` (the report vocabulary), while
+    // `app_usage` names it `app_name` — accept both.
+    const name = String((item && (item.app || item.app_name || item.application)) || '').trim();
+    const context = String((item && item.context) || '').trim();
+    if (!name || !context) return;
+    const key = name.toLowerCase();
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push({ context: context, seconds: (Number(item.minutes) || 0) * 60 });
+  });
+  map.forEach(rows => rows.sort((a, b) => b.seconds - a.seconds));
+  return map;
+}
+
 function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, color, limit, slicesByApp) {
   const container = document.getElementById(containerId);
   const sub = document.getElementById(subId);
@@ -3005,7 +3044,9 @@ function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, c
       name: name,
       minutes: pickNumber(row, ['minutes', 'activeMinutes', 'totalMinutes', 'workedMinutes', 'durationMinutes']),
       percent: pickNumber(row, ['percent', 'sharePercent', 'percentage']),
-      slices: slicesForApp(slicesByApp, name)
+      // The row's own tabs win: they were computed with the row, so they can
+      // never disagree with its total.
+      slices: rowContextLines(row) || slicesForApp(slicesByApp, name)
     };
   }).filter(item => item.minutes !== null && item.minutes > 0)
     .sort((a, b) => b.minutes - a.minutes)
@@ -3054,10 +3095,16 @@ function renderOfficial(json) {
   renderOfficialTrend(json.trend || []);
   // Only join the tab labels when both sources describe the same day.
   const sameDay = !json.date || !CURRENT_DATA.date_str || json.date === CURRENT_DATA.date_str;
+  // Preference: the row's own `contexts` (read inside the renderer), then the
+  // response's flat `appContexts`, then the day payload's `app_usage` — the
+  // last one is a different snapshot, so it is the fallback, not the source.
+  const officialSlices = sameDay
+    ? (officialContexts(dashboard) || contextSlicesByApp(CURRENT_DATA.app_usage))
+    : null;
   renderOfficialBreakdown(
     'official-apps', 'official-apps-sub', dashboard.apps,
     ['app', 'appName', 'name', 'processName', 'title'], 'official.appsEmpty', 'var(--accent)', 8,
-    sameDay ? contextSlicesByApp(CURRENT_DATA.app_usage) : null
+    officialSlices
   );
   renderOfficialBreakdown(
     'official-projects', 'official-projects-sub', dashboard.projects,
