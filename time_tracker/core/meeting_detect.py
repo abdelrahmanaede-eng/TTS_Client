@@ -95,6 +95,31 @@ _EMPTY_TITLES = frozenset(
     }
 )
 
+#: Browser error pages and interstitials. They are not destinations: a live run
+#: stored ``ERR_NGROK_6024`` as a site label, which put a meaningless row in the
+#: dashboard and split one browsing stretch into its own ``chrome.exe ·
+#: ERR_NGROK_6024`` Segment. A dead page contributes no label, so the Segment
+#: stays plain ``chrome.exe`` — which is the truth. Anchored to the *whole*
+#: cleaned text, so ``Forbidden - YouTube`` is still a YouTube visit.
+_JUNK_PAGE_RE = re.compile(
+    r"^(?:"
+    r"ERR_[A-Z0-9_]+"  # Chrome net errors
+    r"|(?:4\d\d|5\d\d)\s+(?:bad request|unauthorized|forbidden|not found"
+    r"|method not allowed|timeout|too many requests|internal server error"
+    r"|not implemented|bad gateway|service unavailable|gateway time-?out|error)"
+    r"|aw,?\s+snap!?"  # tab crash
+    r"|privacy error"
+    r"|just a moment\.*"  # Cloudflare challenge
+    r"|attention required!?"
+    r"|access denied"
+    r"|(?:this\s+)?site (?:can.t be reached|not found)"
+    r"|failed to complete tunnel connection"  # ngrok
+    r"|(?:bad gateway|service unavailable|not found|forbidden)"
+    r"|(?:connection|server) (?:timed out|refused|reset)"
+    r")$",
+    re.IGNORECASE,
+)
+
 _WHITESPACE_RE = re.compile(r"\s+")
 
 #: Invisible bidi/zero-width controls Windows puts around a window title when
@@ -209,7 +234,7 @@ def split_browser_title(title: str) -> tuple[str, str]:
 def _page_text(page_title: str) -> str:
     """Clean a page title and drop its unread counter (``""`` when useless)."""
     text = _LEADING_MARKER_RE.sub("", _clean(page_title)).strip()
-    if not text or text.lower() in _EMPTY_TITLES:
+    if not text or text.lower() in _EMPTY_TITLES or _JUNK_PAGE_RE.match(text):
         return ""
     return text
 

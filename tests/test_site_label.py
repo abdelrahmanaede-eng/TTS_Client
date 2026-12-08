@@ -47,6 +47,36 @@ def test_a_title_with_nothing_usable_is_empty() -> None:
     assert site_label("") == ""
 
 
+@pytest.mark.parametrize(
+    "title",
+    [
+        "ERR_NGROK_6024",
+        "ERR_CONNECTION_REFUSED",
+        "404 Not Found",
+        "502 Bad Gateway",
+        "Privacy error",
+        "Just a moment...",
+        "This site can't be reached",
+        "Failed to complete tunnel connection",
+        "Aw, Snap!",
+    ],
+)
+def test_an_error_page_is_not_a_site(title: str) -> None:
+    """A dead page is not a destination — it must contribute no label.
+
+    A live run stored ``ERR_NGROK_6024`` as the site name, so the dashboard
+    showed ``chrome.exe · ERR_NGROK_6024``: a row that means nothing to the
+    reader and one extra Segment for the same browsing stretch.
+    """
+    assert site_label(title) == ""
+
+
+def test_a_real_site_behind_an_error_word_survives() -> None:
+    """The junk check is anchored to the whole title, not to a word in it."""
+    assert site_label("Forbidden - YouTube") == "YouTube"
+    assert site_label("404 - Wikipedia") == "Wikipedia"
+
+
 def test_context_label_uses_the_site_label_for_browsers() -> None:
     assert context_label("chrome.exe", "Some video - YouTube - Google Chrome") == "YouTube"
 
