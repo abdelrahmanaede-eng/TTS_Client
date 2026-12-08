@@ -510,6 +510,12 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
   .app-header > span:last-child { flex: none; }
+  /* The tab slices of a rolled-up browser, on their own line under the
+     executable: the app keeps one row and one total, the sites stay visible. */
+  .app-slices {
+    font-size: 11px; color: var(--text-faint); margin: -2px 0 6px 15px;
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
   .app-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
   .app-bar-bg {
     height: 6px; border-radius: 999px;
@@ -2007,18 +2013,6 @@ function appBaseName(item) {
   return String((item && (item.app_name || item.application)) || '').trim();
 }
 
-/* A browser row carries the foreground surface (`context`: the page title for a
-   tab, the provider for a meeting). Rows without one keep the bare executable,
-   which is every native application. */
-function appDisplayLabel(item) {
-  const name = appBaseName(item);
-  const context = String((item && item.context) || '').trim();
-  if (context) return name ? name + ' · ' + context : context;
-  const label = String((item && item.label) || '').trim();
-  if (label) return label;
-  return name;
-}
-
 /* Distinct executables behind the rows: a browser split by tab is one app. */
 function countDistinctApps(appUsage) {
   const seen = new Set();
@@ -2027,6 +2021,54 @@ function countDistinctApps(appUsage) {
     if (name) seen.add(name.toLowerCase());
   });
   return seen.size;
+}
+
+/* ``seconds`` as the ``Xh YYm`` string ``fmtDur`` expects. */
+function hmString(seconds) {
+  const total = Math.max(0, Math.round(Number(seconds) || 0));
+  const hours = Math.floor(total / 3600);
+  const minutes = Math.floor((total % 3600) / 60);
+  return hours + 'h ' + String(minutes).padStart(2, '0') + 'm';
+}
+
+/* The Server reports a browser as one row *per tab*. This card is about
+   applications, so the rows are rolled up per executable before the top-8 cut:
+   slicing the raw rows first let a browser with six tabs take six of the eight
+   slots — its own total never appeared and two other applications fell off the
+   card entirely (19 detected, 8 shown, one of them six times). The tab slices
+   are kept on the row so the surface is not lost. */
+function groupAppUsage(appUsage) {
+  const groups = new Map();
+  let total = 0;
+  (appUsage || []).forEach(item => {
+    const name = appBaseName(item);
+    if (!name) return;
+    const seconds = Number(item.active_seconds) || 0;
+    total += seconds;
+    const key = name.toLowerCase();
+    let group = groups.get(key);
+    if (!group) {
+      group = { app_name: name, active_seconds: 0, percentage: 0, slices: [] };
+      groups.set(key, group);
+    }
+    group.active_seconds += seconds;
+    group.percentage += Number(item.percentage) || 0;
+    const context = String((item && item.context) || '').trim();
+    if (context) group.slices.push({ context: context, active_seconds: seconds });
+  });
+
+  const rows = Array.from(groups.values());
+  rows.forEach(group => {
+    group.slices.sort((a, b) => b.active_seconds - a.active_seconds);
+    group.percentage = total > 0
+      ? Math.round((group.active_seconds / total) * 1000) / 10
+      : Math.round(group.percentage * 10) / 10;
+    group.title = group.slices.length
+      ? group.app_name + ' \u00b7 ' + group.slices.map(s => s.context).join(', ')
+      : group.app_name;
+  });
+  rows.sort((a, b) => b.active_seconds - a.active_seconds);
+  return rows;
 }
 
 function renderApps() {
@@ -2041,27 +2083,25 @@ function renderApps() {
     return;
   }
 
-  appUsage.slice(0, 8).forEach(item => {
-    const name = appBaseName(item);
+  groupAppUsage(appUsage).slice(0, 8).forEach(row => {
+    const name = row.app_name;
     const color = appColors[name] || '#38bdf8';
-    const context = String((item && item.context) || '').trim();
-    const label = appDisplayLabel(item);
-    // The executable never shrinks; a long page title is the part that gets
-    // ellipsised, so `chrome.exe` stays readable on a narrow card.
-    const nameHtml = context
-      ? '<span class="app-exe">' + esc(name) + '</span>' +
-        '<span class="app-sep">·</span>' +
-        '<span class="app-ctx">' + esc(context) + '</span>'
-      : '<span class="app-exe">' + esc(label) + '</span>';
+    const shown = row.slices.slice(0, 3)
+      .map(s => esc(s.context) + ' ' + esc(fmtSlice(s.active_seconds)));
+    if (row.slices.length > 3) shown.push('+' + (row.slices.length - 3));
+    const slicesHtml = shown.length
+      ? '<div class="app-slices"><span class="app-ctx">' + shown.join(' \u00b7 ') + '</span></div>'
+      : '';
     const div = document.createElement('div');
     div.className = 'app-item';
     div.innerHTML =
       '<div class="app-header">' +
-        '<span class="app-name" title="' + esc(label) + '"><span class="app-dot" style="background:' + esc(color) + '"></span>' +
-          '<span class="app-name-text">' + nameHtml + '</span></span>' +
-        '<span>' + esc(fmtShortDur(item.active_seconds, item.formatted)) + ' · ' + esc(item.percentage) + '%</span>' +
+        '<span class="app-name" title="' + esc(row.title) + '"><span class="app-dot" style="background:' + esc(color) + '"></span>' +
+          '<span class="app-name-text"><span class="app-exe">' + esc(name) + '</span></span></span>' +
+        '<span>' + esc(fmtShortDur(row.active_seconds, hmString(row.active_seconds))) + ' · ' + esc(row.percentage) + '%</span>' +
       '</div>' +
-      '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(item.percentage) || 0) + '%;background:' + esc(color) + '"></div></div>';
+      slicesHtml +
+      '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(row.percentage) || 0) + '%;background:' + esc(color) + '"></div></div>';
     container.appendChild(div);
   });
 }

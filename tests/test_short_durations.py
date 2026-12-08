@@ -30,7 +30,9 @@ def test_a_sub_minute_duration_rounds_up_to_a_minute() -> None:
 
 def test_the_apps_card_uses_seconds_not_the_server_string() -> None:
     """``formatted`` is hours+minutes only, so it cannot describe 40 seconds."""
-    assert "fmtShortDur(item.active_seconds, item.formatted)" in DASHBOARD_TEMPLATE
+    # The row is a rolled-up executable now, so its string is rebuilt from the
+    # grouped seconds instead of the Server's per-tab ``formatted``.
+    assert "fmtShortDur(row.active_seconds, hmString(row.active_seconds))" in DASHBOARD_TEMPLATE
 
 
 def test_a_session_row_uses_its_minutes() -> None:

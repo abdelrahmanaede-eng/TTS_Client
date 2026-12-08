@@ -37,7 +37,9 @@ def _payload_with_browser_tabs() -> dict:
 
 
 def test_apps_card_reads_the_context_not_only_the_executable() -> None:
-    assert "function appDisplayLabel" in DASHBOARD_TEMPLATE
+    # The context is carried on the row and shown as its own slice line, next to
+    # the executable — the card never drops the tab it was worked in.
+    assert "function groupAppUsage" in DASHBOARD_TEMPLATE
     assert "item.context" in DASHBOARD_TEMPLATE
     # The old renderer printed the raw executable and nothing else.
     assert "esc(item.app_name)" not in DASHBOARD_TEMPLATE
