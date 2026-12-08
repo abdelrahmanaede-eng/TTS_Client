@@ -18,6 +18,16 @@ if errorlevel 1 (
     exit /b 1
 )
 
+:: The build must run on the interpreter that carries requirements.txt. A newer
+:: Python installed later can take over "python" on PATH, and the build then dies
+:: at the PyInstaller step with "No module named PyInstaller" (that is exactly
+:: what happened after Python 3.12 was installed next to 3.11). Prefer the 3.11
+:: launcher when it has PyInstaller; otherwise fall back to whatever "python" is.
+set "PY=python"
+py -3.11 -m PyInstaller --version >nul 2>&1 && set "PY=py -3.11"
+for /f "delims=" %%v in ('%PY% -c "import sys; print(sys.version.split()[0])"') do set "PY_VER=%%v"
+echo [INFO] Building with Python %PY_VER% (%PY%)
+
 :: 2. Find Inno Setup Compiler
 set "ISCC="
 if exist "%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe" (
@@ -45,7 +55,7 @@ if "%ISCC%"=="" (
 :: 3. Version prompt and update
 :ask_version
 set "CURRENT_VER="
-for /f "delims=" %%v in ('python scripts\set_version.py --get') do set "CURRENT_VER=%%v"
+for /f "delims=" %%v in ('%PY% scripts\set_version.py --get') do set "CURRENT_VER=%%v"
 
 if not defined CURRENT_VER (
     echo [ERROR] Could not read APP_VERSION from config.py!
@@ -72,14 +82,14 @@ if not defined INPUT_VER goto :keep_version
 for /f "tokens=* delims= " %%a in ("%INPUT_VER%") do set "INPUT_VER=%%a"
 if "%INPUT_VER%"=="" goto :keep_version
 
-python scripts\set_version.py "%INPUT_VER%" >nul
+%PY% scripts\set_version.py "%INPUT_VER%" >nul
 if errorlevel 1 (
     echo.
     echo [ERROR] Failed to set version. Please try again.
     goto :ask_version
 )
 
-for /f "delims=" %%v in ('python scripts\set_version.py --get') do set "APP_VER=%%v"
+for /f "delims=" %%v in ('%PY% scripts\set_version.py --get') do set "APP_VER=%%v"
 echo [OK] Version successfully updated to %APP_VER% in config.py!
 goto :version_confirmed
 
@@ -92,7 +102,7 @@ echo.
 
 echo [1/4] Ensuring icon is generated...
 if not exist "assets\setup_icon.ico" (
-    python -c "from PIL import Image; img = Image.open('assets/icon_active.png').convert('RGBA'); img.save('assets/setup_icon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48)], bitmap_format='bmp')"
+    %PY% -c "from PIL import Image; img = Image.open('assets/icon_active.png').convert('RGBA'); img.save('assets/setup_icon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48)], bitmap_format='bmp')"
 )
 
 echo [2/4] Closing any running TimeTracker instance (if any)...
@@ -105,7 +115,7 @@ if errorlevel 1 (
 )
 
 echo [2/4] Building TimeTracker application folder with PyInstaller...
-python -m PyInstaller --clean --noconfirm TimeTracker.spec
+%PY% -m PyInstaller --clean --noconfirm TimeTracker.spec
 if errorlevel 1 (
     echo.
     echo [ERROR] PyInstaller build failed!
@@ -130,7 +140,7 @@ set "SIGN_MODE="
 set "SIGN_TIMESTAMP_URL="
 
 if not defined SIGN_CERT_THUMBPRINT if not defined SIGN_CERT_PATH (
-    for /f "tokens=1,* delims==" %%a in ('python scripts\signing.py resolve 2^>nul') do (
+    for /f "tokens=1,* delims==" %%a in ('%PY% scripts\signing.py resolve 2^>nul') do (
         if /i "%%a"=="THUMBPRINT" set "SIGN_CERT_THUMBPRINT=%%b"
         if /i "%%a"=="TIMESTAMP" set "SIGN_TIMESTAMP_URL=%%b"
     )
@@ -192,7 +202,7 @@ echo       Setup: docs\SIGNING.md
 echo.
 echo [4/4] Compiling Setup Installer with Inno Setup...
 set "APP_VER="
-for /f "delims=" %%v in ('python -c "import sys; sys.path.insert(0, '.'); from time_tracker.core.config import APP_VERSION; print(APP_VERSION)"') do set "APP_VER=%%v"
+for /f "delims=" %%v in ('%PY% -c "import sys; sys.path.insert(0, '.'); from time_tracker.core.config import APP_VERSION; print(APP_VERSION)"') do set "APP_VER=%%v"
 if not defined APP_VER (
     echo [ERROR] Could not read APP_VERSION from config.py!
     pause
@@ -220,7 +230,7 @@ echo Verifying the installer signature...
 set "SIGN_STATUS="
 set "SIGN_PUBLISHABLE="
 set "SIGN_REASON="
-for /f "tokens=1,* delims==" %%a in ('python scripts\signing.py verify "dist\TimeTracker_Setup.exe" 2^>nul') do (
+for /f "tokens=1,* delims==" %%a in ('%PY% scripts\signing.py verify "dist\TimeTracker_Setup.exe" 2^>nul') do (
     if /i "%%a"=="STATUS" set "SIGN_STATUS=%%b"
     if /i "%%a"=="PUBLISHABLE" set "SIGN_PUBLISHABLE=%%b"
     if /i "%%a"=="REASON" set "SIGN_REASON=%%b"
@@ -240,7 +250,7 @@ if /i not "%SIGN_PUBLISHABLE%"=="yes" (
 :: source (update_source_path) can detect and verify the new release offline.
 echo.
 echo Generating dist\version.json for the local update source...
-python -c "import hashlib, json, pathlib, sys; sys.path.insert(0, '.'); from time_tracker.core.config import APP_VERSION; p = pathlib.Path('dist/TimeTracker_Setup.exe'); h = hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('dist/version.json').write_text(json.dumps({'version': APP_VERSION, 'installer': p.name, 'sha256': h, 'notes': ''}, indent=2), encoding='utf-8'); print('version.json ->', APP_VERSION)"
+%PY% -c "import hashlib, json, pathlib, sys; sys.path.insert(0, '.'); from time_tracker.core.config import APP_VERSION; p = pathlib.Path('dist/TimeTracker_Setup.exe'); h = hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('dist/version.json').write_text(json.dumps({'version': APP_VERSION, 'installer': p.name, 'sha256': h, 'notes': ''}, indent=2), encoding='utf-8'); print('version.json ->', APP_VERSION)"
 if errorlevel 1 (
     echo [WARN] Could not generate dist\version.json.
 )
