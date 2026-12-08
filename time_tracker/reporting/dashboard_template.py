@@ -1339,6 +1339,7 @@ const I18N = {
     "unit.h": "h",
     "unit.m": "m",
     "unit.min": "min",
+    "unit.sec": "s",
     "unit.hShort": "h",
     "unit.mShort": "m"
   },
@@ -1505,6 +1506,7 @@ const I18N = {
     "unit.h": "س",
     "unit.m": "د",
     "unit.min": "دقيقة",
+    "unit.sec": "ث",
     "unit.hShort": "س",
     "unit.mShort": "د"
   }
@@ -1619,6 +1621,16 @@ function fmtSecs(seconds) {
   const sec = Number(seconds);
   if (!isFinite(sec) || sec <= 0) return 0;
   return Math.max(1, Math.round(sec / 60));
+}
+
+/* One slice *inside* a block, in the unit that can describe it: 40 seconds is
+   "40 ث", not "1 دقيقة". Rounding every part up to a minute made the parts sum
+   to more than the block they sit in (three 20-second apps inside a one-minute
+   block read as three minutes). */
+function fmtSlice(seconds) {
+  const sec = Math.max(0, Number(seconds) || 0);
+  if (sec < 60) return Math.max(1, Math.round(sec)) + ' ' + t('unit.sec');
+  return Math.round(sec / 60) + ' ' + t('unit.min');
 }
 
 /* =====================================================================
@@ -2190,7 +2202,7 @@ function renderSessions() {
       : [];
     let extraHtml = '';
     if (extras.length) {
-      const asText = x => esc(x.app) + ' ' + fmtSecs(x.sec) + ' ' + esc(t('unit.min'));
+      const asText = x => esc(x.app) + ' ' + fmtSlice(x.sec);
       const shown = extras.slice(0, 3).map(asText).join(' · ');
       const full = extras.map(asText).join(' · ');
       extraHtml = '<div class="block-apps" title="' + full + '">' + shown + '</div>';

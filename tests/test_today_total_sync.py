@@ -375,7 +375,13 @@ def test_the_top_app_comes_from_the_server_when_the_total_does(tmp_path) -> None
     assert tracker.top_app_formatted == "chrome.exe · Bussma (0h 42m)"
 
 
-def test_the_top_app_falls_back_to_local_when_the_local_total_leads(tmp_path) -> None:
+def test_the_top_app_does_not_flip_when_the_local_total_overtakes(tmp_path) -> None:
+    """The label must not chase the total.
+
+    During active work the live local total overtakes the Server's figure, and
+    the Server's next recomputation overtakes it again. Binding the two together
+    made the Top App line flip between two apps on every refresh.
+    """
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, _db = _tracker(tmp_path, clock)
     tracker.set_server_eligible(True)
@@ -385,11 +391,13 @@ def test_the_top_app_falls_back_to_local_when_the_local_total_leads(tmp_path) ->
     tracker._tick()
     tracker._refresh_metrics(force=True)
 
-    # A stale Server figure must not drag the app list back with it.
-    tracker.set_server_today_worked_seconds(60, clock.now().date())
-    tracker.set_server_today_top_app(("chrome.exe", 30), clock.now().date())
+    tracker.set_server_today_top_app(("chrome.exe · YouTube", 900), clock.now().date())
+    before = tracker.top_app_formatted
 
-    assert tracker.top_app_formatted != "chrome.exe (0h 00m)"
+    # The Server's total now lags behind the live local one.
+    tracker.set_server_today_worked_seconds(60, clock.now().date())
+
+    assert tracker.top_app_formatted == before == "chrome.exe · YouTube (0h 15m)"
 
 
 def test_a_top_app_for_another_day_is_ignored(tmp_path) -> None:

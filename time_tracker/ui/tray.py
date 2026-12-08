@@ -1153,6 +1153,18 @@ class TrayApp:
             closed.close_reason or "unknown",
             closed.close_source or "unknown",
         )
+        # The Server knows exactly when the session ended. Without it the row
+        # keeps a NULL clock-out, and the window builder skips a closed session
+        # with no end — so the session vanished from the day's worked total.
+        try:
+            if self.db.set_remote_work_session_checkout(attendance_id, closed.clock_out_utc):
+                logger.info(
+                    "Recorded the Server clock-out for session %s at %s.",
+                    attendance_id,
+                    closed.clock_out_utc,
+                )
+        except Exception as exc:
+            logger.warning("Could not record the clock-out for session %s: %s", attendance_id, exc)
         if already_announced:
             return
         message, title = self._clockout_notification(closed.close_reason)

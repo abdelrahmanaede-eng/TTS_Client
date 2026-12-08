@@ -680,8 +680,20 @@ class DayMetrics:
 
 
 def format_duration_hm(seconds: int) -> str:
-    """Format seconds into e.g. '5h 20m' or '0h 42m'."""
-    total_minutes = max(0, int(round(seconds / 60.0)))
+    """Format seconds into e.g. ``'5h 20m'`` or ``'0h 42m'``.
+
+    Whole minutes, **truncated** — the same rule the Server applies to its
+    ``formatted`` fields. Rounding here made the tray and the dashboard disagree
+    by a minute for the same value (90 s read ``0h 02m`` locally and ``0h 01m``
+    on the dashboard, which prints the Server's string).
+
+    A duration that happened is never zero: anything under a minute reads
+    ``0h 01m``, so a 5-second visit does not look like no time at all.
+    """
+    total = max(0, int(seconds))
+    total_minutes = total // 60
+    if total > 0 and total_minutes == 0:
+        total_minutes = 1
     hours = total_minutes // 60
     minutes = total_minutes % 60
     return f"{hours}h {minutes:02d}m"

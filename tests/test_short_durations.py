@@ -53,3 +53,29 @@ def test_second_tooltips_round_up_through_one_helper() -> None:
 
 def test_the_apps_card_no_longer_prints_the_raw_server_string() -> None:
     assert "esc(fmtDur(item.formatted))" not in DASHBOARD_TEMPLATE
+
+
+def test_the_python_formatter_matches_the_server_rule() -> None:
+    """The tray, the dashboard and the Server must never disagree by a minute.
+
+    ``format_duration_hm`` used to round, so 90 seconds read ``0h 02m`` in the
+    tray and ``0h 01m`` on the dashboard (which prints the Server's string), and
+    5 seconds still read ``0h 00m`` — the zero this whole file is about.
+    """
+    from time_tracker.core.calculator import format_duration_hm
+
+    assert format_duration_hm(0) == "0h 00m"  # nothing happened
+    assert format_duration_hm(5) == "0h 01m"  # something did
+    assert format_duration_hm(59) == "0h 01m"
+    assert format_duration_hm(90) == "0h 01m"  # truncated, like the Server
+    assert format_duration_hm(3599) == "0h 59m"
+    assert format_duration_hm(3600) == "1h 00m"
+    assert format_duration_hm(5 * 3600 + 20 * 60) == "5h 20m"
+
+
+def test_a_slice_inside_a_block_uses_seconds_below_a_minute() -> None:
+    """Parts must not sum to more than the block they sit in."""
+    body = _fn_body("fmtSlice")
+    assert "sec < 60" in body
+    assert "t('unit.sec')" in body
+    assert "fmtSlice(x.sec)" in DASHBOARD_TEMPLATE

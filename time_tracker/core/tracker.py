@@ -504,15 +504,17 @@ class ActivityTracker:
         ``Today: 1h 51m`` next to ``Top App: Code.exe (0h 04m)`` is not two
         numbers about one day — the total came from the Server (which knows the
         morning session) and the app from this PC's database (which only knows
-        what it captured). When the displayed total is the Server's, the app
-        comes from the Server too.
+        what it captured).
+
+        The Server's app is preferred whenever it is known for today, even while
+        the live local total is ahead of the Server's figure. Tying the two
+        together made the line flip between two apps every refresh: the local
+        total overtakes the Server's during active work, then the Server's
+        recomputation overtakes it again. A label that covers the whole day is
+        worth more than one that matches the last few minutes.
         """
         server_top = self._server_today_top_app
-        if (
-            server_top is not None
-            and self._server_today_top_app_date == self._now_dt_fn().date()
-            and self._server_total_leads()
-        ):
+        if server_top is not None and self._server_today_top_app_date == self._now_dt_fn().date():
             label, seconds = server_top
             return f"{label} ({format_duration_hm(seconds)})"
         if self._today_app_usage:
@@ -1302,9 +1304,12 @@ class ActivityTracker:
                 # next restart would not restore the gate.
                 self._persist_session_today(True)
             # The Server total belongs to the finished day; yesterday's figure
-            # must never seed the new day's tray total.
+            # must never seed the new day's tray total — and the app that came
+            # with it must not outlive it either.
             self._server_today_worked_seconds = None
             self._server_today_worked_date = None
+            self._server_today_top_app = None
+            self._server_today_top_app_date = None
             self._clear_pause()
             self._reset_presence_cycle(now_time_wall)
             open_ot = self.db.get_open_session("overtime")

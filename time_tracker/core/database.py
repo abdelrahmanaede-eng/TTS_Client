@@ -29,7 +29,7 @@ T = TypeVar("T")
 
 # Schema version written to the schema_version table. Bump it whenever a
 # migration is added; migrations themselves stay idempotent.
-SCHEMA_VERSION = 14  # v14: `remote_activity_segments.context` (uploaded tab/meeting label)
+SCHEMA_VERSION = 15  # v15: a closed Remote Work session keeps its `check_out_utc`
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS schema_version (
@@ -628,6 +628,29 @@ class Database:
                 if projects_migrated:
                     logger.info("Projects table migrated to the Server-keyed cache schema.")
 
+                # 7. Closed Remote Work sessions keep their end (v15). A
+                # clock-out used to only flip `is_open`, leaving
+                # `check_out_utc` NULL — and the window builder skips a closed
+                # session without an end, so every clock-out erased that
+                # session from the day's worked total. `last_seen_utc` was
+                # written at the moment of the close, so it is the right
+                # repair value. Idempotent: only NULL ends are touched.
+                cursor.execute(
+                    """
+                    UPDATE remote_work_sessions
+                    SET check_out_utc = last_seen_utc
+                    WHERE is_open = 0
+                      AND check_out_utc IS NULL
+                      AND last_seen_utc IS NOT NULL
+                      AND last_seen_utc >= check_in_utc
+                    """
+                )
+                if cursor.rowcount:
+                    logger.info(
+                        "Repaired %d closed Remote Work session(s) with a missing clock-out.",
+                        cursor.rowcount,
+                    )
+
                 # MAX, not assignment: a build that is older than the database
                 # (an update that kept an old process around, or a downgrade)
                 # must never stamp its own lower version back onto a schema it
@@ -1091,7 +1114,7 @@ class Database:
                     project_id = excluded.project_id,
                     project_name = excluded.project_name,
                     check_in_utc = excluded.check_in_utc,
-                    check_out_utc = excluded.check_out_utc,
+                    check_out_utc = COALESCE(excluded.check_out_utc, remote_work_sessions.check_out_utc),
                     is_open = excluded.is_open,
                     tracker_allowed = excluded.tracker_allowed,
                     last_seen_utc = excluded.last_seen_utc,
@@ -1116,9 +1139,19 @@ class Database:
         self._execute_with_retry(op)
         self._remote_session_spans_cache = None
 
-    def clear_active_remote_work_sessions(self, *, source: str) -> None:
-        """Mark server snapshots as closed; keep historical snapshots for audit/reconciliation."""
+    def clear_active_remote_work_sessions(
+        self, *, source: str, check_out_utc: str | None = None
+    ) -> None:
+        """Mark server snapshots as closed; keep historical snapshots for audit/reconciliation.
+
+        ``check_out_utc`` is the Server's own close time when it reported one and
+        falls back to now, which is when this client learned the session ended.
+        A closed session with no end is skipped by
+        :meth:`get_remote_work_session_windows`, so leaving it NULL erased the
+        session from the day's worked total on every clock-out.
+        """
         now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        closed_at = str(check_out_utc or now_utc)
 
         def op(conn: sqlite3.Connection) -> None:
             cursor = conn.cursor()
@@ -1126,16 +1159,48 @@ class Database:
                 """
                 UPDATE remote_work_sessions
                 SET is_open = 0,
+                    check_out_utc = COALESCE(check_out_utc, ?),
                     last_seen_utc = ?,
                     source = ?,
                     reconciled_utc = ?
                 WHERE is_open = 1
                 """,
-                (now_utc, source, now_utc),
+                (closed_at, now_utc, source, now_utc),
             )
 
         self._execute_with_retry(op)
         self._remote_session_spans_cache = None
+
+    def set_remote_work_session_checkout(
+        self, attendance_id: str, check_out_utc: str | None
+    ) -> bool:
+        """Record the Server's own close time for one session (idempotent).
+
+        Returns ``True`` when a row was updated. An existing value always wins:
+        the Server's ``clock_out_utc`` is authoritative, and a later
+        "clear the open sessions" pass must not overwrite it with "now".
+        """
+        text = str(check_out_utc or "").strip()
+        if not text:
+            return False
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                UPDATE remote_work_sessions
+                SET check_out_utc = COALESCE(check_out_utc, ?),
+                    reconciled_utc = ?
+                WHERE attendance_id = ?
+                """,
+                (text, now_utc, str(attendance_id)),
+            )
+            return cursor.rowcount > 0
+
+        updated = self._execute_with_retry(op)
+        self._remote_session_spans_cache = None
+        return bool(updated)
 
     def get_remote_work_session_tracker_allowed(self, attendance_id: str) -> bool | None:
         """Return the persisted trackerAllowed snapshot, or None if unknown."""
