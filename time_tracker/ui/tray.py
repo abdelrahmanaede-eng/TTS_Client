@@ -218,9 +218,59 @@ def _server_worked_seconds_for_day(dashboard: Any, day: date) -> int | None:
     return None
 
 
+def _server_top_app_for_day(dashboard: Any, day: date) -> tuple[str, int] | None:
+    """Read the Server's busiest app for ``day``: ``("chrome.exe · YouTube", 2520)``.
+
+    The tray summary shows the day total and the day's top app on two adjacent
+    lines. When the total is the Server's, the app has to be the Server's too —
+    otherwise the pair reads ``Today: 1h 51m`` / ``Top App: Code.exe (0h 04m)``,
+    which looks like a bug rather than two different scopes.
+
+    ``Idle / System`` is skipped: it is the absence of an app, not the busiest
+    one. The tab context is appended when the Server sends it, so the line reads
+    ``chrome.exe · Bussma`` like the dashboard does.
+    """
+    if dashboard is None:
+        return None
+    payload: Any = dashboard if isinstance(dashboard, dict) else getattr(dashboard, "payload", None)
+    if not isinstance(payload, dict):
+        return None
+    day_key = day.isoformat()
+    days = getattr(dashboard, "days", None)
+    if not isinstance(days, dict):
+        raw_days = payload.get("days")
+        days = raw_days if isinstance(raw_days, dict) else None
+
+    usage: Any = None
+    row = days.get(day_key) if isinstance(days, dict) else None
+    if isinstance(row, dict):
+        usage = row.get("app_usage")
+    if not isinstance(usage, list):
+        selected = payload.get("selected_date")
+        if selected is None or selected == day_key:
+            usage = payload.get("app_usage")
+    if not isinstance(usage, list):
+        return None
+
+    best: tuple[str, int] | None = None
+    for item in usage:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("app_name") or "").strip()
+        seconds = item.get("active_seconds")
+        if not name or isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+            continue
+        if "idle" in name.casefold():
+            continue
+        context = str(item.get("context") or "").strip()
+        label = f"{name} · {context}" if context else name
+        if best is None or int(seconds) > best[1]:
+            best = (label, int(seconds))
+    return best
+
+
 def get_asset_path(filename: str) -> Path:
     return get_app_root() / "assets" / filename
-
 
 def create_fallback_icon(hex_color: str) -> Image.Image:
     img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
@@ -1489,11 +1539,22 @@ class TrayApp:
         with self._mc_banner_lock:
             info = self._mc_state_machine.remote_active_info
             started_at = info.started_at_utc if info else None
+            # The banner counts the day, not this attendance: after a lunch
+            # clock-out the hours already worked must still be there.
+            tracker = getattr(self, "tracker", None)
+            day_total = getattr(tracker, "today_total_seconds", None)
+            day_total_provider = (
+                (lambda: tracker.today_total_seconds)
+                if tracker is not None and day_total is not None
+                else None
+            )
             try:
                 if self._mc_banner is not None:
                     # A banner created in warning mode had no Hide callback.
                     self._mc_banner.set_on_hide(self._handle_mc_hide)
-                    self._mc_banner.switch_to_remote_active(project_name, started_at, lang)
+                    self._mc_banner.switch_to_remote_active(
+                        project_name, started_at, lang, day_total_provider=day_total_provider
+                    )
                     return
                 root = get_ui_root()
                 if root is None:
@@ -1504,7 +1565,9 @@ class TrayApp:
                     project_name=project_name,
                     on_hide=self._handle_mc_hide,
                 )
-                banner.switch_to_remote_active(project_name, started_at, lang)
+                banner.switch_to_remote_active(
+                    project_name, started_at, lang, day_total_provider=day_total_provider
+                )
                 self._mc_banner = banner
             except Exception as exc:
                 logger.exception("Could not show Remote Active Banner: %s", exc)
@@ -2569,9 +2632,12 @@ class TrayApp:
             seconds = _server_worked_seconds_for_day(dashboard, today)
             if seconds is None:
                 logger.debug("Server today total is unavailable for %s.", today.isoformat())
-                return
-            self.tracker.set_server_today_worked_seconds(seconds, today)
-            logger.debug("Server today total for %s: %ds.", today.isoformat(), seconds)
+            else:
+                self.tracker.set_server_today_worked_seconds(seconds, today)
+                logger.debug("Server today total for %s: %ds.", today.isoformat(), seconds)
+            # Same payload, same day: the busiest app travels with the total so
+            # the two tray lines never describe different scopes.
+            self.tracker.set_server_today_top_app(_server_top_app_for_day(dashboard, today), today)
         except TrackerReauthenticationRequired as exc:
             logger.warning("Today total needs sign-in again: %s", exc.code)
         except TrackerApiError as exc:

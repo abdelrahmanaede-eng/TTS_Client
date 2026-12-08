@@ -824,6 +824,7 @@ TRANSLATIONS["en"].update({
     "banner_remote_active_project": "Project: {project}",
     "banner_remote_started_at": "Started at: {time}",
     "banner_duration": "Duration: {duration}",
+    "banner_today": "Today: {duration}",
     "banner_btn_hide": "Hide",
     "optout_confirm_title": "Are you sure?",
     "optout_confirm_message": (
@@ -870,6 +871,7 @@ TRANSLATIONS["ar"].update({
     "banner_remote_active_project": "المشروع: {project}",
     "banner_remote_started_at": "بدأت من: {time}",
     "banner_duration": "المدة: {duration}",
+    "banner_today": "اليوم: {duration}",
     "banner_btn_hide": "إخفاء",
     "optout_confirm_title": "متأكد؟",
     "optout_confirm_message": (

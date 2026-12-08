@@ -66,6 +66,12 @@ class MissingClockinBanner:
         self._window: tk.Toplevel | None = None
         self._live_timer_id: str | None = None
         self._start_utc: datetime | None = None
+        #: Live day total: the banner shows how much of the day is worked, not
+        #: how long this one attendance has been open. A clock-out and clock-in
+        #: at lunch must not restart the day at 00:00:00.
+        self._day_total_provider: Callable[[], int] | None = None
+        self._day_base_seconds: int = 0
+        self._day_base_at: datetime | None = None
         #: Pointer offset captured on press, so a borderless window can be moved.
         self._drag_offset: tuple[int, int] | None = None
         self._build(parent)
@@ -319,7 +325,12 @@ class MissingClockinBanner:
     # ── Remote Active mode ───────────────────────────────────────────────────
 
     def switch_to_remote_active(
-        self, project_name: str | None, started_at_utc: str | None, lang: str
+        self,
+        project_name: str | None,
+        started_at_utc: str | None,
+        lang: str,
+        *,
+        day_total_provider: Callable[[], int] | None = None,
     ) -> None:
         if self._window is None:
             return
@@ -391,10 +402,21 @@ class MissingClockinBanner:
         )
         self._status_label.pack(fill="x")
 
-        # Duration measures the session, not the banner: a session that has
-        # been open for five hours must not restart at 00:00:00 because the app
-        # was restarted or the banner was hidden and re-shown.
+        # The clock runs on the day, not on this attendance. A session that
+        # starts at 13:09 after a lunch clock-out must show the hours already
+        # worked today — "Duration: 00:00:20" reads as if the morning was lost.
+        # The provider is re-read on every tick, so the Server's total (fetched
+        # on its own cycle) raises the number as soon as it arrives, and
+        # ``base + elapsed`` keeps the seconds moving between those fetches.
         self._start_utc = started_at or datetime.now(timezone.utc)
+        self._day_total_provider = day_total_provider
+        self._day_base_seconds = 0
+        self._day_base_at = datetime.now(timezone.utc)
+        if day_total_provider is not None:
+            try:
+                self._day_base_seconds = max(0, int(day_total_provider() or 0))
+            except Exception:
+                self._day_base_seconds = 0
         self._tick_duration(inner, lang)
         ttk.Button(
             inner,
@@ -415,20 +437,36 @@ class MissingClockinBanner:
         def _update() -> None:
             if self._window is None:
                 return
-            if self._start_utc is not None:
-                elapsed = int((datetime.now(timezone.utc) - self._start_utc).total_seconds())
-                hours, remainder = divmod(elapsed, 3600)
-                minutes, seconds = divmod(remainder, 60)
+            now = datetime.now(timezone.utc)
+            session_elapsed = (
+                int((now - self._start_utc).total_seconds()) if self._start_utc is not None else 0
+            )
+            shown = max(0, session_elapsed)
+            key = "banner_duration"
+            if self._day_total_provider is not None and self._day_base_at is not None:
+                # The day's worked time so far. ``max`` of the live figure and
+                # the interpolation keeps it truthful: the provider only
+                # refreshes on the tracker's cycle, and the interpolation only
+                # knows about this banner's lifetime. A day total that is still
+                # unknown (the Server has not answered yet) leaves the session
+                # counter in place rather than printing "Today: 00:00:00".
                 try:
-                    duration_label.config(
-                        text=t(
-                            "banner_duration",
-                            lang,
-                            duration=f"{hours:02d}:{minutes:02d}:{seconds:02d}",
-                        )
-                    )
-                except tk.TclError:
-                    return
+                    live = max(0, int(self._day_total_provider() or 0))
+                except Exception:
+                    live = 0
+                grown = self._day_base_seconds + int((now - self._day_base_at).total_seconds())
+                day_total = max(live, grown)
+                if day_total > 0:
+                    shown = day_total
+                    key = "banner_today"
+            hours, remainder = divmod(max(0, shown), 3600)
+            minutes, seconds = divmod(remainder, 60)
+            try:
+                duration_label.config(
+                    text=t(key, lang, duration=f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+                )
+            except tk.TclError:
+                return
             # Schedule on the Toplevel, not on the child label: an ``after``
             # registered on a child makes Toplevel.destroy() fail with
             # "can't delete Tcl command" and leaves the banner stuck open.

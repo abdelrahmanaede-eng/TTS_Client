@@ -427,6 +427,12 @@ class ActivityTracker:
         # recorded instead of 0.
         self._server_today_worked_seconds: int | None = None
         self._server_today_worked_date: date | None = None
+        #: The Server's busiest app for today, as ``(label, seconds)``. Kept
+        #: beside the Server total so the two lines of the tray summary always
+        #: describe the same day: a total that knows about the morning next to
+        #: a "Top App" that only knows what this PC captured reads as a bug.
+        self._server_today_top_app: tuple[str, int] | None = None
+        self._server_today_top_app_date: date | None = None
 
         # Local pause and reminders
         self._pause_until_ts: int | None = None
@@ -493,10 +499,33 @@ class ActivityTracker:
 
     @property
     def top_app_formatted(self) -> str:
+        """The day's busiest app, from the same source as the day's total.
+
+        ``Today: 1h 51m`` next to ``Top App: Code.exe (0h 04m)`` is not two
+        numbers about one day — the total came from the Server (which knows the
+        morning session) and the app from this PC's database (which only knows
+        what it captured). When the displayed total is the Server's, the app
+        comes from the Server too.
+        """
+        server_top = self._server_today_top_app
+        if (
+            server_top is not None
+            and self._server_today_top_app_date == self._now_dt_fn().date()
+            and self._server_total_leads()
+        ):
+            label, seconds = server_top
+            return f"{label} ({format_duration_hm(seconds)})"
         if self._today_app_usage:
             top = self._today_app_usage[0]
             return f"{top.label} ({top.formatted})"
         return "None"
+
+    def _server_total_leads(self) -> bool:
+        """True when the tray total being shown is the Server's, not the local one."""
+        metrics = self._today_metrics
+        local_seconds = metrics.worked_seconds if metrics else 0
+        server_seconds = self._server_today_worked_seconds
+        return server_seconds is not None and server_seconds > local_seconds
 
     @property
     def current_app_label(self) -> str:
@@ -565,9 +594,8 @@ class ActivityTracker:
             return 0
         metrics = self._today_metrics
         local_seconds = metrics.worked_seconds if metrics else 0
-        server_seconds = self._server_today_worked_seconds
-        if server_seconds is not None and server_seconds > local_seconds:
-            return server_seconds
+        if self._server_total_leads():
+            return int(self._server_today_worked_seconds or 0)
         return local_seconds
 
     @property
@@ -805,6 +833,39 @@ class ActivityTracker:
             return
         self._server_today_worked_seconds = value
         self._server_today_worked_date = stored_date
+        if self.on_state_change:
+            try:
+                self.on_state_change()
+            except Exception as exc:
+                logger.error("Error in on_state_change: %s", exc)
+
+    @_command
+    def set_server_today_top_app(
+        self, top_app: tuple[str, int] | None, day: date | None = None
+    ) -> None:
+        """Apply the Server's busiest app for ``day`` (``None`` clears it).
+
+        ``top_app`` is ``(label, seconds)``, where ``label`` already carries the
+        tab context (``chrome.exe · YouTube``). Kept in step with
+        :meth:`set_server_today_worked_seconds`: a day total that knows about the
+        morning must not sit next to an app list that does not.
+        """
+        today = self._now_dt_fn().date()
+        target = day or today
+        value: tuple[str, int] | None = None
+        if top_app is not None and target == today:
+            try:
+                label = str(top_app[0]).strip()
+                seconds = max(0, int(top_app[1]))
+            except (TypeError, ValueError, IndexError):
+                label, seconds = "", 0
+            if label:
+                value = (label, seconds)
+        stored_date = today if value is not None else None
+        if value == self._server_today_top_app and stored_date == self._server_today_top_app_date:
+            return
+        self._server_today_top_app = value
+        self._server_today_top_app_date = stored_date
         if self.on_state_change:
             try:
                 self.on_state_change()

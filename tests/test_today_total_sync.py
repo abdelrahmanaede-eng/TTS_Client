@@ -24,7 +24,7 @@ from time_tracker.core.config import Config
 from time_tracker.core.database import Database
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.system.tts_api import TrackerClientDashboard
-from time_tracker.ui.tray import TrayApp, _server_worked_seconds_for_day
+from time_tracker.ui.tray import TrayApp, _server_top_app_for_day, _server_worked_seconds_for_day
 
 
 class Clock:
@@ -335,3 +335,89 @@ def test_mirroring_attendance_kicks_the_sync(tmp_path) -> None:
 
     assert tracker.session_today is True
     assert tracker.today_total_seconds == 3 * 3600
+
+
+# ---------------------------------------------------------------------------
+# The top app must describe the same day as the total above it
+# ---------------------------------------------------------------------------
+
+
+def _payload_with_apps(day: date, worked_hours: float, apps: list[dict[str, Any]]) -> dict[str, Any]:
+    payload = _dashboard_payload(day, worked_hours)
+    payload["days"][day.isoformat()]["app_usage"] = apps
+    payload["app_usage"] = apps
+    return payload
+
+
+def test_the_top_app_comes_from_the_server_when_the_total_does(tmp_path) -> None:
+    """``Today: 1h 51m`` over ``Top App: Code.exe (0h 04m)`` is two different days.
+
+    The total knows about the morning session because it came from the Server;
+    the app came from this PC's database, which only captured the afternoon.
+    """
+    clock = Clock(datetime(2026, 11, 9, 13, 30, 0))
+    tracker, _db = _tracker(tmp_path, clock)
+    tracker.set_clocked_in(True)
+    tracker._refresh_metrics(force=True)
+
+    payload = _payload_with_apps(
+        clock.now().date(),
+        1.85,
+        [
+            {"app_name": "Idle / System", "active_seconds": 4000, "formatted": "1h 06m"},
+            {"app_name": "chrome.exe", "active_seconds": 2520, "formatted": "0h 42m", "context": "Bussma"},
+            {"app_name": "Code.exe", "active_seconds": 240, "formatted": "0h 04m"},
+        ],
+    )
+    tracker.set_server_today_worked_seconds(6660, clock.now().date())
+    tracker.set_server_today_top_app(_server_top_app_for_day(_dto(payload), clock.now().date()), clock.now().date())
+
+    assert tracker.top_app_formatted == "chrome.exe · Bussma (0h 42m)"
+
+
+def test_the_top_app_falls_back_to_local_when_the_local_total_leads(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, _db = _tracker(tmp_path, clock)
+    tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
+    tracker._tick()
+    clock.advance(600.0, with_input=True)
+    tracker._tick()
+    tracker._refresh_metrics(force=True)
+
+    # A stale Server figure must not drag the app list back with it.
+    tracker.set_server_today_worked_seconds(60, clock.now().date())
+    tracker.set_server_today_top_app(("chrome.exe", 30), clock.now().date())
+
+    assert tracker.top_app_formatted != "chrome.exe (0h 00m)"
+
+
+def test_a_top_app_for_another_day_is_ignored(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 12, 0, 0))
+    tracker, _db = _tracker(tmp_path, clock)
+
+    tracker.set_server_today_top_app(("chrome.exe", 3600), date(2026, 11, 8))
+
+    assert tracker._server_today_top_app is None
+
+
+def test_the_top_app_parser_skips_idle_and_keeps_the_context() -> None:
+    today = date(2026, 11, 9)
+    payload = _payload_with_apps(
+        today,
+        2.0,
+        [
+            {"app_name": "Idle / System", "active_seconds": 9000, "formatted": "2h 30m"},
+            {"app_name": "chrome.exe", "active_seconds": 900, "formatted": "0h 15m", "context": "YouTube"},
+            {"app_name": "Code.exe", "active_seconds": 600, "formatted": "0h 10m"},
+        ],
+    )
+
+    assert _server_top_app_for_day(_dto(payload), today) == ("chrome.exe · YouTube", 900)
+
+
+def test_a_payload_without_app_usage_yields_no_top_app() -> None:
+    today = date(2026, 11, 9)
+
+    assert _server_top_app_for_day(_dto(_dashboard_payload(today, 3.0)), today) is None
+    assert _server_top_app_for_day(None, today) is None

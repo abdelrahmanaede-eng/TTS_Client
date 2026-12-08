@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import threading
 import tkinter as tk
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from unittest import mock
 
@@ -20,6 +20,9 @@ def test_duration_timer_is_registered_on_the_toplevel() -> None:
     banner._window = mock.MagicMock()
     banner._live_timer_id = None
     banner._start_utc = datetime.now(timezone.utc)
+    banner._day_total_provider = None
+    banner._day_base_seconds = 0
+    banner._day_base_at = None
     label = mock.MagicMock()
 
     with mock.patch("time_tracker.ui.banner.tk.Label", return_value=label):
@@ -297,3 +300,42 @@ def test_an_idle_close_keeps_the_five_minute_wording() -> None:
     assert "banner_auto_closed_title" in keys
     assert "banner_auto_closed_message" in keys
     assert "banner_quit_closed_title" not in keys
+
+
+def test_the_banner_counts_the_day_not_this_attendance() -> None:
+    """A clock-out and clock-in at lunch must not restart the day at 00:00:00.
+
+    The banner used to count from the attendance's own start, so after a lunch
+    clock-out it read "Duration: 00:00:20" while the morning was already worked.
+    """
+    banner = object.__new__(MissingClockinBanner)
+    banner._window = mock.MagicMock()
+    banner._live_timer_id = None
+    banner._start_utc = datetime.now(timezone.utc) - timedelta(seconds=20)
+    banner._day_total_provider = lambda: 6660  # 1h 51m already worked today
+    banner._day_base_seconds = 6660
+    banner._day_base_at = datetime.now(timezone.utc) - timedelta(seconds=20)
+    label = mock.MagicMock()
+
+    with mock.patch("time_tracker.ui.banner.tk.Label", return_value=label):
+        banner._tick_duration(mock.MagicMock(), "en")
+
+    text = label.config.call_args.kwargs["text"]
+    assert text.startswith("Today: 01:51:"), text
+
+
+def test_without_a_day_total_the_banner_still_counts_the_session() -> None:
+    banner = object.__new__(MissingClockinBanner)
+    banner._window = mock.MagicMock()
+    banner._live_timer_id = None
+    banner._start_utc = datetime.now(timezone.utc) - timedelta(seconds=20)
+    banner._day_total_provider = None
+    banner._day_base_seconds = 0
+    banner._day_base_at = None
+    label = mock.MagicMock()
+
+    with mock.patch("time_tracker.ui.banner.tk.Label", return_value=label):
+        banner._tick_duration(mock.MagicMock(), "en")
+
+    text = label.config.call_args.kwargs["text"]
+    assert text.startswith("Duration: 00:00:"), text
