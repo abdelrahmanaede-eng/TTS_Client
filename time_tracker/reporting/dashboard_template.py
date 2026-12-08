@@ -1601,6 +1601,26 @@ function fmtDur(value) {
   return s;
 }
 
+/* The Server formats durations to whole hours and minutes, so any visit under a
+   minute arrives as "0h 00m" and the page printed "0 س 00 د": Chrome was open
+   for 40 seconds, the row was there, and the time read as nothing. A slice of
+   time that happened is never shown as zero — it rounds up to one minute. The
+   rounding is applied to the Server's own string, so both languages keep the
+   same shape they always had. */
+function fmtShortDur(seconds, formatted) {
+  const sec = Number(seconds);
+  if (isFinite(sec) && sec > 0 && sec < 60) return fmtDur('0h 01m');
+  return fmtDur(formatted);
+}
+
+/* Seconds to whole minutes, rounded up: a slice of time that happened is never
+   reported as zero minutes. ``0`` stays ``0`` — an empty block is not a minute. */
+function fmtSecs(seconds) {
+  const sec = Number(seconds);
+  if (!isFinite(sec) || sec <= 0) return 0;
+  return Math.max(1, Math.round(sec / 60));
+}
+
 /* =====================================================================
    2. Data state
    ===================================================================== */
@@ -2027,7 +2047,7 @@ function renderApps() {
       '<div class="app-header">' +
         '<span class="app-name" title="' + esc(label) + '"><span class="app-dot" style="background:' + esc(color) + '"></span>' +
           '<span class="app-name-text">' + nameHtml + '</span></span>' +
-        '<span>' + esc(fmtDur(item.formatted)) + ' · ' + esc(item.percentage) + '%</span>' +
+        '<span>' + esc(fmtShortDur(item.active_seconds, item.formatted)) + ' · ' + esc(item.percentage) + '%</span>' +
       '</div>' +
       '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(item.percentage) || 0) + '%;background:' + esc(color) + '"></div></div>';
     container.appendChild(div);
@@ -2160,7 +2180,9 @@ function renderSessions() {
 
   filtered.forEach(s => {
     const cat = String(s.category || s.type || 'work').toLowerCase().replace(/[^a-z-]/g, '');
-    const durDisplay = s.duration_formatted ? fmtDur(s.duration_formatted) : (s.duration_min + ' ' + t('unit.min'));
+    const durDisplay = s.duration_formatted
+      ? fmtShortDur(Number(s.duration_min) * 60, s.duration_formatted)
+      : (s.duration_min + ' ' + t('unit.min'));
     const badgeKey = 'badge.' + cat;
     const badgeText = I18N[LANG][badgeKey] ? t(badgeKey) : (s.type || '');
     const extras = (cat === 'work' || cat === 'worked' || cat === 'overtime')
@@ -2168,7 +2190,7 @@ function renderSessions() {
       : [];
     let extraHtml = '';
     if (extras.length) {
-      const asText = x => esc(x.app) + ' ' + Math.max(1, Math.round(x.sec / 60)) + ' ' + esc(t('unit.min'));
+      const asText = x => esc(x.app) + ' ' + fmtSecs(x.sec) + ' ' + esc(t('unit.min'));
       const shown = extras.slice(0, 3).map(asText).join(' · ');
       const full = extras.map(asText).join(' · ');
       extraHtml = '<div class="block-apps" title="' + full + '">' + shown + '</div>';
@@ -2275,7 +2297,7 @@ function renderTimeline() {
           showTooltip(e,
             '<strong>' + esc(blockLabel(b)) + '</strong><br>' +
             esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
-            esc(t('tip.duration')) + ': ' + Math.round(Number(b.duration_sec || 0) / 60) + ' ' + esc(t('unit.min')) +
+            esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min')) +
             (b.note ? '<br>' + esc(t('tip.note')) + ': ' + esc(b.note) : '') +
             (b.reason ? '<br>' + esc(t('tip.reason')) + ': ' + esc(b.reason) : '')
           );
@@ -2305,7 +2327,7 @@ function renderTimeline() {
           showTooltip(e,
             '<strong>' + esc(b.app) + '</strong><br>' +
             esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
-            esc(t('tip.duration')) + ': ' + Math.round(Number(b.duration_sec || 0) / 60) + ' ' + esc(t('unit.min'))
+            esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min'))
           );
         });
         el.addEventListener('mouseleave', hideTooltip);
@@ -2652,8 +2674,9 @@ function formatOfficialMinutes(minutes) {
   const value = Number(minutes || 0);
   // Reuse the shared duration formatter so the Official tab localises and
   // isolates the units exactly like the rest of the dashboard ("2 س 35 د",
-  // not "2س 35د" and never "2 د 35 س").
-  return fmtDur(hoursToHM(value / 60));
+  // not "2س 35د" and never "2 د 35 س"). A fractional minute (40 seconds is
+  // 0.67) goes through fmtShortDur so it reads as one minute, not zero.
+  return fmtShortDur(value * 60, hoursToHM(value / 60));
 }
 
 function officialNum(value) {
@@ -3039,7 +3062,7 @@ async function fetchOfficialDashboardData(showLoading) {
               showTooltip(e,
                 '<strong>🤝 ' + esc(t('tip.meeting')) + (b.app ? ' — ' + esc(b.app) : '') + '</strong><br>' +
                 esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
-                esc(t('tip.duration')) + ': ' + Math.round(Number(b.duration_sec || 0) / 60) + ' ' + esc(t('unit.min')) +
+                esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min')) +
                 (b.note ? '<br>' + esc(t('tip.note')) + ': ' + esc(b.note) : '')
               );
             });

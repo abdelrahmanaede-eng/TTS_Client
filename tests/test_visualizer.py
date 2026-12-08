@@ -570,7 +570,9 @@ class TestArabicDurationBidi(unittest.TestCase):
         )
 
     def test_official_minutes_reuse_the_shared_formatter(self):
-        self.assertIn("return fmtDur(hoursToHM(value / 60));", self.template)
+        """Still the shared formatter — now via fmtShortDur, which rounds a
+        fractional minute up instead of printing 40 seconds as zero."""
+        self.assertIn("return fmtShortDur(value * 60, hoursToHM(value / 60));", self.template)
 
     def test_arabic_units_follow_their_own_numbers(self):
         """The logical string is hour, then its unit, then minutes, then unit."""
