@@ -18,7 +18,9 @@ from datetime import datetime, timezone
 import pytest
 
 from time_tracker.core.remote_eligibility import (
+    plan_active_window,
     plan_shift_window,
+    resolve_shift_window,
     select_remote_plan,
 )
 from time_tracker.system.tts_api import (
@@ -143,6 +145,67 @@ def test_a_plan_without_clock_times_has_no_window() -> None:
     plan = _plan(clock_in=None, clock_out=None, week=())
 
     assert plan_shift_window(plan, _utc(12, 30)) == (None, None)
+
+
+# --- the window that contains now (night shifts) --------------------------
+#
+# Field report 2026-12-07: the employee's own plan is 21:30-17:00 in Cairo, and
+# at 16:47 the Desktop raised no missing clock-in banner. plan_shift_window
+# anchors the start to *today*, so it answered "tonight 21:30 - tomorrow 17:00",
+# which does not contain 16:47 — while the shift they were in the middle of had
+# begun the night before.
+
+
+def _night_plan() -> TrackerAttendancePlan:
+    return _plan(
+        clock_in="21:30:00",
+        clock_out="17:00:00",
+        week=_week("21:30:00", "17:00:00"),
+    )
+
+
+def test_the_shift_that_started_yesterday_covers_this_afternoon() -> None:
+    """16:47 Cairo on Monday: inside Sunday 21:30 - Monday 17:00."""
+    now = _utc(14, 47, day=7)
+
+    start, end = plan_active_window(_night_plan(), now)
+
+    assert start == datetime(2026, 12, 6, 19, 30, tzinfo=timezone.utc)  # Sun 21:30 Cairo
+    assert end == datetime(2026, 12, 7, 15, 0, tzinfo=timezone.utc)  # Mon 17:00 Cairo
+    assert start <= now < end
+
+
+def test_the_gap_between_two_night_shifts_has_no_window() -> None:
+    """18:00 Cairo: the shift ended at 17:00 and tonight's starts at 21:30."""
+    assert plan_active_window(_night_plan(), _utc(16, 0, day=7)) == (None, None)
+
+
+def test_a_day_off_still_ends_the_shift_that_started_yesterday() -> None:
+    """Friday is a weekend day, but Thursday's 21:30 shift runs into it."""
+    friday_morning = _utc(8, 0, day=4)
+
+    start, end = plan_active_window(_night_plan(), friday_morning)
+
+    assert start is not None and end is not None
+    assert start <= friday_morning < end
+
+
+def test_a_normal_day_shift_is_never_matched_from_yesterday() -> None:
+    """09:00-17:00 ends before midnight, so yesterday's window is long gone."""
+    plan = _plan(clock_in="09:00:00", clock_out="17:00:00", week=_week("09:00:00", "17:00:00"))
+
+    assert plan_active_window(plan, _utc(20, 0, day=7)) == (None, None)
+    assert plan_active_window(plan, _utc(8, 0, day=7)) != (None, None)
+
+
+def test_resolve_shift_window_returns_the_window_that_started_yesterday() -> None:
+    """The banner reads this, so the night shift must reach it too."""
+    now = _utc(14, 47, day=7)
+
+    start, end = resolve_shift_window(None, [_night_plan()], now, remote_only=True)
+
+    assert start is not None and end is not None
+    assert start <= now < end
 
 
 # --- choosing the plan ----------------------------------------------------

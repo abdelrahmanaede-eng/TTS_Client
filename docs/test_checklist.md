@@ -61,6 +61,17 @@ Latest verified result: **521 passed** (2026-12-01).
 8. Choose **I don't want to record work** → confirm the banner closes, nothing is recorded,
    and the tray entry from step 5 is still there.
 
+### A3. The work-day window is the one that contains now
+1. On a plan that crosses midnight (the field account is 21:30-17:00 Cairo), open TTS at
+   16:00 without clocking in. Confirm the banner appears, and that the log shows
+   `Shift window: <yesterday> 21:30 -> <today> 17:00 local (plans=1, remote_only=True,
+   hello_shift_date=…)` — the window that began **yesterday**, not tonight's.
+2. At 18:00 (the real gap between 17:00 and 21:30) confirm no banner appears, and the
+   log shows the upcoming window instead.
+3. Confirm `Shift window: none (plans=…, remote_only=…, hello_shift_date=…)` appears
+   only when no window can be resolved, and that the line names which input was
+   missing. That line is the only evidence a silent banner leaves behind.
+
 ### B. Clocked in
 1. Clock in through ERP/Mobile until the Server reports active attendance.
 2. Confirm the tray total starts incrementing from local captured activity.

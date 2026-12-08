@@ -368,14 +368,17 @@ def _parse_clock(value: object):
 def plan_shift_window(
     plan: object | None, now_utc: datetime
 ) -> tuple[datetime | None, datetime | None]:
-    """Today's ``(startUtc, endUtc)`` for one attendance plan.
+    """The ``(startUtc, endUtc)`` of the work day that **starts** on ``now``'s date.
 
-    ``(None, None)`` means "no work day now": a day off, a plan without usable
+    ``(None, None)`` means "no work day": a day off, a plan without usable
     clock times, or an unusable time zone. The caller treats that exactly like
     an inactive shift, so an off day never raises the missing clock-in banner.
 
     A plan that ends before it starts is a night shift: the window runs into the
-    next local day instead of collapsing to zero length.
+    next local day instead of collapsing to zero length. For that reason this
+    function answers "when does the shift *beginning today* run", which is not
+    the same question as "is the employee inside a shift right now" — use
+    :func:`plan_active_window` for that.
     """
     now = as_utc(now_utc)
     if plan is None or now is None:
@@ -425,13 +428,44 @@ def plan_shift_window(
     return start_local.astimezone(timezone.utc), end_local.astimezone(timezone.utc)
 
 
+def plan_active_window(
+    plan: object | None, now_utc: datetime
+) -> tuple[datetime | None, datetime | None]:
+    """The window of ``plan`` that **contains** ``now``, or ``(None, None)``.
+
+    A shift that crosses midnight is stored on the day it *starts*. The
+    employee's own plan is ``21:30 - 17:00`` (``Africa/Cairo``, 2026-12-07), so
+    at 16:47 they are inside the window that began **yesterday** at 21:30 and
+    ends today at 17:00. :func:`plan_shift_window` answers "when does today's
+    shift run" and therefore returns tonight's 21:30 - tomorrow 17:00, which
+    contains 16:47 only by accident — it does not. Reading that one window is
+    what left the employee without a missing clock-in banner for the whole
+    morning and afternoon of a shift they were in the middle of.
+
+    Yesterday's window is checked only after today's, and only when it still
+    reaches ``now``; a normal 09:00-17:00 shift ends before midnight, so it can
+    never match from yesterday's anchor.
+    """
+    now = as_utc(now_utc)
+    if plan is None or now is None:
+        return None, None
+    for anchor in (now, now - timedelta(days=1)):
+        start, end = plan_shift_window(plan, anchor)
+        if start is None or end is None:
+            continue
+        if start <= now < end:
+            return start, end
+    return None, None
+
+
 def select_remote_plan(plans: Iterable[object] | None, now_utc: datetime) -> object | None:
     """Pick the plan the Desktop should follow: a remote one.
 
     A plan whose window covers ``now`` wins, so two remote projects never fight
-    over the banner. With none covering now the first remote plan is returned,
-    which keeps the window computation deterministic (and yields "no work day"
-    when today is a day off).
+    over the banner — including a night shift whose window began yesterday.
+    With none covering now the first remote plan is returned, which keeps the
+    window computation deterministic (and yields "no work day" when today is a
+    day off).
     """
     remote = [
         plan
@@ -443,8 +477,8 @@ def select_remote_plan(plans: Iterable[object] | None, now_utc: datetime) -> obj
     now = as_utc(now_utc)
     if now is not None:
         for plan in remote:
-            start, end = plan_shift_window(plan, now)
-            if start is not None and end is not None and start <= now < end:
+            start, end = plan_active_window(plan, now)
+            if start is not None and end is not None:
                 return plan
     return remote[0]
 
@@ -465,12 +499,21 @@ def resolve_shift_window(
     14:00-17:00, which made the Desktop ask for a clock-in before the remote
     work day had begun.
 
+    The plan's window **containing now** wins, so a night shift that began
+    yesterday still counts this morning (see :func:`plan_active_window`). When
+    no window contains now the plan's upcoming window is returned anyway, so the
+    caller still evaluates to "no shift right now" rather than to "no shift
+    today".
+
     The Server shift stays the fallback when no remote plan is known, so a
     failed or older plans endpoint never silences the reminder entirely.
     """
     if remote_only:
         plan = select_remote_plan(plans, now_utc)
         if plan is not None:
+            start, end = plan_active_window(plan, now_utc)
+            if start is not None and end is not None:
+                return start, end
             return plan_shift_window(plan, now_utc)
     return shift_window(shift)
 

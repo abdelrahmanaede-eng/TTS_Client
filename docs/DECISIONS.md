@@ -2567,3 +2567,94 @@ employee reads "try again later" where the truth is "clock in normally".
 - Still open, and worth a Server-side ticket: the **mobile** app is the surface the
   employee actually files overtime from, so these two rules must hold there as well.
   The Desktop can only speak for the Desktop.
+
+## 66. The banner was silent all afternoon: a night shift starts the day before (2026-12-07)
+
+### Report
+
+> «دلوقتي انا فتحت البرنامج و المفروض انا في وقت عمل في مشروع ريموتلي و مش عامل
+> clockin مظهرتليش لية رسالة تحذير ان انا مش عامل clockin.»
+
+The application started at 16:43, the employee was inside their remote working
+hours and not clocked in, and no missing clock-in banner appeared. Nothing in the
+log explained it: the only line was
+`Server capture eligibility: eligible=False reason=None (shift=False attendance=False overtime=False)`.
+
+### Evidence
+
+`GET api/projects/attendance-plans/me` for the signed-in employee (read-only, with
+the app's own device credentials) answers one remote plan:
+
+```
+project 15 "ai model" · workType remote · timeZoneId Africa/Cairo
+clockIn 21:30:00 · clockOut 17:00:00 · workingDays sun-thu
+today: { day: monday, isWorkingDay: true, clockIn: 21:30, clockOut: 17:00 }
+```
+
+**21:30 → 17:00 is a night shift**: it starts one evening and ends the next
+afternoon (19.5 hours, `dailyWorkingHours` 18.5 plus the one-hour break). At 16:47
+on Monday the employee is inside the window that began **Sunday at 21:30** and
+ends **Monday at 17:00**.
+
+### Root cause
+
+`plan_shift_window()` anchors the window's start to **the local date of `now`**:
+
+```python
+start_local = datetime.combine(local_now.date(), start_clock, tzinfo=local_tz)
+end_local   = datetime.combine(local_now.date(), end_clock, tzinfo=local_tz)
+if end_local <= start_local:
+    end_local += timedelta(days=1)          # a night shift runs into tomorrow
+```
+
+For 16:47 Monday it therefore answers "tonight 21:30 → tomorrow 17:00", which does
+not contain 16:47 → `shift_active=False` → the state machine never leaves `IDLE` →
+no banner. The `end += 1 day` line makes the window *last* into the next day but
+never makes it *start* the day before, so the function can only describe a night
+shift between 21:30 and midnight. **Every morning and afternoon of a night shift
+looked like a day off.**
+
+The same defect was already found and fixed for the overtime rule (§65), where
+`working_window()` checked yesterday's anchor by hand — the shift window, which
+the banner and the capture policy read, never got that fix. Two answers to the
+same question, one right and one wrong, is what let it survive.
+
+### Decision
+
+1. **`plan_active_window(plan, now)`** answers the question the callers actually
+   ask: *the window that contains now*, today's or yesterday's. Yesterday is
+   checked only when its window still reaches `now`, so a normal 09:00-17:00 shift
+   can never match from yesterday's anchor.
+2. **`plan_shift_window()` keeps its meaning** — "when does the shift that
+   *begins* today run" — and says so in its docstring. It is still the right
+   answer for "the upcoming window"; it was only ever the wrong answer for "is the
+   employee inside a shift".
+3. **`resolve_shift_window()` and `select_remote_plan()` use the active window.**
+   With no window containing now, `resolve_shift_window()` still returns the plan's
+   upcoming window so the caller evaluates "no shift right now" rather than "no
+   shift today".
+4. **`overtime_policy.working_window()` now calls the same helper** instead of
+   keeping its own copy of the loop, so the banner and the overtime rule cannot
+   disagree about whether it is working time. (They did: at 16:48 the banner said
+   "no shift" while overtime said "this is working time".)
+5. **The resolved window is logged once per change**
+   (`Shift window: Sun 21:30 -> Mon 17:00 local (plans=1, remote_only=True,
+   hello_shift_date=2026-11-30)`), together with the two inputs that decide it.
+   The whole afternoon produced no evidence at all before this line existed.
+
+### Consequences
+
+- The banner appears from 21:30 to 17:00 the next day, and is silent only in the
+  real gap (17:00-21:30) and on days off.
+- The capture policy's `shift_active` agrees with the plan at last.
+- The Server's own `Hello.shift` is **not** involved here, which matters: on this
+  account it answered `date: 2026-11-30` while the plan is today's. The plan wins
+  in remote-only mode, so a stale Server shift no longer decides the work day —
+  but it still decides `_get_current_shift_id()`, which keys the per-shift toast,
+  opt-out and signal. That is a Server bug (`Hello.shift` stale/null, see
+  `doc/SERVER_TEAM_HELLO_SHIFT_NULL.md`) with a smaller blast radius; noted, not
+  fixed here.
+- Tests: 5 in `tests/test_remote_plan_window.py` (the 16:47 field case, the
+  17:00-21:30 gap, a day off reached by the previous night's shift, a normal day
+  shift never matching from yesterday, and `resolve_shift_window` returning the
+  window that began yesterday). 984 tests pass.

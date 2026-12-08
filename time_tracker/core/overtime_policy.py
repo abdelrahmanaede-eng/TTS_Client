@@ -30,10 +30,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from typing import Iterable
 
-from .remote_eligibility import as_utc, plan_shift_window, plan_time_zone
+from .remote_eligibility import as_utc, plan_active_window, plan_time_zone
 
 logger = logging.getLogger(__name__)
 
@@ -91,28 +91,23 @@ def window_label(plan: object | None, start_utc: datetime, end_utc: datetime) ->
 
 
 def working_window(plan: object | None, now_utc: datetime) -> WorkingWindow | None:
-    """Today's window of ``plan`` **when ``now`` is inside it**.
+    """The project's window **when ``now`` is inside it**, else ``None``.
 
     ``None`` means "not working hours now" and covers every reason the window
     cannot or must not block: no plan, a day off, unusable clock times, an
     unusable time zone, or simply a moment before or after the shift. Overtime
     is legitimate in all of those, so the caller must not invent a window.
 
-    Yesterday's window is checked too. A night shift (22:00-06:00) is stored on
-    the day it *starts*, so at 02:00 the employee is inside a window that began
-    yesterday — reading only today's would call 02:00 overtime and let them file
-    a request for hours the project is already paying for.
+    The window comes from :func:`plan_active_window`, which also checks the
+    window that began yesterday: a night shift (21:30-17:00) is stored on the
+    day it starts, so at 02:00 — and at 16:00 — the employee is inside a window
+    that began yesterday. Reading only today's would call those hours overtime
+    and let a request be filed for hours the project already pays for.
     """
-    now = as_utc(now_utc)
-    if plan is None or now is None:
+    start, end = plan_active_window(plan, now_utc)
+    if start is None or end is None:
         return None
-    for anchor in (now, now - timedelta(days=1)):
-        start, end = plan_shift_window(plan, anchor)
-        if start is None or end is None:
-            continue
-        if start <= now < end:
-            return WorkingWindow(start, end, window_label(plan, start, end))
-    return None
+    return WorkingWindow(start, end, window_label(plan, start, end))
 
 
 def evaluate_overtime_request(

@@ -332,6 +332,10 @@ class TrayApp:
         #: with an on-site project it answers with that project's hours. The
         #: remote-only Desktop takes its work day from here instead.
         self._remote_plans: tuple[Any, ...] = ()
+        #: Last work-day window written to the log, so a change is reported once
+        #: instead of on every eligibility tick. Without this the only symptom
+        #: of a wrong window was a banner that never appeared (2026-12-07).
+        self._logged_shift_window: tuple[Any, ...] | None = None
         self._missing_clockin_notified: bool = False  # kept for compatibility
         # FR-04.3 & FR-05.1 — Missing Clock-in state machine and banner
         self._mc_state_machine = MissingClockinStateMachine(
@@ -750,9 +754,8 @@ class TrayApp:
         # ``context`` / ``isMeeting`` fields. Until it does, Segments are neither
         # split by tab nor labelled with one — an older Server must never receive
         # a payload it cannot explain.
-        self._remote_collector.include_context = bool(
-            getattr(settings, "activity_context_enabled", False)
-        )
+        include_context = bool(getattr(settings, "activity_context_enabled", False))
+        self._remote_collector.include_context = include_context
         # The Server owns the presence ceiling; 0 means "not configured" and
         # falls back to the 3-minute default (the local switch turns it off).
         self.tracker.set_server_presence_check_minutes(
@@ -1906,6 +1909,53 @@ class TrayApp:
         with self._server_state_lock:
             self._remote_plans = plans
 
+    def _log_shift_window(
+        self,
+        start: datetime | None,
+        end: datetime | None,
+        *,
+        remote_plans: Any = (),
+        snapshot: Any = None,
+    ) -> None:
+        """Report the resolved work-day window once per change.
+
+        The missing clock-in banner is gated on this window, so when it is wrong
+        the only visible symptom is a banner that never appears — with nothing
+        in the log to say why. On 2026-12-07 a 21:30-17:00 night shift was read
+        as "no shift" for a whole afternoon and the log said nothing. The line
+        carries the three inputs that decide it: the plans count, the mode, and
+        the date on ``Hello.shift`` (which the Server has been known to answer
+        stale, or null).
+        """
+        shift_date = str(getattr(getattr(snapshot, "shift", None), "date", None) or "") or "null"
+        remote_only = bool(getattr(self.config, "remote_only_projects", True))
+        key = (
+            start.isoformat() if start else None,
+            end.isoformat() if end else None,
+            len(tuple(remote_plans or ())),
+            shift_date,
+        )
+        if key == getattr(self, "_logged_shift_window", None):
+            return
+        self._logged_shift_window = key
+        if start is None or end is None:
+            logger.info(
+                "Shift window: none (plans=%d, remote_only=%s, hello_shift_date=%s) — "
+                "no missing clock-in banner until a window is known.",
+                key[2],
+                remote_only,
+                shift_date,
+            )
+            return
+        logger.info(
+            "Shift window: %s -> %s local (plans=%d, remote_only=%s, hello_shift_date=%s)",
+            start.astimezone().strftime("%Y-%m-%d %H:%M"),
+            end.astimezone().strftime("%Y-%m-%d %H:%M"),
+            key[2],
+            remote_only,
+            shift_date,
+        )
+
     def _notify_on_site_session(self, hub_session: Any) -> None:
         """Say once that remote-only mode is ignoring an on-site session."""
         attendance_id = str(getattr(hub_session, "attendance_id", "") or "")
@@ -1971,6 +2021,7 @@ class TrayApp:
             )
         else:
             start, end = (None, None)
+        self._log_shift_window(start, end, remote_plans=remote_plans, snapshot=snapshot)
         # A clock-out on the phone is authoritative on /state. The hub normally
         # announces it too, but the Server does not always publish
         # SessionChanged at a clock-out, and a missed push used to leave the
