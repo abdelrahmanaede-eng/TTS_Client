@@ -454,6 +454,8 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     transition: height 0.35s ease;
   }
   .app-meta { font-size: 12px; color: var(--text-dim); white-space: nowrap; }
+  /* The apps that shared a session block with its source app. */
+  .block-apps { font-size: 11px; color: var(--text-dim); margin-top: 3px; line-height: 1.4; }
 
   /* ---------------- Comparison tiles ---------------- */
   .cmp-grid {
@@ -2107,6 +2109,29 @@ function setLogFilter(filterType) {
   renderSessions();
 }
 
+/* The session log is a list of blocks, and each block carries ONE source: the
+   app that dominated it. A browser used for 13 minutes inside a 47-minute
+   editor block therefore never gets a row of its own, and its time looks like
+   it belongs to the editor. This returns the other apps that were actually in
+   the foreground inside the block, from the Server's own ``app_blocks`` — no
+   local computation and no extra request. */
+function blockAppBreakdown(block, excludeApp) {
+  const bs = Number(block && block.start_ts) || 0;
+  const be = Number(block && block.end_ts) || 0;
+  if (!bs || !be || be <= bs) return [];
+  const acc = {};
+  (CURRENT_DATA.app_blocks || []).forEach(b => {
+    const s = Number(b && b.start_ts) || 0;
+    const e = Number(b && b.end_ts) || 0;
+    if (!s || !e || !b.app || b.app === excludeApp) return;
+    const overlap = Math.min(e, be) - Math.max(s, bs);
+    if (overlap > 0) acc[b.app] = (acc[b.app] || 0) + overlap;
+  });
+  return Object.keys(acc)
+    .map(app => ({ app: app, sec: acc[app] }))
+    .sort((a, b) => b.sec - a.sec);
+}
+
 function renderSessions() {
   const tbody = document.getElementById('sessions-tbody');
   if (!tbody) return;
@@ -2138,10 +2163,20 @@ function renderSessions() {
     const durDisplay = s.duration_formatted ? fmtDur(s.duration_formatted) : (s.duration_min + ' ' + t('unit.min'));
     const badgeKey = 'badge.' + cat;
     const badgeText = I18N[LANG][badgeKey] ? t(badgeKey) : (s.type || '');
+    const extras = (cat === 'work' || cat === 'worked' || cat === 'overtime')
+      ? blockAppBreakdown(s, s.source).filter(x => x.sec >= 30)
+      : [];
+    let extraHtml = '';
+    if (extras.length) {
+      const asText = x => esc(x.app) + ' ' + Math.max(1, Math.round(x.sec / 60)) + ' ' + esc(t('unit.min'));
+      const shown = extras.slice(0, 3).map(asText).join(' · ');
+      const full = extras.map(asText).join(' · ');
+      extraHtml = '<div class="block-apps" title="' + full + '">' + shown + '</div>';
+    }
     const tr = document.createElement('tr');
     tr.innerHTML =
       '<td><span class="badge badge-' + esc(cat) + '">' + esc(badgeText) + '</span></td>' +
-      '<td><strong>' + esc(s.source) + '</strong></td>' +
+      '<td><strong>' + esc(s.source) + '</strong>' + extraHtml + '</td>' +
       '<td>' + esc(s.start) + '</td>' +
       '<td>' + esc(s.end) + '</td>' +
       '<td>' + esc(durDisplay) + '</td>' +
