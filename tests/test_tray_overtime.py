@@ -191,7 +191,15 @@ def test_recovery_reuses_pending_request_without_duplicating(tmp_path: Path) -> 
     assert events == [("clock_in", 123, 456)]
 
 
-def test_on_site_project_is_rejected_before_clock_in(tmp_path: Path) -> None:
+def test_on_site_project_is_sent_to_the_server_instead_of_refused(
+    tmp_path: Path,
+) -> None:
+    """INT-006 (2026-12-09): the Server authorizes the session, not the client.
+
+    An on-site project used to be refused here, which hid a legitimate remote
+    overtime from an employee whose plan says on site. The client now sends the
+    clock-in and lets the Server's answer decide.
+    """
     app, api, _ = _make_tray(tmp_path)
     api.create_overtime_request.return_value = TrackerOvertimeRequest(
         456, "afterShift", "pending", "reason", True, 123, "onSite"
@@ -200,11 +208,11 @@ def test_on_site_project_is_rejected_before_clock_in(tmp_path: Path) -> None:
 
     app._remote_overtime_worker(OPTION, "reason", None, errors.append, lambda: None)
 
-    api.clock_in_remote_overtime.assert_not_called()
-    assert errors == [t("overtime.work_type_mismatch", "en")]
+    api.clock_in_remote_overtime.assert_called_once_with(123, 456)
+    assert errors == []
 
 
-def test_dialog_receives_only_remote_projects_and_pending_request(
+def test_dialog_receives_every_project_and_the_pending_request(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, api, _ = _make_tray(tmp_path)
@@ -213,14 +221,9 @@ def test_dialog_receives_only_remote_projects_and_pending_request(
         TrackerProjectOption(456, "Office", "on_site", False, True, False, None, None),
     ]
 
-    def fake_options(*, remote_only: bool = True, exclude_on_site: bool = False):
-        """Emulate the real client: work-from-home first, then remote-only."""
-        options = list(offered)
-        if remote_only:
-            options = [option for option in options if option.work_from_home_allowed]
-        if exclude_on_site:
-            options = [option for option in options if not option.is_on_site]
-        return options
+    def fake_options():
+        """The real client returns everything the Server offers, unfiltered."""
+        return list(offered)
 
     api.get_clock_in_options.side_effect = fake_options
     state = TrackerAttendanceState(
@@ -244,14 +247,15 @@ def test_dialog_receives_only_remote_projects_and_pending_request(
     app._prepare_remote_overtime_dialog()
 
     assert len(calls) == 1
-    # Remote-only mode: the on-site project is never offered for overtime, even
-    # though the Server accepts a remote clock-in on it.
-    api.get_clock_in_options.assert_called_once_with(exclude_on_site=True)
-    assert [option.project_id for option in calls[0]["options"]] == [123]
+    # INT-006 (2026-12-09): the session's trackerAllowed decides what is
+    # recorded, so an on-site project is a legitimate overtime project too and
+    # is no longer hidden from the picker.
+    api.get_clock_in_options.assert_called_once_with()
+    assert [option.project_id for option in calls[0]["options"]] == [123, 456]
     assert calls[0]["pending_overtime_request_id"] == "789"
 
 
-def test_overtime_says_why_when_remote_only_leaves_no_project(
+def test_overtime_says_why_when_the_server_offers_no_project(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     app, api, _ = _make_tray(tmp_path)
@@ -272,7 +276,7 @@ def test_overtime_says_why_when_remote_only_leaves_no_project(
     app._prepare_remote_overtime_dialog()
 
     assert shown == [
-        (t("remote_ot_error_title", "en"), t("overtime.work_type_mismatch", "en"))
+        (t("remote_ot_error_title", "en"), t("overtime.no_project_available", "en"))
     ]
 
 

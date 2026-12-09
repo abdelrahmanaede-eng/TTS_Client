@@ -571,9 +571,10 @@ def _capture(monkeypatch: pytest.MonkeyPatch, response: object) -> dict[str, obj
     return captured
 
 
-def test_get_clock_in_options_parses_dto_and_filters_remote_by_default(
+def test_get_clock_in_options_parses_the_dto_and_keeps_every_project(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """No client-side work-type filter: the Server's list is the list (§70)."""
     captured = _capture(monkeypatch, _OVERTIME_OPTIONS)
 
     options = tts_api.TrackerApiClient(_session()).get_clock_in_options()
@@ -586,7 +587,7 @@ def test_get_clock_in_options_parses_dto_and_filters_remote_by_default(
     assert request.get_method() == "GET"
     assert request.get_header("Authorization") == "Bearer access-token"
     assert request.get_header("X-tenant") == "tenant"
-    assert len(options) == 1
+    assert [option.project_id for option in options] == [123, 456]
     assert options[0] == tts_api.TrackerProjectOption(
         project_id=123,
         name="Remote Project",
@@ -598,14 +599,6 @@ def test_get_clock_in_options_parses_dto_and_filters_remote_by_default(
         pending_wfh_request_id=None,
         wfh_request_allowed_now=True,
     )
-
-
-def test_get_clock_in_options_can_return_every_project(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _capture(monkeypatch, _OVERTIME_OPTIONS)
-    options = tts_api.TrackerApiClient(_session()).get_clock_in_options(remote_only=False)
-    assert [option.project_id for option in options] == [123, 456]
 
 
 #: A remote project and an on-site project that both allow work from home, which
@@ -651,18 +644,16 @@ def test_remote_only_alone_keeps_an_on_site_project_that_allows_work_from_home(
     assert [option.project_id for option in options] == [15, 13]
 
 
-def test_exclude_on_site_drops_the_project_worked_at_the_site(
+def test_an_on_site_project_is_returned_like_any_other(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Remote-only mode: an on-site project is never offered to the Desktop."""
+    """DECISIONS §70: the client no longer filters projects by work type."""
     _capture(monkeypatch, _REMOTE_AND_ON_SITE)
 
-    options = tts_api.TrackerApiClient(_session()).get_clock_in_options(
-        exclude_on_site=True
-    )
+    options = tts_api.TrackerApiClient(_session()).get_clock_in_options()
 
-    assert [option.project_id for option in options] == [15]
-    assert options[0].name == "ai model"
+    assert [option.project_id for option in options] == [15, 13]
+    assert [option.is_on_site for option in options] == [False, True]
 
 
 def test_is_on_site_covers_the_plan_and_the_flexible_on_site_flag() -> None:

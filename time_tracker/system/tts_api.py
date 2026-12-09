@@ -211,8 +211,11 @@ class TrackerProjectOption:
 
         ``workType`` is the member's plan on the project (``remote`` or
         ``on_site``); ``flexibleOnSite`` marks a flexible plan that still works
-        at the site. Remote-only mode drops both, so a project the employee
-        attends in person is never offered for a remote session.
+        at the site.
+
+        **Descriptive only.** It used to be a filter (remote-only mode dropped
+        these projects from every list); since DECISIONS §70 the Server decides
+        what is recorded, so nothing refuses a project on this flag.
         """
         if self.flexible_on_site:
             return True
@@ -656,9 +659,7 @@ class TrackerApiClient:
         )
         return parse_projects(payload)
 
-    def get_clock_in_options(
-        self, *, remote_only: bool = True, exclude_on_site: bool = False
-    ) -> list[TrackerProjectOption]:
+    def get_clock_in_options(self) -> list[TrackerProjectOption]:
         """Fetch the projects the employee is allowed to clock in to (FR-01.3).
 
         ``GET api/Attendance/clock-in/options?userId=`` is per-employee and
@@ -666,16 +667,14 @@ class TrackerApiClient:
         employee id is always sent. A non-self id would need the
         attendance-manage permission, which this client never asks for.
 
-        With ``remote_only`` (the default) only projects whose
-        ``workFromHomeAllowed`` is true are returned: those are exactly the
-        projects a remote session can start on, which is the only kind of
-        session this client records.
-
-        ``exclude_on_site`` drops the projects the employee works on at the
-        site (``workType`` = ``on_site``, or a flexible plan that is still
-        on site). The Server accepts a remote clock-in on such a project since
-        2026-12-02, but a remote-only Desktop must not offer it: the employee
-        would be clocking in remotely to a project they attend in person.
+        **Everything the Server returns is returned here** — on-site projects
+        included. Two client-side filters used to narrow this list (work from
+        home allowed, and "drop the projects worked on site"); both went away
+        on 2026-12-09 with the ``trackerAllowed`` decision (DECISIONS §70),
+        because the Server accepts a remote clock-in on an on-site project and
+        authorizes the session itself. What a project may do is the Server's
+        answer, not a local guess; the caller filters on ``tracker_allowed``
+        when it wants the projects this computer can record.
         """
         employee_id = _optional_id(self.session.user_id)
         if employee_id is None:
@@ -689,12 +688,7 @@ class TrackerApiClient:
             "/api/Attendance/clock-in/options?userId="
             + urllib.parse.quote(employee_id, safe=""),
         )
-        options = parse_clock_in_options(payload)
-        if remote_only:
-            options = [option for option in options if option.work_from_home_allowed]
-        if exclude_on_site:
-            options = [option for option in options if not option.is_on_site]
-        return options
+        return parse_clock_in_options(payload)
 
     def get_my_attendance_plans(self) -> list[TrackerAttendancePlan]:
         """The employee's attendance plan per project, with today's window.

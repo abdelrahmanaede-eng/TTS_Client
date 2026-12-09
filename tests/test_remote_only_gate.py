@@ -137,7 +137,6 @@ def _app(
     app._outside_shift_notified = False
     app._notified_overtime_ids = set()
     app._clockout_notifications_seen = set()
-    app._notified_on_site_session_ids = set()
     app._notified_tracker_off_ids = set()
     app._offline_capture_notified = False
     app.config = tracker.config
@@ -469,7 +468,7 @@ def test_offline_stop_is_announced_once_per_outage(tmp_path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_project_cache_keeps_only_remote_eligible_projects(tmp_path) -> None:
+def test_project_cache_keeps_only_tracker_allowed_projects(tmp_path) -> None:
     db = Database(tmp_path / "projects.db")
     db.replace_projects_cache(
         [
@@ -479,13 +478,14 @@ def test_project_cache_keeps_only_remote_eligible_projects(tmp_path) -> None:
         ]
     )
 
-    assert db.mark_remote_eligible_projects([1]) == 1
-    rows = db.list_projects(remote_only=True)
-    assert [row["remote_id"] for row in rows] == ["1"]
+    assert db.mark_remote_eligible_projects([1, 2]) == 2
+    rows = db.list_projects(tracker_allowed_only=True)
+    # Ordered by name: "On Site" before "Remote One".
+    assert [row["remote_id"] for row in rows] == ["2", "1"]
 
-    # A refresh that stops offering project 1 clears it again.
+    # A refresh that stops offering them clears the flag again.
     assert db.mark_remote_eligible_projects([]) == 0
-    assert db.list_projects(remote_only=True) == []
+    assert db.list_projects(tracker_allowed_only=True) == []
 
     # The unfiltered views (reports, attribution) still see every project.
     assert len(db.list_projects()) == 3
@@ -643,7 +643,14 @@ def test_a_remote_day_on_a_fixed_on_site_plan_records(tmp_path) -> None:
     assert len(_events(db)) == 1
 
 
-def test_an_on_site_day_on_a_fixed_plan_still_does_not_record(tmp_path) -> None:
+def test_an_on_site_day_still_records_when_the_session_allows_it(tmp_path) -> None:
+    """INT-006 decision (2026-12-09): the plan never overrules ``trackerAllowed``.
+
+    An employee planned on site who clocks in remotely on that project is
+    accepted by the Server, which sends ``trackerAllowed: true``. Refusing the
+    session on the strength of the plan meant the Desktop stayed silent while
+    the employee believed their time was counted — the worst possible outcome.
+    """
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     app = _app(
@@ -657,92 +664,28 @@ def test_an_on_site_day_on_a_fixed_plan_still_does_not_record(tmp_path) -> None:
     app._evaluate_capture_eligibility()
     tracker._tick()
 
-    assert tracker.capture_allowed is False
-    assert _events(db) == []
+    assert tracker.capture_allowed is True
+    assert len(_events(db)) == 1
 
 
-# ---------------------------------------------------------------------------
-# INT-006: flexible plans and hybrid days are remote work too
-# ---------------------------------------------------------------------------
-
-
-def _plan(*, work_type: str, flexible: str | None = None, day_status: str = "remote") -> Any:
-    from time_tracker.system.tts_api import TrackerAttendancePlan, TrackerPlanDay
-
-    week = tuple(
-        TrackerPlanDay(
-            day=name,
-            day_index=index,
-            status=day_status,
-            is_working_day=index not in (5, 6),
-            clock_in="09:00:00",
-            clock_out="17:00:00",
-        )
-        for index, name in enumerate(
-            ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
-        )
-    )
-    return TrackerAttendancePlan(
+def test_the_plan_does_not_matter_for_a_blocked_session(tmp_path) -> None:
+    """``trackerAllowed: false`` still stops recording, whatever the plan says."""
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    # What the tray does on every Hello/SessionChanged before evaluating.
+    tracker.set_remote_work_snapshot(
+        attendance_id="900",
         project_id="25",
         project_name="ERP Project",
-        time_zone_id="UTC",
-        work_type=work_type,
-        tracker_allowed=True,
-        plan_name="Plan",
-        plan_type="fixed",
-        clock_in="09:00:00",
-        clock_out="17:00:00",
-        working_days=("monday", "tuesday", "wednesday", "thursday", "sunday"),
-        week=week,
-        flexible_work_type=flexible,
+        active=True,
+        tracker_allowed=False,
     )
-
-
-def test_a_flexible_remote_plan_records(tmp_path) -> None:
-    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
-    tracker, db = _tracker(tmp_path, clock)
     app = _app(
         tracker,
-        session=_session(),
+        session=_session(tracker_allowed=False),
         attendance_state=None,
         attendance_authoritative=False,
-        remote_plans=(_plan(work_type="flexible", flexible="remote"),),
-    )
-
-    app._evaluate_capture_eligibility()
-    tracker._tick()
-
-    assert tracker.capture_allowed is True
-    assert len(_events(db)) == 1
-
-
-def test_a_remote_day_on_a_fixed_on_site_plan_records(tmp_path) -> None:
-    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
-    tracker, db = _tracker(tmp_path, clock)
-    app = _app(
-        tracker,
-        session=_session(),
-        attendance_state=None,
-        attendance_authoritative=False,
-        remote_plans=(_plan(work_type="on_site", day_status="remote"),),
-    )
-
-    app._evaluate_capture_eligibility()
-    tracker._tick()
-
-    assert tracker.capture_allowed is True
-    assert len(_events(db)) == 1
-
-
-def test_an_on_site_day_on_a_fixed_plan_still_does_not_record(tmp_path) -> None:
-    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
-    tracker, db = _tracker(tmp_path, clock)
-    app = _app(
-        tracker,
-        session=_session(),
-        attendance_state=None,
-        attendance_authoritative=False,
-        remote_plans=(_plan(work_type="on_site", day_status="OnSite"),),
+        remote_plans=(_plan(work_type="remote"),),
     )
 
     app._evaluate_capture_eligibility()

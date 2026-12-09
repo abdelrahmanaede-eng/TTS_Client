@@ -1445,6 +1445,9 @@ followed it:
 
 ## 47. Remote-only mode: an on-site project is never listed or used (2026-12-03)
 
+> **Amended on 2026-12-09 — see §70.** The mode was removed entirely: no
+> switch, no filter, no recording rule. Recording follows `trackerAllowed`.
+
 ### Observation
 
 The same account is a member of two projects: **"ai model"** with
@@ -1664,6 +1667,11 @@ were wrong.
 ---
 
 ## 50b. Remote-only mode also refuses to record an on-site session (2026-12-03)
+
+> **Reversed on 2026-12-09 — see §70.** Recording now follows the session's
+> `trackerAllowed` alone; the plan no longer refuses a session the Server
+> authorized, and `notif_on_site_session` was removed. The text below is kept
+> as the record of why the stricter rule existed.
 
 ### Observation
 
@@ -3034,3 +3042,100 @@ For the outage to cost nothing, the Server team has to:
 `tests/test_remote_only_gate.py` pins `OFFLINE_CAPTURE_CUTOFF_SECONDS == 600`;
 the boundary cases already follow the constant, and the once-per-outage notice
 now expects ten minutes.
+
+---
+
+## 70. `trackerAllowed` alone decides recording — the plan never refuses a session (2026-12-09)
+
+### Report
+
+> «فيه استثناء واحد بيخلي الكود أشدّ من قاعدتك ... موظف مخطط له on-site وعمل
+> clock-in عن بُعد من الموبايل على نفس المشروع، السيرفر بيقبلها وبيبعت
+> `trackerAllowed` بـ yes. في الحالة دي البرنامج بيرفض يسجل ... عايز التسجيل يبقى
+> على `trackerAllowed` لوحده»
+
+The Server team's INT-006 reading is the same one: the open hub session with
+`trackerAllowed` is the authority.
+
+### What happened before
+
+Section 47 made the Desktop *remote-only*: `remote_only_projects` filtered the
+Settings list, the overtime picker, **and** recording. The recording half ran in
+`_evaluate_capture_eligibility`, which asked
+`session_project_remote_verdict(project_id, plans)` and, on `False`, cleared
+`remote_session_active` and showed `notif_on_site_session` ("On-site session —
+not recording").
+
+That is stricter than the rule it was meant to implement. An employee whose
+plan for today is on site, who clocks in remotely on that same project from the
+phone, is **accepted by the Server**, which answers with
+`trackerAllowed: true`. The Desktop then refused the session the Server had
+just authorized, showed a notification, and recorded nothing — the employee
+believed their time was counted and it was not. That is the worst failure mode
+this client can have, because it is silent from the outside.
+
+### Decision
+
+**Recording follows `trackerAllowed` alone.** `CapturePolicy.capture_allowed`
+keeps its four conditions — an open hub session, `trackingEnabled`, the
+session's `trackerAllowed`, and a Server reached within ten minutes — and the
+employee's attendance plan is not one of them. The plan never overrules a
+permission the Server granted.
+
+What changes with it:
+
+1. **`_evaluate_capture_eligibility`** no longer computes a verdict and no
+   longer drops `remote_session_active`. `session_project_remote_verdict()`
+   stays as a pure helper for describing a plan's own work type, with a
+   docstring that says it is not a recording rule.
+2. **`notif_on_site_session` is gone** (EN + AR). There is no state left in
+   which the Desktop ignores an authorized session, so the notice would be a
+   lie. `notif_tracker_off` stays: a session whose project has the tracker
+   switched off really is not recorded.
+3. **The overtime picker offers every project** the Server returns (no
+   `exclude_on_site`, no work-from-home filter), and `_remote_overtime_worker`
+   no longer refuses an on-site work type before the call: the Server decides.
+   The client-side refusal used to turn a project the Server accepts into
+   `overtime.work_type_mismatch` without ever asking. That key stays in the
+   catalogue because it is also a Server error code; the empty picker now says
+   `overtime.no_project_available` instead of blaming the work type.
+4. **`remote_only_projects` is gone** — config key, checkbox and filter. It was
+   a preference that had already stopped meaning anything: the only question it
+   answered was "may this project be recorded", and the answer is the Server's.
+   The Settings list now shows exactly the projects whose `trackerAllowed` is
+   on (`list_projects(tracker_allowed_only=True)`), the overtime picker shows
+   what the Server offers, and the work day always comes from the employee's own
+   plan (`resolve_shift_window` lost its `remote_only` argument). Keeping a
+   switch that no longer switches anything is how a "remote-only" rule grows
+   back.
+
+### Consequences
+
+- An employee planned on site who works from home records normally, and their
+  overtime can name that project.
+- `trackerAllowed: false` still stops recording on every project, and the tray
+  still explains it with `notif_tracker_off`.
+- The Settings list can no longer silence the tracker: it shows where the
+  computer records, it does not decide it. The Server flag is the rule.
+- An existing `config.json` that still holds `remote_only_projects` keeps the
+  key as an unknown field; nothing reads it, and the next save drops it.
+- On-site, mission and overtime attendance still never authorize recording on
+  their own: they carry no hub session, so there is nothing to record against
+  (section 63, INT-001).
+
+### Tests
+
+`tests/test_remote_only_gate.py`:
+`test_an_on_site_day_still_records_when_the_session_allows_it` (was
+`..._still_does_not_record`), `test_the_plan_does_not_matter_for_a_blocked_session`
+and `test_project_cache_keeps_only_tracker_allowed_projects`.
+`tests/test_tray_overtime.py`:
+`test_dialog_receives_every_project_and_the_pending_request` and
+`test_on_site_project_is_sent_to_the_server_instead_of_refused`.
+`tests/test_tts_api.py`: `test_get_clock_in_options_parses_the_dto_and_keeps_every_project`
+and `test_an_on_site_project_is_returned_like_any_other` (replacing the two
+filter tests). `tests/test_remote_plan_window.py`: the work day comes from the
+plan with no switch to turn it off.
+The duplicated INT-006 block that had been pasted twice into
+`test_remote_only_gate.py` (so half of it never ran) was removed.
+Full suite: **1098 passed**.

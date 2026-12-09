@@ -73,8 +73,6 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "log_level": DEFAULT_LOG_LEVEL,
     # Dashboard palette chosen in Settings: light | dark | warm.
     "dashboard_theme": DEFAULT_DASHBOARD_THEME,
-    # Remote-only mode: only projects worked remotely are listed and used.
-    "remote_only_projects": True,
 }
 
 
@@ -195,12 +193,6 @@ class Config:
     log_level: str = DEFAULT_LOG_LEVEL
     # Dashboard palette: "light", "dark" or "warm".
     dashboard_theme: str = DEFAULT_DASHBOARD_THEME
-    #: Remote-only mode (2026-12-03): the Desktop lists and uses only projects
-    #: whose plan is worked remotely, so a project the employee works on site is
-    #: never offered, never picked for overtime and never recorded against.
-    #: Off means "every project the Server offers", which is what the Desktop
-    #: did before this switch existed.
-    remote_only_projects: bool = True
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -293,10 +285,6 @@ def load_config(path: Path | None = None) -> Config:
             enable_dashboard_server=bool(merged.get("enable_dashboard_server", True)),
             log_level=normalize_log_level(merged.get("log_level", DEFAULT_LOG_LEVEL)),
             dashboard_theme=normalize_dashboard_theme(merged.get("dashboard_theme", DEFAULT_DASHBOARD_THEME)),
-            # Absent key means "on": the Desktop is a remote-only tool, so an
-            # existing config that never chose must not start listing on-site
-            # projects. A stored ``false`` is the explicit opt-out.
-            remote_only_projects=bool(merged.get("remote_only_projects", True)),
         )
         if {
             "work_start",

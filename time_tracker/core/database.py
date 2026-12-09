@@ -2908,7 +2908,7 @@ class Database:
         *,
         include_legacy: bool = True,
         include_orphaned: bool = False,
-        remote_only: bool = False,
+        tracker_allowed_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Return cached projects ordered by name (archived rows are optional).
 
@@ -2916,10 +2916,11 @@ class Database:
         existing reader — including the reports — keeps working unchanged.
         ``include_legacy=False`` gives the Server-only view Settings needs.
 
-        ``remote_only`` keeps only the projects the last Server refresh flagged
-        as able to start a remote session (``mark_remote_eligible_projects``).
-        That is the Settings list: the Desktop is a remote-only tracker, so a
-        project it can never record on does not belong there.
+        ``tracker_allowed_only`` keeps only the projects the last Server refresh
+        flagged as recorder-enabled (``mark_remote_eligible_projects``; the
+        column kept its old name). That is the Settings list: it answers "where
+        does this computer record", and since DECISIONS §70 the answer is the
+        project's ``trackerAllowed`` and nothing else.
         """
         clauses: list[str] = []
         if not include_archived:
@@ -2928,7 +2929,7 @@ class Database:
             clauses.append("remote_id IS NOT NULL")
         if not include_orphaned:
             clauses.append("orphaned_at IS NULL")
-        if remote_only:
+        if tracker_allowed_only:
             clauses.append("remote_eligible = 1")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         order = "ORDER BY name COLLATE NOCASE ASC, id ASC"

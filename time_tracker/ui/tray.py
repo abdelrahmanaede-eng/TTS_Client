@@ -51,7 +51,6 @@ from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
     resolve_shift_window,
-    session_project_remote_verdict,
 )
 from time_tracker.core.remote_upload import RemoteUploader
 from time_tracker.ui.dialogs import (
@@ -376,9 +375,6 @@ class TrayApp:
         #: Remote sessions already reported as "the project's desktop tracker is
         #: off", so the employee hears it once per session instead of every poll.
         self._notified_tracker_off_ids: set[str] = set()
-        #: Sessions already reported as "this project is on site, remote-only is
-        #: not recording it" — once per attendance session.
-        self._notified_on_site_session_ids: set[str] = set()
         #: Per-project attendance plans (``GET projects/attendance-plans/me``).
         #: ``Hello.shift`` is one shift for the whole employee, so on an account
         #: with an on-site project it answers with that project's hours. The
@@ -2028,12 +2024,11 @@ class TrayApp:
         the only visible symptom is a banner that never appears — with nothing
         in the log to say why. On 2026-12-07 a 21:30-17:00 night shift was read
         as "no shift" for a whole afternoon and the log said nothing. The line
-        carries the three inputs that decide it: the plans count, the mode, and
-        the date on ``Hello.shift`` (which the Server has been known to answer
-        stale, or null).
+        carries the three inputs that decide it: the plans count, the plan's
+        source, and the date on ``Hello.shift`` (which the Server has been known
+        to answer stale, or null).
         """
         shift_date = str(getattr(getattr(snapshot, "shift", None), "date", None) or "") or "null"
-        remote_only = bool(getattr(self.config, "remote_only_projects", True))
         key = (
             start.isoformat() if start else None,
             end.isoformat() if end else None,
@@ -2043,41 +2038,23 @@ class TrayApp:
         if key == getattr(self, "_logged_shift_window", None):
             return
         self._logged_shift_window = key
+        source = "plan" if remote_plans else "hello.shift"
         if start is None or end is None:
             logger.info(
-                "Shift window: none (plans=%d, remote_only=%s, hello_shift_date=%s) — "
+                "Shift window: none (plans=%d, source=%s, hello_shift_date=%s) — "
                 "no missing clock-in banner until a window is known.",
                 key[2],
-                remote_only,
+                source,
                 shift_date,
             )
             return
         logger.info(
-            "Shift window: %s -> %s local (plans=%d, remote_only=%s, hello_shift_date=%s)",
+            "Shift window: %s -> %s local (plans=%d, source=%s, hello_shift_date=%s)",
             start.astimezone().strftime("%Y-%m-%d %H:%M"),
             end.astimezone().strftime("%Y-%m-%d %H:%M"),
             key[2],
-            remote_only,
+            source,
             shift_date,
-        )
-
-    def _notify_on_site_session(self, hub_session: Any) -> None:
-        """Say once that remote-only mode is ignoring an on-site session."""
-        attendance_id = str(getattr(hub_session, "attendance_id", "") or "")
-        if not attendance_id:
-            return
-        with self._server_state_lock:
-            told = attendance_id in self._notified_on_site_session_ids
-            if not told:
-                self._notified_on_site_session_ids.add(attendance_id)
-        if told:
-            return
-        project = getattr(hub_session, "project_name", None) or t(
-            "menu_project_none", self.config.language
-        )
-        self._on_notification(
-            t("notif_on_site_session", self.config.language, project=project),
-            t("notif_on_site_session_title", self.config.language),
         )
 
     def _evaluate_capture_eligibility(self) -> bool:
@@ -2091,9 +2068,6 @@ class TrayApp:
             attendance_received = self._attendance_state_received_monotonic
             settings_received = getattr(self, "_settings_received_monotonic", None)
             remote_plans = getattr(self, "_remote_plans", ())
-            remote_only = bool(
-                getattr(getattr(self, "config", None), "remote_only_projects", True)
-            )
         now_monotonic = time.monotonic()
         hello_is_authoritative = (
             snapshot is not None
@@ -2121,14 +2095,15 @@ class TrayApp:
             and now_monotonic - settings_received <= HELLO_REFRESH_SECONDS * 1.5
         )
         if hello_is_authoritative and snapshot:
-            # Remote-only: the work day is the remote project's own plan, not
-            # the Server's single employee-wide shift (which can be the on-site
-            # project's hours on the same account). See resolve_shift_window.
+            # The work day is the employee's own plan for the project, not the
+            # Server's single employee-wide shift: on an account that also holds
+            # an on-site project, ``Hello.shift`` answers with *that* project's
+            # hours (09:30-17:30 while the plan runs 14:00-17:00), and the
+            # Desktop would ask for a clock-in before the work day began.
             start, end = resolve_shift_window(
                 snapshot.shift,
                 remote_plans,
                 datetime.now(timezone.utc),
-                remote_only=remote_only,
             )
         else:
             start, end = (None, None)
@@ -2152,21 +2127,13 @@ class TrayApp:
             and getattr(hub_session, "is_open", False)
             and getattr(hub_session, "attendance_id", None)
         )
-        if remote_session_active and remote_only:
-            # Remote-only mode: a remote clock-in on an on-site project is
-            # accepted by the Server (unplanned remote) and does reach the hub,
-            # but this Desktop must not record it. Only a project the plans
-            # *say* is on site is refused — an unknown project keeps recording,
-            # and a flexible plan or a remote day on a fixed plan now counts as
-            # remote (INT-006).
-            verdict = session_project_remote_verdict(
-                getattr(hub_session, "project_id", None),
-                remote_plans,
-                datetime.now(timezone.utc),
-            )
-            if verdict is False:
-                remote_session_active = False
-                self._notify_on_site_session(hub_session)
+        # The employee's plan for today is *not* a recording condition (INT-006,
+        # 2026-12-09). An employee planned on site who clocks in remotely on the
+        # same project is accepted by the Server, which sends
+        # ``trackerAllowed: true`` for that session — and the Server's flag is
+        # the whole permission. Filtering on the plan here refused exactly the
+        # session the Server had just authorized, so the Desktop stayed silent
+        # while the employee believed their time was being counted.
         # "Offline" is the Desktop's own observation: no successful /state or
         # Hello within the cutoff, and no live hub. A connected hub counts as
         # reachable because it is the same Server over the same token.
@@ -3402,12 +3369,14 @@ class TrayApp:
             )
             return
         try:
-            # Remote-only mode: an on-site project is not offered here, so the
-            # overtime request can only be filed against a project the employee
-            # actually works remotely.
-            options = api_client.get_clock_in_options(
-                exclude_on_site=self.config.remote_only_projects
-            )
+            # Every project the Server offers is offered here (INT-006,
+            # 2026-12-09). The old filter dropped on-site projects because a
+            # remote-only Desktop could not record them — but a session the
+            # Server authorizes with ``trackerAllowed`` is recorded whatever the
+            # plan says, so an on-site project can now carry overtime too and
+            # must be selectable. ``in_hours_projects`` below still drops the
+            # projects that are inside their working hours right now.
+            options = api_client.get_clock_in_options()
         except TrackerApiError as exc:
             logger.warning("Could not load remote clock-in options (%s): %s", exc.code, exc.message)
             show_info_dialog_async(
@@ -3428,11 +3397,14 @@ class TrayApp:
             return
 
         if not options:
-            # Remote-only mode left nothing to file against. Say why instead of
-            # opening a project picker with no project in it.
+            # The Server offered no project at all. Say so instead of opening a
+            # project picker with no project in it. (It used to be blamed on the
+            # on-site work type; since 2026-12-09 an on-site project is a
+            # legitimate overtime project, so the empty answer means exactly
+            # what it says.)
             show_info_dialog_async(
                 t("remote_ot_error_title", lang),
-                t("overtime.work_type_mismatch", lang),
+                t("overtime.no_project_available", lang),
                 lang=lang,
                 is_success=False,
             )
@@ -3583,10 +3555,13 @@ class TrayApp:
                         t("overtime.clock_in_blocked", lang),
                     )
             if _is_on_site_work_type(overtime_request.work_type or option.work_type):
-                raise TrackerApiError(
-                    200,
-                    "overtime.work_type_mismatch",
-                    t("overtime.work_type_mismatch", lang),
+                # No client-side refusal here (INT-006, 2026-12-09). It used to
+                # block every on-site project, but the Server authorizes the
+                # session itself and accepts a remote clock-in on an on-site
+                # project — so the Server's answer, not this guess, decides.
+                logger.info(
+                    "Overtime clock-in on an on-site project (%s); the Server decides.",
+                    overtime_request.work_type or option.work_type,
                 )
             clock_in = api_client.clock_in_remote_overtime(
                 option.project_id,

@@ -2185,12 +2185,12 @@ def show_settings_dialog_async(
             # for projects. The Desktop *shows* them and *caches* them, but it
             # never creates, renames, archives or restores one.
             #
-            # Remote-only list: the Desktop records only inside a mobile remote
-            # session, so the section lists the projects where that is possible
-            # — `GET api/Attendance/clock-in/options` (per-member, work from home
-            # allowed) joined with the project's `trackerAllowed` from
-            # `GET api/projects/by-employee/{me}`. The answer is cached, so the
-            # list stays correct while the Server is unreachable.
+            # The list is "the projects this computer records": `GET
+            # api/Attendance/clock-in/options` (per-member, what the Server
+            # offers) joined with the project's `trackerAllowed` from
+            # `GET api/projects/by-employee/{me}` — the one flag that decides
+            # whether a session is recorded (DECISIONS §70). The answer is
+            # cached, so the list stays correct while the Server is unreachable.
             proj_body = _card("tab_projects", "📁")
             _hint(proj_body, "projects_readonly_desc")
 
@@ -2212,16 +2212,6 @@ def show_settings_dialog_async(
             proj_status_lbl.pack(fill="x")
 
             proj_status_state: dict[str, Any] = {"key": "", "fmt": {}, "color": MUTED}
-
-            # Remote-only mode (2026-12-03): the Desktop is a remote tool, so a
-            # project the employee works on site is neither listed nor used for
-            # a remote session or an overtime request. The switch is here so
-            # "every project" stays one click away, without a config edit.
-            remote_only_var = tk.BooleanVar(
-                value=bool(getattr(config, "remote_only_projects", True))
-            )
-            _check(proj_body, "chk_remote_only", remote_only_var)
-            _hint(proj_body, "chk_remote_only_hint")
 
             def _set_proj_status(key: str, color: str = MUTED, **fmt: Any) -> None:
                 proj_status_state.update(key=key, fmt=fmt, color=color)
@@ -2245,16 +2235,14 @@ def show_settings_dialog_async(
                     projects_state = []
                 else:
                     try:
-                        # Remote-only: the Desktop records only inside a mobile
-                        # remote session, so a project it can never record on
-                        # (work from home off, or tracker off) is not listed.
-                        # The flags come from the last Server refresh
-                        # (`mark_remote_eligible_projects`), so the list stays
-                        # correct offline too.
+                        # The list is "the projects this computer records", so it
+                        # shows exactly the projects the last Server refresh
+                        # flagged as tracker-allowed. The flags are cached, so
+                        # the list stays correct offline too.
                         projects_state = db.list_projects(
                             include_archived=False,
                             include_legacy=False,
-                            remote_only=True,
+                            tracker_allowed_only=True,
                         )
                     except Exception as exc:
                         logger.error("Could not read the project cache: %s", exc)
@@ -2280,9 +2268,6 @@ def show_settings_dialog_async(
                 #: tracker is off (`Project.TrackerAllowed`), so the empty list
                 #: can explain itself instead of blaming the connection.
                 tracker_off_projects: list[str] = []
-                #: Names of the projects dropped because the employee works them
-                #: on site while remote-only mode is on.
-                on_site_projects: list[str] = []
 
                 def finish(result: tuple[bool, str | None]) -> None:
                     ok, error = result
@@ -2306,17 +2291,10 @@ def show_settings_dialog_async(
                         # The Server answered, but every project it returned has
                         # the desktop tracker switched off: that is a project
                         # setting, not a connection problem, so say so instead of
-                        # the generic "no project allows remote recording".
+                        # the generic "no project allows recording".
                         _set_proj_status(
                             "projects_tracker_off", "#b45309",
                             projects="، ".join(tracker_off_projects) if lang == "ar" else ", ".join(tracker_off_projects),
-                        )
-                        return
-                    if cached == 0 and on_site_projects:
-                        # Remote-only mode hid every project the Server offered.
-                        _set_proj_status(
-                            "projects_no_remote", "#b45309",
-                            projects="، ".join(on_site_projects) if lang == "ar" else ", ".join(on_site_projects),
                         )
                         return
                     _set_proj_status("projects_synced", "#047857", count=cached)
@@ -2327,25 +2305,11 @@ def show_settings_dialog_async(
                         # replace_projects_cache is transactional: a partial
                         # Server response can never leave a half-written cache.
                         db.replace_projects_cache(remote)
-                        # Which projects can start a remote session *today* is
-                        # the Server's answer, not a local guess: the clock-in
-                        # options are per-member and already drop the projects
-                        # where work from home is switched off. Remote-only
-                        # mode then drops the projects worked on site — fetched
-                        # unfiltered here so the empty list can name them.
-                        options = api_client.get_clock_in_options(
-                            remote_only=True,
-                            exclude_on_site=False,
-                        )
-                        if remote_only_var.get():
-                            on_site_projects[:] = [
-                                str(option.name) for option in options if option.is_on_site
-                            ]
-                            options = [
-                                option for option in options if not option.is_on_site
-                            ]
-                        else:
-                            on_site_projects[:] = []
+                        # Which projects can record *today* is the Server's
+                        # answer, not a local guess: the clock-in options are
+                        # per-member, and the tracker flag on each one is what
+                        # decides (DECISIONS §70).
+                        options = api_client.get_clock_in_options()
                         tracker_flag = {
                             str(project.project_id): project.tracker_allowed
                             for project in remote
@@ -2467,7 +2431,6 @@ def show_settings_dialog_async(
                     log_level=getattr(config, "log_level", "INFO"),
                     required_update_publisher=getattr(config, "required_update_publisher", ""),
                     dashboard_theme=theme_var.get(),
-                    remote_only_projects=remote_only_var.get(),
                 )
                 updated_cfg.save()
                 root.destroy()

@@ -207,7 +207,7 @@ def test_resolve_shift_window_returns_the_window_that_started_yesterday() -> Non
     """The banner reads this, so the night shift must reach it too."""
     now = _utc(14, 47, day=7)
 
-    start, end = resolve_shift_window(None, [_night_plan()], now, remote_only=True)
+    start, end = resolve_shift_window(None, [_night_plan()], now)
 
     assert start is not None and end is not None
     assert start <= now < end
@@ -312,36 +312,24 @@ class _Shift:
     end_utc = "2026-12-03T15:30:00Z"
 
 
-def test_remote_only_uses_the_plan_and_ignores_the_office_shift() -> None:
+def test_the_plan_wins_over_the_office_shift() -> None:
     from time_tracker.core.remote_eligibility import resolve_shift_window
 
-    start, end = resolve_shift_window(
-        _Shift(), [_plan()], _utc(11, 43), remote_only=True
-    )
+    start, end = resolve_shift_window(_Shift(), [_plan()], _utc(11, 43))
 
     assert start == datetime(2026, 12, 3, 12, 0, tzinfo=timezone.utc)
     assert end == datetime(2026, 12, 3, 15, 0, tzinfo=timezone.utc)
-    # 13:43 Cairo is inside the office shift but outside the remote one.
+    # 13:43 Cairo is inside the office shift but outside the plan's window.
     assert not (start <= _utc(11, 43) < end)
 
 
-def test_remote_only_without_a_remote_plan_falls_back_to_the_server_shift() -> None:
+def test_without_a_usable_plan_the_server_shift_is_kept() -> None:
     from time_tracker.core.remote_eligibility import resolve_shift_window
 
-    start, end = resolve_shift_window(_Shift(), [], _utc(11, 43), remote_only=True)
+    start, end = resolve_shift_window(_Shift(), [], _utc(11, 43))
 
     assert start == datetime(2026, 12, 3, 7, 30, tzinfo=timezone.utc)
     assert end == datetime(2026, 12, 3, 15, 30, tzinfo=timezone.utc)
-
-
-def test_with_remote_only_off_the_server_shift_is_kept() -> None:
-    from time_tracker.core.remote_eligibility import resolve_shift_window
-
-    start, end = resolve_shift_window(
-        _Shift(), [_plan()], _utc(11, 43), remote_only=False
-    )
-
-    assert start == datetime(2026, 12, 3, 7, 30, tzinfo=timezone.utc)
 
 
 # --- the session's project ------------------------------------------------

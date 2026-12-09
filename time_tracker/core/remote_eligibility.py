@@ -504,17 +504,15 @@ def resolve_shift_window(
     shift: object | None,
     plans: Iterable[object] | None,
     now_utc: datetime,
-    *,
-    remote_only: bool,
 ) -> tuple[datetime | None, datetime | None]:
     """The work-day window the Desktop follows.
 
-    Remote-only mode takes it from the employee's **remote** attendance plan.
-    ``Hello.shift`` is one shift for the whole employee, so on an account that
-    also holds an on-site project it answers with that project's hours — the
-    2026-12-03 field report saw 09:30-17:30 while the remote plan runs
-    14:00-17:00, which made the Desktop ask for a clock-in before the remote
-    work day had begun.
+    It comes from the employee's **own attendance plan**, never from
+    ``Hello.shift`` alone: that field is one shift for the whole employee, so on
+    an account that also holds an on-site project it answers with that
+    project's hours — the 2026-12-03 field report saw 09:30-17:30 while the
+    employee's plan runs 14:00-17:00, which made the Desktop ask for a clock-in
+    before the work day had begun.
 
     The plan's window **containing now** wins, so a night shift that began
     yesterday still counts this morning (see :func:`plan_active_window`). When
@@ -522,16 +520,15 @@ def resolve_shift_window(
     caller still evaluates to "no shift right now" rather than to "no shift
     today".
 
-    The Server shift stays the fallback when no remote plan is known, so a
+    The Server shift stays the fallback when no usable plan is known, so a
     failed or older plans endpoint never silences the reminder entirely.
     """
-    if remote_only:
-        plan = select_remote_plan(plans, now_utc)
-        if plan is not None:
-            start, end = plan_active_window(plan, now_utc)
-            if start is not None and end is not None:
-                return start, end
-            return plan_shift_window(plan, now_utc)
+    plan = select_remote_plan(plans, now_utc)
+    if plan is not None:
+        start, end = plan_active_window(plan, now_utc)
+        if start is not None and end is not None:
+            return start, end
+        return plan_shift_window(plan, now_utc)
     return shift_window(shift)
 
 
@@ -543,13 +540,15 @@ def session_project_remote_verdict(
     """Is the open session's project worked remotely?
 
     ``True``/``False`` when the employee's plans name that project, ``None``
-    when they do not — an unknown project must not stop recording, only a
-    project the Server itself marks as on site.
+    when they do not — an unknown project is not an answer.
 
-    Remote-only mode uses this so a remote clock-in on an **on-site** project
-    (which the Server accepts as an unplanned remote session, §47) is not
-    recorded by a Desktop the employee asked to work remotely only. The session
-    carries no work type of its own, so the plan is the only source.
+    **This is no longer a recording rule** (2026-12-09, INT-006). It used to be:
+    remote-only mode dropped ``remote_session_active`` when the verdict was
+    ``False``, which refused the very session the Server had just authorized
+    with ``trackerAllowed: true``. Recording now follows the Server's flag
+    alone, and this helper is kept for callers that need to *describe* a
+    session's project (the plan's own work type and today's weekly grid), never
+    to allow or refuse capture.
 
     A plan is not simply "``workType == remote``" (INT-006). Two legitimate
     remote plans used to be refused:
@@ -560,7 +559,8 @@ def session_project_remote_verdict(
       writes as today's ``week[].status``.
 
     Both are read here, case-insensitively, and an unrecognised status stays
-    ``None``: only a day the Server positively marks as on site is refused.
+    ``None``: only a day the Server positively marks as on site answers
+    ``False``.
     """
     wanted = str(project_id or "").strip()
     if not wanted:
