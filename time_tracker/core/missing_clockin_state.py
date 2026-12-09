@@ -123,9 +123,9 @@ class AutoCloseRecord:
     same endpoint the phone does), so the local record is what keeps the
     distinction: this close was not a decision to stop working.
 
-    ``reason`` is ``"away"`` when the five-minute guard closed it and ``"quit"``
+    ``reason`` is ``"away"`` when the away guard closed it and ``"quit"``
     when the employee closed the application — the prompt must not tell someone
-    who quit that "there was no activity for five minutes".
+    who quit that "there was no activity".
     """
 
     attendance_id: str
@@ -508,7 +508,7 @@ class MissingClockinStateMachine:
         # may still be open, but asking for a clock-in now would be wrong.
         #
         # The exception is a close nobody asked for: the away guard closes an
-        # attendance after five minutes without input, and the Server closes one
+        # attendance after the away grace period without input, and the Server closes one
         # when the machine disappears. In both cases the employee is still on
         # the clock for the rest of the shift, so the flow must stay alive —
         # otherwise they come back to a silent tray that records nothing.

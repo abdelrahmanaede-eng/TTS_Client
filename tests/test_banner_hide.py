@@ -198,7 +198,7 @@ def test_the_tray_asks_for_the_auto_closed_wording() -> None:
         app._show_missing_clockin_banner("en", "Project", auto_closed=True)
 
     assert banner_cls.call_args.kwargs["auto_closed"] is True
-    assert banner_cls.call_args.kwargs["away_minutes"] == 5
+    assert banner_cls.call_args.kwargs["away_minutes"] == 10
 
 
 # ── Dragging a borderless banner (§5.2.2) ──────────────────────────────────

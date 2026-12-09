@@ -3,7 +3,7 @@ Away Clock-out Guard — FR-08 (desktop side)
 
 The employee clocks in on the mobile; the Desktop only records. That means the
 Desktop is the only device that knows the *machine* was abandoned: the screen
-was locked, or the keyboard and mouse produced no input for five minutes. The
+was locked, or the keyboard and mouse produced no input for ten minutes. The
 mobile cannot see any of that, and the Server cannot either — the Desktop keeps
 uploading an empty-but-alive outbox, so "no data from this client" never fires.
 
@@ -14,10 +14,12 @@ performs the clock-out through ``POST /api/Attendance/clock-out`` — the same
 endpoint the mobile uses, so the Server still owns the attendance lifecycle and
 the result is indistinguishable from a clock-out done on the phone.
 
-Why five minutes: it is the grace period the business already agreed on for a
-lost connection (FR-08 / ``OFFLINE_CAPTURE_CUTOFF_SECONDS``). Anything shorter
-would close a session during a coffee refill; anything longer would let an
-abandoned laptop count an hour nobody worked.
+Why ten minutes: the owner asked for ten on 2026-12-09 (it used to be five,
+the grace period agreed for a lost connection, FR-08 /
+``OFFLINE_CAPTURE_CUTOFF_SECONDS``). The two are now separate on purpose: a
+lost connection stops *recording* after five minutes, a person leaving the
+machine closes the *session* after ten. Anything longer than ten would let an
+abandoned laptop count time nobody worked.
 
 A lock is *not* the same as idle: Windows forces ``GetLastInputInfo`` to a large
 value while the workstation is locked, so the guard tracks the lock separately
@@ -33,9 +35,11 @@ from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
 
-#: How long the employee may be away before the Desktop closes the session.
-#: Matches the FR-08 grace period: five minutes.
-AUTO_CLOCKOUT_GRACE_SECONDS = 300
+#: How long the employee may be away (no input, or the screen locked) before the
+#: Desktop closes the session. Ten minutes, by the owner's decision of
+#: 2026-12-09. It also sizes the reason and the two "closed automatically"
+#: messages, which read the minutes from it.
+AUTO_CLOCKOUT_GRACE_SECONDS = 600
 
 #: How often the tray asks the guard. Cheap: one attribute read per tick.
 AWAY_WATCH_INTERVAL_SECONDS = 5
@@ -47,7 +51,9 @@ AUTO_CLOCKOUT_RETRY_SECONDS = 60
 #: The reason stored on the Server's attendance record. Deliberately explicit:
 #: the employee will see it in the day's timeline and must understand it was
 #: not a manual clock-out.
-AUTO_CLOCKOUT_REASON = "Auto clock-out: no activity on the Desktop for 5 minutes"
+AUTO_CLOCKOUT_REASON = (
+    f"Auto clock-out: no activity on the Desktop for {AUTO_CLOCKOUT_GRACE_SECONDS // 60} minutes"
+)
 
 
 @dataclass(frozen=True)

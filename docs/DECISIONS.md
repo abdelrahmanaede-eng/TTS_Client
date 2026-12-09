@@ -2932,3 +2932,97 @@ Tests: `test_attendance_plans_are_requested_with_the_largest_page`,
 - Still open, and worth a Server-side ticket: the **mobile** app files overtime and
   starts remote sessions, so every rule enforced here must hold there too. The
   Desktop can only speak for the Desktop.
+
+## 68. Away clock-out: ten minutes instead of five (2026-12-09)
+
+### Report
+
+> «بعد 5 دقايق inactive بيعمل clockout اتوماتيك ... عايزها 10 دقايق بدل 5»
+
+The owner asked for the away clock-out to wait ten minutes. It was five
+(`AUTO_CLOCKOUT_GRACE_SECONDS = 300`, section 52).
+
+### Decision
+
+`core/away_clockout.py`
+
+- `AUTO_CLOCKOUT_GRACE_SECONDS = 300` becomes `600`. One number drives
+  everything: the idle rule (no keyboard or mouse input), the lock rule (ten
+  minutes from the moment the screen was locked, never from the 30-minute idle
+  floor Windows reports while locked), the sleep-gap rule, the reason stored on
+  the attendance (`AUTO_CLOCKOUT_REASON` now reads its minutes from the
+  constant instead of saying "5"), the "Auto Clock-out" toast, and the
+  "You were clocked out automatically" banner, whose `away_minutes` default
+  also comes from the constant so the wording cannot drift.
+- **Quit is unchanged.** Quitting closes the session at once: there is nothing
+  to wait for, and making a quit wait ten minutes would keep a closed
+  application running.
+- **Not changed on purpose.** Recording still stops after five minutes without
+  a connection (`OFFLINE_CAPTURE_CUTOFF_SECONDS`, section 43). The two were
+  once the same number; they are not any more. A lost connection stops
+  *recording*, a person leaving the machine closes the *session*.
+
+### Consequence the Server owns
+
+The Server's own no-contact sweep (INT-016) still closes a session five
+minutes after the Desktop goes quiet. While the application runs it keeps
+talking to the Server, so a running Desktop that sees ten minutes of idle is
+the one that closes the session. A machine that sleeps or is shut down goes
+quiet, and the Server then closes the session after five minutes, not ten. The
+ten minutes are complete only if the Server team moves its sweep to ten
+minutes too.
+
+### Tests
+
+`tests/test_away_clockout.py` pins `AUTO_CLOCKOUT_GRACE_SECONDS == 600` and the
+new reason text; every guard case is written against the constant, including a
+new check that five minutes of idleness and a five-minute sleep gap close
+nothing. `tests/test_banner_hide.py` expects the banner to say ten.
+`docs/test_checklist.md` D2 describes the ten-minute run.
+
+## 68. Away clock-out: ten minutes instead of five (2026-12-09)
+
+### Report
+
+> «بعد 5 دقايق inactive بيعمل clockout اتوماتيك ... عايزها 10 دقايق بدل 5»
+
+The owner asked for the away clock-out to wait ten minutes. It was five
+(`AUTO_CLOCKOUT_GRACE_SECONDS = 300`, section 52).
+
+### Decision
+
+`core/away_clockout.py`
+
+- `AUTO_CLOCKOUT_GRACE_SECONDS = 300` becomes `600`. One number drives
+  everything: the idle rule (no keyboard or mouse input), the lock rule (ten
+  minutes from the moment the screen was locked, never from the 30-minute idle
+  floor Windows reports while locked), the sleep-gap rule, the reason stored on
+  the attendance (`AUTO_CLOCKOUT_REASON` now reads its minutes from the
+  constant instead of saying "5"), the "Auto Clock-out" toast, and the
+  "You were clocked out automatically" banner, whose `away_minutes` default
+  also comes from the constant so the wording cannot drift.
+- **Quit is unchanged.** Quitting closes the session at once: there is nothing
+  to wait for, and making a quit wait ten minutes would keep a closed
+  application running.
+- **Not changed on purpose.** Recording still stops after five minutes without
+  a connection (`OFFLINE_CAPTURE_CUTOFF_SECONDS`, section 43). The two were
+  once the same number; they are not any more. A lost connection stops
+  *recording*, a person leaving the machine closes the *session*.
+
+### Consequence the Server owns
+
+The Server's own no-contact sweep (INT-016) still closes a session five
+minutes after the Desktop goes quiet. While the application runs it keeps
+talking to the Server, so a running Desktop that sees ten minutes of idle is
+the one that closes the session. A machine that sleeps or is shut down goes
+quiet, and the Server then closes the session after five minutes, not ten. The
+ten minutes are complete only if the Server team moves its sweep to ten
+minutes too.
+
+### Tests
+
+`tests/test_away_clockout.py` pins `AUTO_CLOCKOUT_GRACE_SECONDS == 600` and the
+new reason text; every guard case is written against the constant, including a
+new check that five minutes of idleness and a five-minute sleep gap close
+nothing. `tests/test_banner_hide.py` expects the banner to say ten.
+`docs/test_checklist.md` D2 describes the ten-minute run.

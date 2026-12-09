@@ -362,11 +362,12 @@ The `What's changed` sections below are **historical release notes**: their test
   `download_url` produced a 404. The tag keeps its dots.
 - **The diagnostics bundle works again.** `create_diagnostics_bundle` was used in
   `ui/tray.py` without being imported, so the button always reported a failure.
-- **Five minutes away closes the session, and the return is explained.** A running Desktop
+- **Ten minutes away closes the session, and the return is explained.** A running Desktop
   never stops talking to the Server, so FR-08's "the client went quiet" clock-out could never
   fire while the app was open: an employee could leave at 11:00 with a clock-in open and the
   tray still said "working Remote" at 16:00. `core/away_clockout.py` now decides, from idle
-  time and the lock state, when an attendance has been away for the five-minute grace, and
+  time and the lock state, when an attendance has been away for the ten-minute grace
+  (five until 2026-12-09, when the owner asked for ten), and
   `TrayApp` closes it through the same `POST /api/Attendance/clock-out` the mobile uses
   (`departure: "break"`, so the Server does not demand an early reason nobody is there to
   answer). A lock is measured from the lock — Windows reports ~30 minutes of idle while the
@@ -393,8 +394,9 @@ The `What's changed` sections below are **historical release notes**: their test
 - **The Missing Clock-in banner can be dragged, and ✕ snoozes it for 30 minutes** instead of
   hiding it for the rest of the shift; the prompt returns on the next poll after the window
   passes. `tests/test_banner_hide.py`, `TestSnooze` in `tests/test_missing_clockin_state.py`.
-- **A clock-out that loses the race is not an error.** The Server's no-contact rule and the
-  Desktop's away guard both close a session after five minutes; `AlreadyClockedOut` and
+- **A clock-out that loses the race is not an error.** The Server's no-contact rule closes a
+  session after five minutes without contact and the Desktop's away guard after ten minutes
+  away; `AlreadyClockedOut` and
   `NoOpenAttendance` now count as success instead of surfacing "sync failed" for a clock-out
   that already happened. The same pass found that `parse_clock_out_result` read `success` while
   the Server sends **`succeeded`**, so `succeeded: false` parsed as `None` and defaulted to

@@ -121,13 +121,14 @@ Latest verified result: **521 passed** (2026-12-01).
    replaces it.
 5. Clock in again later in the same shift and confirm the banner returns and time is recorded.
 
-### D2. Automatic clock-out after five minutes away
+### D2. Automatic clock-out after ten minutes away
 1. Clock in on the mobile and confirm the tray shows the green Remote Active banner.2. Leave the keyboard and mouse untouched. Confirm the icon turns **Idle** at the Server's
    idle threshold (3 min by default), and that nothing is closed yet.
-3. At **five minutes** confirm the log shows `AwayClockOut: closing attendance <id> after ~300s away`,
-   then `AwayClockOut: attendance <id> closed after 300s away` — **not** `clock-out rejected`.
-   The notification **"Auto Clock-out"** appears with the "no activity for 5 minutes" wording,
-   the green banner closes, and the local total stops.
+3. At **ten minutes** confirm the log shows `AwayClockOut: closing attendance <id> after ~600s away`,
+   then `AwayClockOut: attendance <id> closed after 600s away` — **not** `clock-out rejected`.
+   The notification **"Auto Clock-out"** appears with the "no activity for 10 minutes" wording,
+   the green banner closes, and the local total stops. Nothing is closed at five minutes any more
+   (it was ten minutes instead of five since 2026-12-09).
    If the log says `clock-out rejected (http_error)`, read the message: it names the refused field
    (a bare "One or more validation errors occurred." means the client is not reporting them).
 4. Return to the machine. Confirm the warning banner says **"You were clocked out automatically"**
@@ -135,16 +136,16 @@ Latest verified result: **521 passed** (2026-12-01).
 5. Clock in again on the mobile, press **I clocked in — Retry**, and confirm the green banner
    returns and recording resumes.
 6. Press **Win+L** and wait. Confirm the countdown starts at the *lock*, not from the 30-minute
-   idle floor: the session closes five minutes after the lock, not immediately.
-7. Come back before five minutes and confirm nothing was closed (the timer resets on any input).
+   idle floor: the session closes ten minutes after the lock, not immediately.
+7. Come back before ten minutes and confirm nothing was closed (the timer resets on any input).
 8. While clocked in, quit TTS (or shut the machine down) and reopen it after five minutes.
    Confirm that if the Server closed the session (`autoClockOut`) the prompt is shown on return,
    and that a *manual* clock-out on the phone (or the Server's end-of-day close) stays silent.
 9. Stop the Server (or block the network) while clocked in and away. Confirm the client logs the
    failure, shows **"Auto Clock-out"** with the "could not clock you out" wording once, keeps the
    session open, and retries no more than once a minute.
-10. Join a Teams/Zoom call and leave the keyboard alone for ten minutes. Confirm nothing is closed
-   (the tracker reports an open meeting session), and that the five minutes start again after the
+10. Join a Teams/Zoom call and leave the keyboard alone for twelve minutes. Confirm nothing is closed
+   (the tracker reports an open meeting session), and that the ten minutes start again after the
    call ends.
 
 ### D3. Quit closes the session
@@ -153,7 +154,7 @@ Latest verified result: **521 passed** (2026-12-01).
    `Quit: closing attendance <id> before exit.` then `Quit: attendance <id> closed`, and that the
    mobile shows the session **closed at the quit time** (not five minutes later).
 3. Reopen TTS. Confirm the warning banner says **"You were clocked out when TTS closed"** — not the
-   "no activity for 5 minutes" wording, and not "you opened TTS without clocking in".
+   "no activity for 10 minutes" wording, and not "you opened TTS without clocking in".
 4. Clock in again on the mobile and confirm recording resumes.
 5. Quit while the Server is unreachable (block the network). Confirm the app still exits within a
    few seconds, the log shows `Quit: clock-out failed (…)`, and the session is closed by the Server

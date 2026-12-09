@@ -14,6 +14,7 @@ from tkinter import ttk
 from datetime import datetime, timezone
 from typing import Callable
 
+from time_tracker.core.away_clockout import AUTO_CLOCKOUT_GRACE_SECONDS
 from time_tracker.localization.i18n import t
 
 logger = logging.getLogger(__name__)
@@ -39,7 +40,10 @@ class MissingClockinBanner:
         *,
         project_name: str | None = None,
         auto_closed: bool = False,
-        away_minutes: int = 5,
+        #: How long the employee was away when the guard closed the session.
+        #: Defaults to the guard's own grace period, so the wording on the
+        #: banner cannot drift from the behaviour.
+        away_minutes: int = AUTO_CLOCKOUT_GRACE_SECONDS // 60,
         close_reason: str | None = None,
         on_retry: Callable[[], None] | None = None,
         on_opt_out: Callable[[], None] | None = None,
@@ -53,9 +57,9 @@ class MissingClockinBanner:
         #: buttons: the way back is identical, only the explanation changes.
         self._auto_closed = auto_closed
         self._away_minutes = max(1, int(away_minutes))
-        #: Why the Desktop closed it: ``"away"`` (the five-minute guard) or
+        #: Why the Desktop closed it: ``"away"`` (the away guard) or
         #: ``"quit"`` (the employee closed the app). Telling someone who quit
-        #: that "there was no activity for five minutes" would be a small lie.
+        #: that "there was no activity" for the grace period would be a small lie.
         self._close_reason = str(close_reason or "away").strip().casefold()
         self._on_retry = on_retry
         self._on_opt_out = on_opt_out
