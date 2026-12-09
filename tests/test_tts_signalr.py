@@ -747,3 +747,52 @@ def test_overtime_request_changed_handler_forwards_a_parsed_decision() -> None:
     # A decision without a status cannot be announced.
     client.handle_overtime_request_changed([{"requestId": 481}])
     assert len(seen) == 1
+
+
+def test_the_hub_keeps_retrying_past_the_old_five_attempts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """INT-037: after 1/3/5/10/15 s the worker waited for a manual retry.
+
+    A deploy or a short outage then left the Desktop with no overtime decisions
+    and no close reasons until the employee restarted it. Six failures must now
+    be followed by a connection, with nobody touching the tray.
+    """
+    api_client = _ApiClient()
+    attempts: list[int] = []
+    connected = threading.Event()
+
+    def factory(_url: str, _token: str) -> _FakeHub:
+        attempts.append(len(attempts) + 1)
+        if len(attempts) <= 6:
+            raise ConnectionError("server is down")
+        hub = _FakeHub()
+        original_invoke = hub.invoke
+
+        def invoke_and_mark(method: str, arguments: list[object], on_invocation=None):
+            original_invoke(method, arguments, on_invocation)
+            connected.set()
+
+        hub.invoke = invoke_and_mark
+        return hub
+
+    monkeypatch.setattr(tts_signalr, "local_time_zone_id", lambda: "Africa/Cairo")
+    statuses: list[str] = []
+    client = tts_signalr.TrackerSignalRClient(
+        api_client,
+        connection_factory=factory,
+        hello_timeout=1,
+        reconnect_delays=(0,),
+        on_hello=lambda _data: None,
+        on_session_changed=lambda _session: None,
+        on_settings_changed=lambda _settings: None,
+        on_relogin_required=lambda _reason: None,
+        on_status_changed=statuses.append,
+    )
+
+    client.start()
+    assert connected.wait(5), "the seventh attempt must connect without a manual retry"
+    client.stop()
+
+    assert len(attempts) == 7
+    assert "connected" in statuses

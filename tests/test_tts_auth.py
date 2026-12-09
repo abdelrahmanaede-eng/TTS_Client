@@ -6,6 +6,7 @@ from urllib.error import HTTPError
 
 import pytest
 
+from time_tracker.localization.i18n import t
 from time_tracker.system import tts_auth
 
 
@@ -259,8 +260,82 @@ def test_startup_prompts_again_when_device_refresh_is_revoked(monkeypatch: pytes
     assert wait_timeouts == [None]
     assert prompt["message"] == "Your saved sign-in is no longer valid. Sign in again; your password may have changed or device access may have been revoked."
     assert client_urls == ["https://tracker.example.test", "https://tracker.example.test"]
-    assert saved_profiles[0].device_token == ""
+    # INT-007: nothing is written before the Server answers, so a failed or
+    # cancelled sign-in can no longer erase the stored device token. The only
+    # profile saved is the successful one.
+    assert [profile.device_token for profile in saved_profiles] == ["fresh-device-token"]
     assert saved_profiles[-1] == new_profile
+
+
+# ---------------------------------------------------------------------------
+# INT-007: a startup network error must not stop the tracker
+# ---------------------------------------------------------------------------
+
+
+def test_startup_keeps_the_stored_token_when_the_server_is_unreachable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A logon before Wi-Fi/VPN is up answers a temporary error.
+
+    The tracker must start on the stored profile — with the token untouched —
+    and refresh later, instead of exiting quietly for the whole day.
+    """
+    from time_tracker import main as app_main
+    from time_tracker.core.config import Config
+
+    stored = tts_auth.TrackerAuthProfile(
+        "bussma",
+        "employee@example.com",
+        "stable-device-id",
+        "stored-device-token",
+        server_url="https://tracker.example.test",
+    )
+    saved_profiles: list[tts_auth.TrackerAuthProfile] = []
+
+    class _Client:
+        def __init__(self, _server_url: str) -> None:
+            pass
+
+        def refresh(self, _profile: tts_auth.TrackerAuthProfile) -> tts_auth.TrackerAuthSession:
+            raise tts_auth.TrackerAuthError(None, "network_error", "No connection.")
+
+    monkeypatch.setattr(app_main, "load_profile", lambda: stored)
+    monkeypatch.setattr(app_main, "save_profile", saved_profiles.append)
+    monkeypatch.setattr(app_main, "TrackerAuthClient", _Client)
+
+    # Autostart mode: the one that used to exit with no message at all.
+    session = app_main._authenticate_tracker_at_startup(Config(), interactive=False)
+
+    assert session is not None
+    assert session.profile.device_token == "stored-device-token"
+    assert saved_profiles == [], "a temporary error must not rewrite the profile"
+
+
+def test_startup_asks_for_a_password_again_only_when_the_token_is_dead(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from time_tracker import main as app_main
+    from time_tracker.core.config import Config
+
+    stored = tts_auth.TrackerAuthProfile(
+        "bussma",
+        "employee@example.com",
+        "stable-device-id",
+        "revoked-device-token",
+        server_url="https://tracker.example.test",
+    )
+
+    class _Client:
+        def __init__(self, _server_url: str) -> None:
+            pass
+
+        def refresh(self, _profile: tts_auth.TrackerAuthProfile) -> tts_auth.TrackerAuthSession:
+            raise tts_auth.TrackerAuthError(401, "tracker.relogin_required", "Sign in again.")
+
+    monkeypatch.setattr(app_main, "load_profile", lambda: stored)
+    monkeypatch.setattr(app_main, "TrackerAuthClient", _Client)
+
+    assert app_main._authenticate_tracker_at_startup(Config(), interactive=False) is None
 
 
 # ---------------------------------------------------------------------------
@@ -323,3 +398,108 @@ def test_problem_details_keeps_the_domain_error_code() -> None:
 
     assert code == "attendance.already_closed"
     assert message == "Nothing open to close."
+
+
+# ---------------------------------------------------------------------------
+# INT-018: an account that must change its password
+# ---------------------------------------------------------------------------
+
+
+def test_login_reads_the_password_change_flag(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "login": {"token": "access", "userId": "employee-1", "username": "Employee One"},
+        "deviceToken": "device-token",
+        "tenantIdentifier": "bussma",
+        "isPasswordChanged": False,
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        return _Response(payload)
+
+    monkeypatch.setattr(tts_auth, "urlopen", fake_urlopen)
+    profile = tts_auth.TrackerAuthProfile("bussma", "employee@example.com", "device-id")
+
+    session = tts_auth.TrackerAuthClient("https://apiv2.bussma.com").login(profile, "temporary")
+
+    assert session.password_change_required is True
+
+
+def test_a_changed_password_needs_no_extra_step(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "login": {"token": "access", "userId": "employee-1"},
+        "deviceToken": "device-token",
+        "tenantIdentifier": "bussma",
+        "isPasswordChanged": True,
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        return _Response(payload)
+
+    monkeypatch.setattr(tts_auth, "urlopen", fake_urlopen)
+    profile = tts_auth.TrackerAuthProfile("bussma", "employee@example.com", "device-id")
+
+    session = tts_auth.TrackerAuthClient("https://apiv2.bussma.com").login(profile, "real")
+
+    assert session.password_change_required is False
+
+
+def test_a_server_that_omits_the_flag_is_not_blocked(monkeypatch: pytest.MonkeyPatch) -> None:
+    payload = {
+        "login": {"token": "access", "userId": "employee-1"},
+        "deviceToken": "device-token",
+        "tenantIdentifier": "bussma",
+    }
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        return _Response(payload)
+
+    monkeypatch.setattr(tts_auth, "urlopen", fake_urlopen)
+    profile = tts_auth.TrackerAuthProfile("bussma", "employee@example.com", "device-id")
+
+    session = tts_auth.TrackerAuthClient("https://apiv2.bussma.com").login(profile, "real")
+
+    assert session.password_change_required is False
+
+
+def test_startup_explains_a_temporary_password(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Signing in "successfully" into a tracker that 403s on everything."""
+    from time_tracker import main as app_main
+    from time_tracker.core.config import Config
+    from time_tracker.ui import dialogs
+
+    profile = tts_auth.TrackerAuthProfile(
+        "bussma",
+        "employee@example.com",
+        "stable-device-id",
+        server_url="https://tracker.example.test",
+    )
+    session = tts_auth.TrackerAuthSession(
+        profile, "access", None, "employee-1", "Employee One", password_change_required=True
+    )
+    prompts: list[str] = []
+    real_event = app_main.threading.Event
+
+    class _Client:
+        def __init__(self, _server_url: str) -> None:
+            pass
+
+        def login(self, _profile, _password: str) -> tts_auth.TrackerAuthSession:
+            return session
+
+    def show_login(on_submit, on_cancel, **kwargs: object) -> None:
+        prompts.append(str(kwargs["error_message"]))
+        if len(prompts) == 1:
+            on_submit("bussma", "employee@example.com", "temporary", str(kwargs["server_url"]))
+        else:
+            on_cancel()
+
+    monkeypatch.setattr(app_main, "load_profile", lambda: profile)
+    monkeypatch.setattr(app_main, "save_profile", lambda _profile: None)
+    monkeypatch.setattr(app_main, "TrackerAuthClient", _Client)
+    monkeypatch.setattr(app_main.threading, "Event", real_event)
+    monkeypatch.setattr(dialogs, "show_tracker_login_dialog_async", show_login)
+
+    assert app_main._authenticate_tracker_at_startup(Config()) is None
+    # The first dialog has no error; the second carries the explanation and the
+    # employee is asked again instead of being dropped into a dead tracker.
+    assert prompts == [str(None), t("tracker_login_password_change_required", "en")]

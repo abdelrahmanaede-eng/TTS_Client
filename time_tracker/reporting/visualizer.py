@@ -388,10 +388,24 @@ def _normalize_server_dashboard_payload(
 
     # Expose finality fields from the selected day's payload so the main
     # Dashboard UI can show the result state without an extra /api/official call.
+    #
+    # The Server sends snake_case (``is_final``/``final_at_utc``/
+    # ``result_version``); this used to read only the camelCase spellings and
+    # then overwrite the correct keys with ``None``, so the "final" badge never
+    # appeared even though the payload said ``is_final: true`` (INT-036).
+    # Snake_case wins, camelCase stays as a fallback for older payloads.
     selected_day = days.get(selected_date, {}) or {}
-    raw["is_final"] = _optional_bool_from_payload(selected_day.get("isFinal") if "isFinal" in selected_day else raw.get("isFinal"))
-    raw["final_at_utc"] = selected_day.get("finalAtUtc") or raw.get("finalAtUtc")
-    raw["result_version"] = selected_day.get("resultVersion") if selected_day.get("resultVersion") is not None else raw.get("resultVersion")
+
+    def _finality(*keys: str) -> Any:
+        for source in (selected_day, raw):
+            for key in keys:
+                if key in source and source[key] is not None:
+                    return source[key]
+        return None
+
+    raw["is_final"] = _optional_bool_from_payload(_finality("is_final", "isFinal"))
+    raw["final_at_utc"] = _finality("final_at_utc", "finalAtUtc")
+    raw["result_version"] = _finality("result_version", "resultVersion")
 
     return raw
 

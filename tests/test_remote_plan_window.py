@@ -40,12 +40,17 @@ DAYS = [
 ]
 
 
-def _week(clock_in: str, clock_out: str, off: tuple[int, ...] = (5, 6)) -> tuple[TrackerPlanDay, ...]:
+def _week(
+    clock_in: str,
+    clock_out: str,
+    off: tuple[int, ...] = (5, 6),
+    status: str = "remote",
+) -> tuple[TrackerPlanDay, ...]:
     return tuple(
         TrackerPlanDay(
             day=name,
             day_index=index,
-            status="remote",
+            status=status,
             is_working_day=index not in off,
             clock_in=clock_in,
             clock_out=clock_out,
@@ -218,7 +223,7 @@ def test_the_remote_plan_wins_over_the_on_site_one() -> None:
         work_type="on_site",
         clock_in="09:30:00",
         clock_out="17:30:00",
-        week=_week("09:30:00", "17:30:00", off=()),
+        week=_week("09:30:00", "17:30:00", off=(), status="onsite"),
     )
 
     chosen = select_remote_plan([onsite, _plan()], _utc(12, 30))
@@ -238,7 +243,7 @@ def test_the_plan_covering_now_wins_between_two_remote_ones() -> None:
 
 
 def test_no_remote_plan_returns_none() -> None:
-    onsite = _plan(work_type="on_site")
+    onsite = _plan(work_type="on_site", week=_week("14:00:00", "17:00:00", status="onsite"))
 
     assert select_remote_plan([onsite], _utc(12, 30)) is None
     assert select_remote_plan([], _utc(12, 30)) is None
@@ -351,9 +356,80 @@ def test_a_session_on_a_remote_project_may_record() -> None:
 def test_a_session_on_an_on_site_project_must_not_record() -> None:
     from time_tracker.core.remote_eligibility import session_project_remote_verdict
 
-    onsite = _plan(project_id="13", work_type="on_site")
+    onsite = _plan(
+        project_id="13",
+        work_type="on_site",
+        week=_week("14:00:00", "17:00:00", status="onsite"),
+    )
 
-    assert session_project_remote_verdict("13", [onsite, _plan()]) is False
+    assert (
+        session_project_remote_verdict("13", [onsite, _plan()], _utc(12, 30)) is False
+    )
+
+
+def test_a_flexible_plan_worked_remotely_may_record() -> None:
+    """INT-006: ``workType: flexible`` with ``flexibleWorkType: remote``."""
+    from time_tracker.core.remote_eligibility import session_project_remote_verdict
+
+    flexible = _plan(
+        project_id="15",
+        work_type="flexible",
+        flexible_work_type="remote",
+        week=_week("14:00:00", "17:00:00", status="flexible"),
+    )
+
+    assert session_project_remote_verdict("15", [flexible], _utc(12, 30)) is True
+
+
+def test_a_remote_day_on_a_fixed_on_site_plan_may_record() -> None:
+    """INT-006: a hybrid Tuesday is written as ``week[].status = remote``."""
+    from time_tracker.core.remote_eligibility import session_project_remote_verdict
+
+    hybrid = _plan(
+        project_id="13",
+        work_type="on_site",
+        week=_week("09:30:00", "17:30:00", status="remote"),
+    )
+
+    assert session_project_remote_verdict("13", [hybrid], _utc(12, 30)) is True
+
+
+def test_an_on_site_day_on_a_fixed_plan_still_must_not_record() -> None:
+    from time_tracker.core.remote_eligibility import session_project_remote_verdict
+
+    hybrid = _plan(
+        project_id="13",
+        work_type="on_site",
+        week=_week("09:30:00", "17:30:00", status="OnSite"),
+    )
+
+    assert session_project_remote_verdict("13", [hybrid], _utc(12, 30)) is False
+
+
+def test_a_flexible_plan_worked_on_site_must_not_record() -> None:
+    from time_tracker.core.remote_eligibility import session_project_remote_verdict
+
+    flexible = _plan(
+        project_id="13",
+        work_type="flexible",
+        flexible_work_type="on_site",
+        week=_week("09:30:00", "17:30:00", status="OnSite"),
+    )
+
+    assert session_project_remote_verdict("13", [flexible], _utc(12, 30)) is False
+
+
+def test_an_unreadable_weekly_status_keeps_recording() -> None:
+    """An unknown status is not proof of an on-site day."""
+    from time_tracker.core.remote_eligibility import session_project_remote_verdict
+
+    odd = _plan(
+        project_id="13",
+        work_type="on_site",
+        week=_week("09:30:00", "17:30:00", status="SomethingNew"),
+    )
+
+    assert session_project_remote_verdict("13", [odd], _utc(12, 30)) is None
 
 
 def test_an_unknown_project_keeps_recording() -> None:

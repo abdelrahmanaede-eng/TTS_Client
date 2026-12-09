@@ -336,6 +336,8 @@ class TrayApp:
         self.tracker = tracker
         self.auth_session = auth_session
         self.api_client = api_client
+        # INT-015: everything this run queues belongs to the signed-in account.
+        self._apply_outbox_scope(auth_session)
         self.launch_mode = "autostart" if str(launch_mode).lower() == "autostart" else "manual"
         self._last_eligibility_reason: str | None = None
         self._last_eligibility_logged: bool | None = None
@@ -848,7 +850,24 @@ class TrayApp:
         # The hub just (re)opened: push whatever accumulated while it was down
         # now, instead of waiting for the next 60 s cycle. The upload budget gate
         # still applies, so a flapping connection cannot hammer the Server.
+        self._release_upload_holds()
         self._request_remote_flush()
+
+    def _release_upload_holds(self) -> None:
+        """Let a batch parked by a 401/403 go out on the next cycle (INT-033).
+
+        A successful Hello proves the connection and the credentials are good
+        again, so the wait that refusal asked for has nothing left to wait for.
+        """
+        if self._remote_uploader is None:
+            return
+        try:
+            released = self._remote_uploader.clear_holds()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Could not release held uploads after a Hello: %s", exc)
+            return
+        if released:
+            logger.info("Released %d held upload row(s) after a successful Hello.", released)
 
     def _report_closed_session_from_hello(
         self,
@@ -2091,7 +2110,13 @@ class TrayApp:
         settings_are_authoritative = (
             snapshot is not None
             and snapshot.settings is not None
-            and load_state == "ready"
+            # A temporary failure ("offline") or an in-flight refresh
+            # ("loading") says nothing about the employee's settings, so the
+            # last good answer keeps applying until it ages out. Requiring
+            # "ready" turned one timeout, 429 or 5xx into ten minutes of
+            # unrecorded work — until the next Hello, 600 s away (INT-017).
+            # Only a revoked device stops them immediately.
+            and load_state != "reauth_required"
             and settings_received is not None
             and now_monotonic - settings_received <= HELLO_REFRESH_SECONDS * 1.5
         )
@@ -2131,9 +2156,13 @@ class TrayApp:
             # Remote-only mode: a remote clock-in on an on-site project is
             # accepted by the Server (unplanned remote) and does reach the hub,
             # but this Desktop must not record it. Only a project the plans
-            # *say* is on site is refused — an unknown project keeps recording.
+            # *say* is on site is refused — an unknown project keeps recording,
+            # and a flexible plan or a remote day on a fixed plan now counts as
+            # remote (INT-006).
             verdict = session_project_remote_verdict(
-                getattr(hub_session, "project_id", None), remote_plans
+                getattr(hub_session, "project_id", None),
+                remote_plans,
+                datetime.now(timezone.utc),
             )
             if verdict is False:
                 remote_session_active = False
@@ -2414,22 +2443,61 @@ class TrayApp:
             except Exception:
                 logger.exception("Away clock-out watch failed; retrying on the next tick.")
 
-    def _active_attendance_id(self) -> str | None:
-        """The attendance the Desktop is currently recording against."""
+    def _any_open_attendance(self) -> bool:
+        """Is *any* attendance open on the Server — on site, mission or remote?
+
+        The overtime rules need exactly this: a new overtime request opens a
+        second attendance, so it must be refused while any session is open.
+        That is the opposite of the clock-out path, which may only ever name the
+        hub's own session (INT-001), so the two questions are answered by two
+        different helpers on purpose.
+        """
         with self._server_state_lock:
             state = self._attendance_state
+            status = self._attendance_state_status
+            received = self._attendance_state_received_monotonic
             snapshot = self._server_snapshot
-        attendance_id = str(getattr(state, "attendance_id", "") or "") if state is not None else ""
-        if attendance_id and bool(getattr(state, "attendance_active", False)):
-            return attendance_id
-        session = snapshot.session if snapshot is not None else None
         if (
-            session is not None
-            and getattr(session, "is_open", False)
-            and getattr(session, "attendance_id", None)
+            state is not None
+            and status == "ready"
+            and received is not None
+            and time.monotonic() - received <= SERVER_AUTHORITY_MAX_AGE_SECONDS
+            and bool(getattr(state, "attendance_active", False))
         ):
-            return str(session.attendance_id)
-        return None
+            return True
+        session = snapshot.session if snapshot is not None else None
+        return bool(session is not None and getattr(session, "is_open", False))
+
+    def _active_attendance_id(self) -> str | None:
+        """The attendance this Desktop may close on its own (INT-001).
+
+        Only the hub's open session qualifies, and only when the project allows
+        the tracker and this device is recording it. ``GET api/Attendance/state``
+        answers ``CLOCKED_IN`` with an ``attendanceId`` for **any** open session
+        — an on-site punch, a mission — so taking the id from there made the
+        away guard and Quit close sessions this Desktop never recorded: a person
+        working on site with the tracker running on a PC was clocked out after
+        five minutes without input, on a locked screen, on sleep, or on update.
+        A clock-out must therefore never name an id that did not come from the
+        hub's own session.
+        """
+        with self._server_state_lock:
+            snapshot = self._server_snapshot
+        session = snapshot.session if snapshot is not None else None
+        if session is None or not getattr(session, "is_open", False):
+            return None
+        attendance_id = str(getattr(session, "attendance_id", None) or "")
+        if not attendance_id:
+            return None
+        if not bool(getattr(session, "tracker_allowed", False)):
+            # The project's desktop tracker is off: this device records nothing
+            # for it, so it must not close it either.
+            return None
+        if not self.tracker.remote_work_session_active:
+            return None
+        if not self.tracker.remote_session_collection_allowed:
+            return None
+        return attendance_id
 
     def _evaluate_away_clockout(self) -> None:
         """Close the attendance once the employee has been away long enough."""
@@ -2915,9 +2983,22 @@ class TrayApp:
             self._apply_server_settings(snapshot.settings)
             if load_hello:
                 self._refresh_remote_plans(api_client)
+            # The same Hello news the hub path announces: with the hub down (or
+            # before it reconnects) this HTTP Hello is the only place a closed
+            # session or an overtime decision arrives (INT-037).
+            had_active_session = bool(getattr(self, "_had_active_remote_session", False))
             self._sync_remote_work_snapshot(snapshot.session, "hello" if load_hello else "poll")
             if load_hello:
+                self._report_last_closed_session_from_hello(snapshot, had_active_session)
+                self._announce_overtime_decisions(snapshot.recent_overtime_decisions)
                 self._apply_hello_days(snapshot.days)
+                # The token may have been renewed since the run started (a
+                # degraded start, INT-007), so the account is re-read before any
+                # queued row is released or sent (INT-015).
+                self._apply_outbox_scope(api_client.session)
+                # A Hello over HTTP is as good a proof as the hub's: release any
+                # batch a 401/403 parked (INT-033).
+                self._release_upload_holds()
             if load_hello and self.signalr_client is not None:
                 self.signalr_client.start()
                 self._start_server_fallback_polling()
@@ -3079,6 +3160,7 @@ class TrayApp:
         if self.api_client is not None:
             self.api_client.replace_session(session)
         self.auth_session = session
+        self._apply_outbox_scope(session)
         with self._reauth_lock:
             self._reauth_in_progress = False
         self._start_server_request(load_hello=True)
@@ -3210,7 +3292,7 @@ class TrayApp:
         lang = self.config.language
         verdict = evaluate_overtime_request(
             now_utc=utc_now(),
-            attendance_active=self._active_attendance_id() is not None,
+            attendance_active=self._any_open_attendance(),
         )
         if verdict.allowed:
             return None
@@ -3863,10 +3945,43 @@ class TrayApp:
 
         self._logout_worker()
 
+    def _apply_outbox_scope(self, session: TrackerAuthSession | None) -> None:
+        """Tie queued Remote Work rows to the account signed in now (INT-015).
+
+        Without it, signing out with unsent rows and signing in as somebody else
+        on the same Windows profile uploaded A's events as B's time, and stored
+        A's application names and break notes under B.
+
+        Nothing is set until the employee id is actually known: a session that
+        started on a stored profile while the network was down (INT-007) has no
+        id yet, and guessing one would put rows under the wrong account.
+        """
+        if session is None:
+            return
+        tenant = getattr(getattr(session, "profile", None), "tenant", None)
+        user_id = getattr(session, "user_id", None)
+        if not isinstance(user_id, str) or not user_id.strip():
+            return
+        try:
+            self.db.set_outbox_scope(
+                tenant if isinstance(tenant, str) else None,
+                user_id,
+            )
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Could not set the Remote Work Outbox account scope: %s", exc)
+
     def _logout_worker(self) -> None:
         session = self.api_client.session if self.api_client is not None else self.auth_session
         if session is None:
             return
+        # Send what this account queued *before* its credentials go away: once
+        # the device is revoked the rows can never be uploaded under it, and
+        # they must never be uploaded under the next account either (INT-015).
+        if self._remote_uploader is not None:
+            try:
+                self._remote_uploader.upload_pending(force=True)
+            except Exception as exc:
+                logger.warning("Could not flush queued Remote Work rows before sign-out: %s", exc)
         try:
             TrackerAuthClient(session.profile.server_url).logout(session.profile)
         except TrackerAuthError as exc:

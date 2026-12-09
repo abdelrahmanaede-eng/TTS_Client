@@ -169,9 +169,17 @@ class RemoteSegmentCollector:
         return self._ingest(cursor, cutoff, attendance_id, clip_tail=True)
 
     def flush(self, now_epoch: int, attendance_id: str | None = None) -> int:
-        """Close everything up to ``now`` (session end, shutdown, logout)."""
+        """Close everything up to ``now`` (session end, shutdown, logout).
+
+        The tail is clipped at ``now`` exactly like a collection pass clips it at
+        its cutoff: :func:`build_continuous_remote_segments` ends the last
+        Segment at ``last_input + grace``, and with a 15-minute idle threshold
+        that is 900 s **in the future**. The Server refuses a Segment ending more
+        than 300 s ahead and deletes a refused Segment, so the work was lost
+        (INT-035).
+        """
         cursor = self._cursor(None)
-        created = self._ingest(cursor, int(now_epoch), attendance_id, clip_tail=False)
+        created = self._ingest(cursor, int(now_epoch), attendance_id, clip_tail=True)
         return created
 
     def _ingest(

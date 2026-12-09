@@ -2658,3 +2658,277 @@ same question, one right and one wrong, is what let it survive.
   17:00-21:30 gap, a day off reached by the previous night's shift, a normal day
   shift never matching from yesterday, and `resolve_shift_window` returning the
   window that began yesterday). 984 tests pass.
+
+## 67. The 2026-12-09 integration audit: fifteen fixes, and the two answers we owe (2026-12-09)
+
+### Report
+
+> «نفذ الاصلاحات دي بالظبط»
+
+The backend team audited the Desktop against `bfdc0bd` (our `main` on 2026-12-09)
+and handed over 18 findings: 1 Critical, 3 High, 6 Medium, 7 Low and one question.
+Two of them (**INT-016**, **INT-034**) are the Server's own work and need nothing
+here, and **INT-052** is a question. The remaining **fifteen** are client defects,
+each handed over with the effect it had on employees and the test the auditor
+expected to see; one of them (**INT-018**) also asked us to *pick* one of two
+behaviours and say which.
+
+What makes this audit worth a section of its own is that it is *evidenced*: four of
+the items came with a `repro.py` that reproduced them against our own modules, and
+every line number was for a commit we could read. So this section records each item
+as **cause → what changed → the test that pins it**, then the two answers we owe,
+then what was deliberately left alone.
+
+### The Critical one
+
+**INT-001 — Away and Quit clocked out on-site and mission attendance.**
+`/api/Attendance/state` answers `CLOCKED_IN` with an `attendanceId` for **any** open
+session: an on-site punch, a mission, a remote session started on the phone.
+`_active_attendance_id()` took that id, the away guard checked only `clocked_in` and
+a local meeting, and the clock-out went out as `departure="break"`,
+`isWorkFromHome: true`, `latitude/longitude: 0` — which the Server accepts. A person
+working on site with the tracker running on a PC was therefore clocked out after five
+idle minutes, a locked screen, sleep, Quit or an update. The audit reproduced the
+away case and traced the other two in code.
+
+1. **`_active_attendance_id()` answers only the hub's session id**, and only when
+   that session is open, `trackerAllowed`, this device is actually recording it
+   (`tracker.remote_work_session_active`) and the collection is allowed
+   (`tracker.remote_session_collection_allowed`). `/state` can no longer authorise a
+   clock-out at all; it never had the information to.
+2. **The overtime rule kept its old, wider meaning** in a new
+   `_any_open_attendance()`. "May I close this?" and "may I open overtime?" are
+   different questions: overtime must be refused for *any* open session, including
+   one this Desktop has no business closing. Folding them into one function is what
+   made the bug possible, so they are now two.
+3. The four tests that used to build an open session by setting
+   `_attendance_state` now open a **hub** session (`_open_hub_session`), which is the
+   intended contract rather than a workaround.
+
+Tests: `test_an_on_site_session_is_never_closed_from_here`,
+`test_a_mission_session_is_never_closed_from_here`,
+`test_a_hub_session_with_tracking_off_is_not_closed`.
+
+### The three High ones
+
+**INT-005 — Remote overtime clock-in always failed with 400.**
+`clock_in_remote_overtime` sent `{projectId, overtimeRequestId}`; the Server model
+requires `userId`, so *every* Desktop overtime clock-in answered
+`400 UserId: The UserId field is required`. The overtime request was filed and stayed
+`pending`, and each retry reused it and failed again — the same defect we fixed for
+the clock-out in §64, in the one call we did not check. The body now carries
+`userId`, read from the session, and warns when it is missing instead of sending a
+body we know the Server will refuse. `tests/test_tts_api.py` pinned the broken body;
+it now pins the correct one.
+
+**INT-006 — Flexible plans and remote days were never recorded.**
+`plan_remote_verdict()` (and its caller `select_remote_plan()`) accepted a plan only
+when `workType == "remote"`. Two legitimate shapes were therefore invisible: a
+**flexible** plan, whose place lives in `flexibleWorkType`, and a **remote day on a
+fixed on-site plan**, whose place lives in `week[].status`. With
+`remote_only_projects` on, `remote_session_active` stayed `False` → no events, no
+segments, and the employee was told the session was on site.
+`flexibleWorkType` is now parsed into `TrackerAttendancePlan.flexible_work_type`, and
+two helpers read today's place from the week: `plan_today_status()` (Server day
+index, Sunday = 0, matched to the plan's own zone) and `plan_remote_verdict()`, which
+accepts a `remote` day on any plan type and a `flexible` plan whose place is remote.
+`session_project_remote_verdict()` gained the `now` argument the other window
+functions already had, so "today" cannot be evaluated for a different moment than
+the one reported to the employee. An **unreadable** weekly status keeps recording:
+an unknown place is not an on-site day, and refusing would silently lose a real
+remote session.
+Tests: `test_a_flexible_plan_worked_remotely_may_record`,
+`test_a_remote_day_on_a_fixed_on_site_plan_may_record`,
+`test_a_flexible_plan_worked_on_site_must_not_record`,
+`test_an_unreadable_weekly_status_keeps_recording`,
+`test_an_on_site_day_on_a_fixed_plan_still_must_not_record`, plus the three
+tray-level counterparts in `tests/test_remote_only_gate.py`.
+
+**INT-007 — A startup network error stopped the tracker, and a failed sign-in
+erased the device token.** Two defects in one item.
+(a) `main.py` treated **every** `TrackerAuthError` alike, temporary ones included
+(429, 5xx, no network). On autostart — a Windows logon before Wi-Fi or the VPN is up
+— the app fell through and exited quietly: no tracking all day, no message.
+A temporary error now returns a `TrackerAuthSession` carrying the stored profile and
+an **empty** access token, so the app starts, shows its normal state and refreshes
+later; only `tracker.relogin_required` means the token is dead. `_authorized_request`
+gained the matching half: it refreshes first when the session has no access token,
+instead of sending a request with an empty `Authorization` header.
+(b) The old code saved the new profile **before** `login`, so a failed or cancelled
+attempt wrote an empty `device_token` over a working one. The profile is now saved
+only after a successful login. The test that used to assert
+`device_token == ""` after a revocation now asserts the token is *never erased* —
+which is the behaviour we actually want.
+Tests: `test_startup_keeps_the_stored_token_when_the_server_is_unreachable`,
+`test_startup_asks_for_a_password_again_only_when_the_token_is_dead`.
+
+### The five Medium ones we had to fix
+
+**INT-015 — Queued data was not tied to the account.**
+The three outbox tables had no owner columns, and sign-out neither sent nor cleared
+them. So: A signs out with unsent rows, B signs in on the same Windows profile, and
+A's events can count as B's time while A's application names and break notes are
+stored under B.
+`tenant` and `user_id` are now columns on `remote_segment_outbox`,
+`remote_event_outbox` and `remote_client_session_outbox` (schema plus a
+`ALTER TABLE` migration for existing databases), every insert stamps them, and the
+three `get_due_*` queries filter on `(tenant, user_id)`. `tray._apply_outbox_scope()`
+sets the scope from the session at startup, after re-login and after an HTTP Hello —
+and **returns early when `user_id` is empty**, because a degraded INT-007 start must
+not let the one-shot adoption claim legacy rows under an empty user. Rows queued
+before this change are adopted **once**, recorded in
+`settings.outbox_scope_adopted`, so the upgrade does not strand a day of work.
+Sign-out now flushes first (`upload_pending(force=True)`) and then clears the scope.
+Tests: `test_nothing_queued_by_one_account_is_sent_by_another`,
+`test_the_owning_account_still_sends_its_rows`,
+`test_a_different_tenant_is_isolated_too`,
+`test_rows_queued_before_scoping_are_adopted_once`.
+
+**INT-020 — `clientSessionId` collided between PCs and reinstalls.**
+The id was the local row id, and the Server's key is `(user, clientSessionId)`: two
+installations both sent `"1"`, so a second PC or a reinstall **overwrote** earlier
+breaks. The auditor's `repro.py` showed both machines sending `"1"`.
+The id is now `<installation>:<rowId>`, where the installation part is a uuid4 hex
+stored once in `settings.client_session_id_prefix` — 32 characters plus the row id,
+well inside the 64-character limit. Rows already synced keep the id they were created
+with: `sync_client_session_outbox` never re-keys a stored `client_session_id`, because
+re-keying a synced row would create a second session on the Server instead of
+correcting the first.
+Tests: `test_two_installations_never_share_a_client_session_id`,
+`test_an_already_synced_row_keeps_the_key_it_was_created_with`.
+
+**INT-017 — One failed Hello switched recording off.**
+A temporary Hello error set `_server_load_state = "offline"`, settings counted only
+while it was `"ready"`, `tracking_enabled` became false — and with the hub up the
+next Hello was 600 s away. One timeout, 429 or 5xx cost up to ten minutes of work.
+The gate now reads `load_state != "reauth_required"`: only a **revoked** device
+switches recording off, and it does so immediately (that is the one answer that must
+not wait). Temporary failures keep the last good settings until they age out, and the
+ageing-out is itself tested so a stale settings block cannot record forever.
+Tests: `test_a_temporary_hello_failure_keeps_the_last_good_settings`,
+`test_settings_expire_once_they_age_out`,
+`test_a_revoked_device_stops_recording_immediately`.
+
+**INT-019 — Meetings and overtime were never uploaded.**
+Only `session_type = 'break'` was queued, so the Server's dashboard reported 0
+meetings and 0 overtime, and no meeting was linked to its phone log. The queued types
+are now `("break", "meeting", "overtime")` — `_UPLOADED_CLIENT_SESSION_TYPES` — and
+the wire `type` is taken from the row's own `session_type` instead of being hardcoded.
+Test: `test_closed_meetings_and_overtime_are_queued_too`.
+
+**INT-018 — A must-change-password account signed in and then got 403 on
+everything.** We were asked to choose; see *The two answers we owe* below. The client
+now reads `isPasswordChanged` from the login reply (root or `login`, bool or the
+string form), carries it on `TrackerAuthSession.password_change_required`, and stops
+at the sign-in dialog with *"Change your password in the phone app first, then sign in
+here."* — in both languages — instead of proceeding into a session where every route
+answers 403.
+Tests: `test_login_reads_the_password_change_flag`,
+`test_a_changed_password_needs_no_extra_step`,
+`test_a_server_that_omits_the_flag_is_not_blocked`,
+`test_startup_explains_a_temporary_password`.
+
+### The six Low ones
+
+**INT-032 — Breaks stopped uploading after 500.**
+One query selected unsent **and** already-synced rows, oldest first, `LIMIT 500`, so
+once 500 breaks had synced the new one fell off the end. Reproduced by the auditor
+("after 500 synced breaks, break number 501 is not queued"). The query is now two:
+unsent rows (`NOT EXISTS` against the outbox) and the changed-row check, each with
+its own limit.
+Tests: `test_breaks_past_the_scan_limit_are_still_queued`.
+
+**INT-033 — One refused request parked the batch for 24 hours.**
+Any non-temporary error except 401 held every row in the batch for
+`PERMANENT_HOLD_SECONDS`. A short-lived 403 (licence, password state) therefore cost
+a day and could miss the day-final deadline. Three changes:
+`_classify_failure()` now returns `(retryable, max_delay, wait)` and treats 403 as
+**retryable** with an hour's floor (`FORBIDDEN_RETRY_DELAY_SECONDS`), honouring the
+Server's `Retry-After` when it sends one; only genuinely local errors
+(`local_payload_invalid`, `local_invalid`) stay parked; and
+`RemoteUploader.clear_holds()` releases held rows on a successful sign-in or a Hello,
+so recovery does not wait for the backoff to expire.
+Tests: `test_a_403_holds_the_batch_for_an_hour_not_a_day`,
+`test_a_successful_hello_releases_the_held_batch`,
+`test_a_locally_unreadable_payload_stays_parked`.
+
+**INT-035 — The last segment ended in the future.**
+Segments end at `last_input + grace`; `flush()` did not clip that, so with a 900 s
+idle threshold a flush stored a segment ending 900 s after now — and the Server
+refuses anything more than 300 s ahead and **deletes** the refused segment. `flush()`
+now ingests with `clip_tail=True`, so the tail is clipped at `now`.
+Tests: `test_a_flushed_segment_never_ends_in_the_future` (plus the closed-session
+test, which now asserts the clipped instant rather than the original one).
+
+**INT-036 — The "final" badge never showed.**
+`_normalize_server_dashboard_payload` read `isFinal` / `finalAtUtc` /
+`resultVersion` and wrote them over the correct `is_final` / `final_at_utc` /
+`result_version` keys with `None`. It now reads snake_case **first** with the
+camelCase spelling as a fallback, so a Server that sends either shape keeps its
+finality.
+Test: the payload with `is_final: true` keeps it.
+
+**INT-037 — The hub stopped reconnecting after half a minute.**
+After delays of 1, 3, 5, 10 and 15 s the worker parked on a manual retry, so after a
+deploy or a short outage there were no overtime decisions and no close reasons until
+the app was restarted. `RECONNECT_DELAYS_SECONDS = (1, 3, 5, 10, 15, 30, 60)` now
+repeats its last value forever, and the HTTP Hello path announces what the hub
+announces: `_report_last_closed_session_from_hello`,
+`_announce_overtime_decisions`, `_apply_hello_days`.
+Tests: `test_the_hub_keeps_retrying_past_the_old_five_attempts`.
+
+**INT-038 — Only the first ten attendance plans were read.**
+The request sent no paging and the route defaults to `pageSize=10`. It now asks for
+`pageSize=100` and follows `totalCount` for up to `ATTENDANCE_PLAN_MAX_PAGES` pages,
+de-duplicating by `project_id` — a Server that ignores paging must not make the
+client loop, and a plan repeated across pages must not double-count.
+Tests: `test_attendance_plans_are_requested_with_the_largest_page`,
+`test_every_attendance_plan_is_read_across_pages`.
+
+### The two answers we owe
+
+1. **INT-018: we chose the first option.** The client reads the flag and says
+   *"change your password in the phone app first"*. Reasons: it needs no Server
+   release to ship, it keeps the tracker's sign-in contract unchanged, and the
+   message names the surface where the change actually happens. A dedicated error
+   code would still be welcome as a **fallback** for a Server that omits
+   `isPasswordChanged` — the client treats a missing flag as "no change required",
+   so an older or different Server cannot lock anyone out.
+2. **INT-052: confirmed, and intentional.** We do not read `captureTabTitles` and we
+   never send `title` on events, segments or client sessions. We read
+   `activityContextEnabled` and send the application/window description as
+   `context`. That is the whole of what the Desktop captures: a window title is a
+   far more sensitive string than an application name, and the setting that would
+   authorise it has no consumer on this client. The protocol document should say so.
+
+### What we did not change, and why
+
+- **INT-016 and INT-034** are the Server's work, as the handoff says. INT-016 matters
+  to us only as a note: a PC that polled once during a tracker-off session and then
+  slept can have that session ended by the Server's no-contact sweep.
+- **`settings.syncIntervalSeconds`** (15-300 s, default 60) is still not read; the
+  upload cadence stays fixed. Reading it is a behaviour change for every account at
+  once and belongs in its own decision, with its own minimum.
+- **`Hello.canRequestModification` / `modificationDeadlineUtc`** are still not read.
+  They gate a feature (asking a manager to modify a closed day) the Desktop does not
+  have, so reading them would only add an unused field.
+
+### Consequences
+
+- An on-site or mission attendance can no longer be closed by this client, which was
+  the one defect in the audit with a data-integrity cost: it wrote a false clock-out
+  into someone's day.
+- Employees on flexible plans and on remote days of on-site plans are recorded at
+  last, which is the difference between a paid day and an unpaid one.
+- A refused batch recovers in an hour instead of a day, and a successful Hello
+  recovers it immediately.
+- The auditor's own `repro.py` was run against this tree and now reports what it
+  should: `INT-032 first pass queued 500; break number 501 queued 1 (expected 1)`,
+  two distinct `clientSessionId`s from two installations,
+  `INT-035 segment ends 0 s after now`, and `INT-036 ... is_final=True`.
+- Tests: 1097 pass, against 1060 when the audit work started. The 37 new tests are
+  the ones the audit asked for plus the ones the fixes needed. 21 code and test
+  files, +1866/-165.
+- Still open, and worth a Server-side ticket: the **mobile** app files overtime and
+  starts remote sessions, so every rule enforced here must hold there too. The
+  Desktop can only speak for the Desktop.

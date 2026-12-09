@@ -300,12 +300,19 @@ class TestClientSessionOutbox(unittest.TestCase):
             row = db.get_client_session_outbox_row(open_id)
             self.assertIsNotNone(row)
             self.assertEqual(row["state"], "pending")
-            self.assertEqual(row["client_session_id"], str(open_id))
+            # INT-020: the key is ``<installation>:<rowId>``, never the bare row
+            # id — two PCs, or a reinstall, both start at 1 and would overwrite
+            # each other's breaks on the Server.
+            client_session_id = str(row["client_session_id"])
+            prefix, _, row_part = client_session_id.partition(":")
+            self.assertTrue(prefix, "the installation prefix must not be empty")
+            self.assertLessEqual(len(client_session_id), 64)
+            self.assertEqual(row_part, str(open_id))
             payload = json.loads(row["payload_json"])
             self.assertEqual(
                 payload,
                 {
-                    "clientSessionId": str(open_id),
+                    "clientSessionId": client_session_id,
                     "type": "break",
                     "source": "tray",
                     "startTs": base,
@@ -326,3 +333,97 @@ class TestClientSessionOutbox(unittest.TestCase):
             self.assertEqual(payload_two["isPause"], False)
             # Idempotent: a third scan queues nothing new.
             self.assertEqual(db.sync_client_session_outbox(), 0)
+
+    def test_two_installations_never_share_a_client_session_id(self) -> None:
+        """INT-020: the same row id on two PCs used to overwrite each other."""
+        import sqlite3
+
+        keys: list[str] = []
+        for name in ("pc1.db", "pc2.db"):
+            with tempfile.TemporaryDirectory() as tmp_dir:
+                db = Database(Path(tmp_dir) / name)
+                session_id = db.start_session(session_type="break", source="tray", start_ts=1_764_000_000)
+                db.end_session("break", 1_764_000_060)
+                self.assertEqual(db.sync_client_session_outbox(), 1)
+                conn = sqlite3.connect(db.db_path)
+                try:
+                    keys.append(
+                        json.loads(
+                            conn.execute(
+                                "SELECT payload_json FROM remote_client_session_outbox"
+                            ).fetchone()[0]
+                        )["clientSessionId"]
+                    )
+                finally:
+                    conn.close()
+                self.assertEqual(session_id, 1, "both installations start at row 1")
+        self.assertEqual(len(set(keys)), 2, f"both PCs sent the same key: {keys}")
+
+    def test_breaks_past_the_scan_limit_are_still_queued(self) -> None:
+        """INT-032: 500 synced rows used to hide break 501 from the scan."""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            base = 1_764_000_000
+            for index in range(500):
+                db.start_session(session_type="break", source="tray", start_ts=base + index * 100)
+                db.end_session("break", base + index * 100 + 60)
+            self.assertEqual(db.sync_client_session_outbox(), 500)
+            conn = sqlite3.connect(db.db_path)
+            try:
+                conn.execute("UPDATE remote_client_session_outbox SET state = 'synced'")
+                conn.commit()
+            finally:
+                conn.close()
+            newest = db.start_session(session_type="break", source="tray", start_ts=base + 500 * 100)
+            db.end_session("break", base + 500 * 100 + 60)
+
+            self.assertEqual(db.sync_client_session_outbox(), 1)
+            row = db.get_client_session_outbox_row(newest)
+            self.assertIsNotNone(row)
+            self.assertEqual(row["state"], "pending")
+
+    def test_closed_meetings_and_overtime_are_queued_too(self) -> None:
+        """INT-019: only ``break`` was queued, so the dashboard showed 0/0."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            base = 1_764_000_000
+            meeting = db.start_session(session_type="meeting", source="auto", start_ts=base)
+            db.end_session("meeting", base + 600)
+            overtime = db.start_session(session_type="overtime", source="auto", start_ts=base + 700)
+            db.end_session("overtime", base + 1_300)
+
+            self.assertEqual(db.sync_client_session_outbox(), 2)
+            types = {
+                json.loads(row["payload_json"])["type"]
+                for row in (
+                    db.get_client_session_outbox_row(meeting),
+                    db.get_client_session_outbox_row(overtime),
+                )
+            }
+            self.assertEqual(types, {"meeting", "overtime"})
+
+    def test_an_already_synced_row_keeps_the_key_it_was_created_with(self) -> None:
+        """A resend must not re-key a row the Server already stores."""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            session_id = db.start_session(session_type="break", source="tray", start_ts=1_764_000_000)
+            db.end_session("break", 1_764_000_060)
+            db.sync_client_session_outbox()
+            original = db.get_client_session_outbox_row(session_id)["client_session_id"]
+            conn = sqlite3.connect(db.db_path)
+            try:
+                conn.execute("UPDATE remote_client_session_outbox SET state = 'synced'")
+                conn.commit()
+            finally:
+                conn.close()
+
+            db.update_session_note_or_reason(session_id, note="late lunch")
+
+            self.assertEqual(db.sync_client_session_outbox(), 1)
+            row = db.get_client_session_outbox_row(session_id)
+            self.assertEqual(row["client_session_id"], original)
+            self.assertEqual(json.loads(row["payload_json"])["clientSessionId"], original)

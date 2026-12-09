@@ -22,6 +22,7 @@ from time_tracker.core.remote_eligibility import (
     evaluate_capture_policy,
 )
 from time_tracker.core.tracker import ActivityTracker
+from time_tracker.ui import tray as tray_module
 from time_tracker.ui.tray import TrayApp
 
 
@@ -109,16 +110,19 @@ def _app(
     attendance_age: float = 0.0,
     hello_age: float = 0.0,
     signalr_status: str = "disconnected",
+    load_state: str = "ready",
+    remote_plans: tuple[object, ...] = (),
 ) -> TrayApp:
     """A TrayApp wired for `_evaluate_capture_eligibility` only."""
     app = object.__new__(TrayApp)
     app._server_state_lock = threading.RLock()
+    app._remote_plans = remote_plans
     app._server_snapshot = SimpleNamespace(
         session=session,
         settings=SimpleNamespace(tracking_enabled=True, app_tracking=True),
         shift=None,
     )
-    app._server_load_state = "ready"
+    app._server_load_state = load_state
     app._hello_received_monotonic = time.monotonic() - hello_age
     app._settings_received_monotonic = time.monotonic() - hello_age
     app._attendance_state = attendance_state
@@ -133,6 +137,8 @@ def _app(
     app._outside_shift_notified = False
     app._notified_overtime_ids = set()
     app._clockout_notifications_seen = set()
+    app._notified_on_site_session_ids = set()
+    app._notified_tracker_off_ids = set()
     app._offline_capture_notified = False
     app.config = tracker.config
     app._on_notification = lambda *_args, **_kwargs: None
@@ -469,3 +475,252 @@ def test_project_cache_stores_the_tracker_flag(tmp_path) -> None:
     # A build that omits the field keeps the last value instead of erasing it.
     db.replace_projects_cache([{"project_id": 5, "name": "No Tracker", "active": True}])
     assert db.list_projects()[0]["tracker_allowed"] == 0
+
+
+# ---------------------------------------------------------------------------
+# INT-017: one failed Hello must not switch recording off
+# ---------------------------------------------------------------------------
+
+
+def test_a_temporary_hello_failure_keeps_the_last_good_settings(tmp_path) -> None:
+    """A 503 with a connected hub and an open session must keep recording.
+
+    Settings used to count only while the load state was ``ready``, so one
+    timeout/429/5xx set ``tracking_enabled`` to false and the work went
+    unrecorded until the next Hello — 600 s away.
+    """
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        signalr_status="connected",
+        load_state="offline",  # what a temporary Hello failure sets
+        hello_age=5.0,
+    )
+
+    app._evaluate_capture_eligibility()
+    tracker._tick()
+
+    assert tracker.capture_allowed is True
+    assert len(_events(db)) == 1
+
+
+def test_settings_expire_once_they_age_out(tmp_path) -> None:
+    """Keeping the last good answer is bounded: stale settings are not trusted."""
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, _db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        signalr_status="connected",
+        load_state="offline",
+        hello_age=tray_module.HELLO_REFRESH_SECONDS * 2,
+    )
+
+    app._evaluate_capture_eligibility()
+
+    assert tracker.capture_allowed is False
+
+
+def test_a_revoked_device_stops_recording_immediately(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, _db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        signalr_status="reauth_required",
+        load_state="reauth_required",
+    )
+
+    app._evaluate_capture_eligibility()
+
+    assert tracker.capture_allowed is False
+
+
+# ---------------------------------------------------------------------------
+# INT-006: flexible plans and hybrid days are remote work too
+# ---------------------------------------------------------------------------
+
+
+def _plan(*, work_type: str, flexible: str | None = None, day_status: str = "remote") -> Any:
+    from time_tracker.system.tts_api import TrackerAttendancePlan, TrackerPlanDay
+
+    week = tuple(
+        TrackerPlanDay(
+            day=name,
+            day_index=index,
+            status=day_status,
+            is_working_day=index not in (5, 6),
+            clock_in="09:00:00",
+            clock_out="17:00:00",
+        )
+        for index, name in enumerate(
+            ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
+        )
+    )
+    return TrackerAttendancePlan(
+        project_id="25",
+        project_name="ERP Project",
+        time_zone_id="UTC",
+        work_type=work_type,
+        tracker_allowed=True,
+        plan_name="Plan",
+        plan_type="fixed",
+        clock_in="09:00:00",
+        clock_out="17:00:00",
+        working_days=("monday", "tuesday", "wednesday", "thursday", "sunday"),
+        week=week,
+        flexible_work_type=flexible,
+    )
+
+
+def test_a_flexible_remote_plan_records(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        remote_plans=(_plan(work_type="flexible", flexible="remote"),),
+    )
+
+    app._evaluate_capture_eligibility()
+    tracker._tick()
+
+    assert tracker.capture_allowed is True
+    assert len(_events(db)) == 1
+
+
+def test_a_remote_day_on_a_fixed_on_site_plan_records(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        remote_plans=(_plan(work_type="on_site", day_status="remote"),),
+    )
+
+    app._evaluate_capture_eligibility()
+    tracker._tick()
+
+    assert tracker.capture_allowed is True
+    assert len(_events(db)) == 1
+
+
+def test_an_on_site_day_on_a_fixed_plan_still_does_not_record(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        remote_plans=(_plan(work_type="on_site", day_status="OnSite"),),
+    )
+
+    app._evaluate_capture_eligibility()
+    tracker._tick()
+
+    assert tracker.capture_allowed is False
+    assert _events(db) == []
+
+
+# ---------------------------------------------------------------------------
+# INT-006: flexible plans and hybrid days are remote work too
+# ---------------------------------------------------------------------------
+
+
+def _plan(*, work_type: str, flexible: str | None = None, day_status: str = "remote") -> Any:
+    from time_tracker.system.tts_api import TrackerAttendancePlan, TrackerPlanDay
+
+    week = tuple(
+        TrackerPlanDay(
+            day=name,
+            day_index=index,
+            status=day_status,
+            is_working_day=index not in (5, 6),
+            clock_in="09:00:00",
+            clock_out="17:00:00",
+        )
+        for index, name in enumerate(
+            ("sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday")
+        )
+    )
+    return TrackerAttendancePlan(
+        project_id="25",
+        project_name="ERP Project",
+        time_zone_id="UTC",
+        work_type=work_type,
+        tracker_allowed=True,
+        plan_name="Plan",
+        plan_type="fixed",
+        clock_in="09:00:00",
+        clock_out="17:00:00",
+        working_days=("monday", "tuesday", "wednesday", "thursday", "sunday"),
+        week=week,
+        flexible_work_type=flexible,
+    )
+
+
+def test_a_flexible_remote_plan_records(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        remote_plans=(_plan(work_type="flexible", flexible="remote"),),
+    )
+
+    app._evaluate_capture_eligibility()
+    tracker._tick()
+
+    assert tracker.capture_allowed is True
+    assert len(_events(db)) == 1
+
+
+def test_a_remote_day_on_a_fixed_on_site_plan_records(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        remote_plans=(_plan(work_type="on_site", day_status="remote"),),
+    )
+
+    app._evaluate_capture_eligibility()
+    tracker._tick()
+
+    assert tracker.capture_allowed is True
+    assert len(_events(db)) == 1
+
+
+def test_an_on_site_day_on_a_fixed_plan_still_does_not_record(tmp_path) -> None:
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=None,
+        attendance_authoritative=False,
+        remote_plans=(_plan(work_type="on_site", day_status="OnSite"),),
+    )
+
+    app._evaluate_capture_eligibility()
+    tracker._tick()
+
+    assert tracker.capture_allowed is False
+    assert _events(db) == []

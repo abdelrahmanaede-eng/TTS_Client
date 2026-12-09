@@ -465,6 +465,29 @@ class TestVisualizer(unittest.TestCase):
         self.assertIs(data["is_final"], False)
         self.assertEqual(data["result_version"], 0)
 
+    def test_snake_case_finality_is_not_overwritten_by_the_camel_case_read(self):
+        """INT-036: the Server sends ``is_final``; the "final" badge never showed.
+
+        Normalisation read only ``isFinal``/``finalAtUtc``/``resultVersion`` and
+        wrote ``None`` over the snake_case keys the payload already carried.
+        """
+        d = date(2026, 11, 9)
+        payload = _sample_server_payload(d)
+        d_str = d.isoformat()
+        payload["is_final"] = True
+        payload["final_at_utc"] = "2026-11-09T22:00:00Z"
+        payload["result_version"] = 3
+        payload["days"][d_str]["is_final"] = True
+        payload["days"][d_str]["final_at_utc"] = "2026-11-09T22:00:00Z"
+        payload["days"][d_str]["result_version"] = 3
+
+        api = _MockDashboardApi([payload])
+        data = build_dashboard_data(self.db, self.config, target_date=d, api_client=api)
+
+        self.assertIs(data["is_final"], True)
+        self.assertEqual(data["final_at_utc"], "2026-11-09T22:00:00Z")
+        self.assertEqual(data["result_version"], 3)
+
     def test_result_finality_badge_in_html(self):
         """The HTML output must contain the result-finality-badge element."""
         d = date(2026, 11, 9)

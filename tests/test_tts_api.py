@@ -764,7 +764,13 @@ def test_clock_in_remote_overtime_sends_payload_and_parses_attendance_id(
     request = captured["request"]
     assert request.full_url == "https://apiv2.bussma.com/api/Attendance/WorkFromHome"
     assert request.get_method() == "POST"
-    assert json.loads(request.data) == {"projectId": 123, "overtimeRequestId": 456}
+    # `userId` is mandatory: the Server's DTO declares a non-nullable `UserId`,
+    # so [ApiController] refuses a body without it (INT-005, DECISIONS §64).
+    assert json.loads(request.data) == {
+        "projectId": 123,
+        "overtimeRequestId": 456,
+        "userId": "employee-1",
+    }
     assert result.success is True
     assert result.attendance_id == "900"
 
@@ -1094,3 +1100,53 @@ def test_clock_out_does_not_swallow_a_real_200_failure(
 
     assert result.success is False
     assert result.message == "EarlyReasonRequired"
+
+
+# ---------------------------------------------------------------------------
+# INT-038: the plans endpoint pages, and it defaults to 10 rows
+# ---------------------------------------------------------------------------
+
+
+def _plan_payload(index: int) -> dict[str, object]:
+    return {
+        "projectId": index,
+        "projectName": f"Project {index}",
+        "workType": "remote",
+        "trackerAllowed": True,
+        "clockIn": "09:00:00",
+        "clockOut": "17:00:00",
+    }
+
+
+def test_attendance_plans_are_requested_with_the_largest_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured = _capture(monkeypatch, {"data": [_plan_payload(1)], "totalCount": 1})
+
+    tts_api.TrackerApiClient(_session()).get_my_attendance_plans()
+
+    assert "pageSize=100" in str(captured["request"].full_url)
+
+
+def test_every_attendance_plan_is_read_across_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Twelve plans used to come back as ten (INT-038)."""
+    pages = {
+        1: {"data": [_plan_payload(index) for index in range(1, 11)], "totalCount": 12},
+        2: {"data": [_plan_payload(11), _plan_payload(12)], "totalCount": 12},
+    }
+    requested: list[str] = []
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        url = str(getattr(request, "full_url", ""))
+        requested.append(url)
+        page = int(url.split("page=")[1].split("&")[0])
+        return _Response(pages[page])
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+
+    plans = tts_api.TrackerApiClient(_session()).get_my_attendance_plans()
+
+    assert [plan.project_id for plan in plans] == [str(index) for index in range(1, 13)]
+    assert len(requested) == 2

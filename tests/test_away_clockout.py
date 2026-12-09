@@ -157,6 +157,34 @@ def _make_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TrayApp
     return app, notifications
 
 
+def _open_hub_session(
+    app: TrayApp, attendance_id: str = "900", *, tracker_allowed: bool = True
+) -> None:
+    """Make the hub report an open remote session this Desktop records.
+
+    Only that session may be closed from here (INT-001); ``/state`` alone is
+    never enough.
+    """
+    session = tts_api.TrackerWorkSession(
+        attendance_id=attendance_id,
+        project_id="123",
+        project_name="Remote Project",
+        check_in_utc=None,
+        is_open=True,
+        tracker_allowed=tracker_allowed,
+    )
+    with app._server_state_lock:
+        app._server_snapshot = tts_api.TrackerHelloData(session, None, None, (), None)
+        app._server_load_state = "ready"
+    app.tracker.set_remote_work_snapshot(
+        attendance_id=attendance_id,
+        project_id="123",
+        project_name="Remote Project",
+        active=True,
+        tracker_allowed=tracker_allowed,
+    )
+
+
 class TestTrayAutoClockOut:
     def test_worker_clocks_out_and_records_the_auto_close(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -219,6 +247,7 @@ class TestTrayAutoClockOut:
         app.tracker._idle_seconds = AUTO_CLOCKOUT_GRACE_SECONDS + 1
         app.tracker._workstation_locked = False
         app._attendance_state = SimpleNamespace(attendance_id="900", attendance_active=True)
+        _open_hub_session(app)
 
         fired = threading.Event()
         seen: list[tuple[str, int]] = []
@@ -259,6 +288,7 @@ class TestTrayAutoClockOut:
         app.tracker._idle_seconds = AUTO_CLOCKOUT_GRACE_SECONDS + 1
         app.tracker._workstation_locked = False
         app._attendance_state = SimpleNamespace(attendance_id="900", attendance_active=True)
+        _open_hub_session(app)
 
         calls: list[str] = []
         done = threading.Event()
@@ -347,6 +377,59 @@ class TestTrayAutoClockOut:
 
 class TestQuitClockOut:
     """Quitting closes the session instead of leaving it to the Server's sweep."""
+
+    def test_an_on_site_session_is_never_closed_from_here(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """INT-001: ``/state`` says CLOCKED_IN, but the hub has no session."""
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.tracker._clocked_in = True
+        app.tracker._idle_seconds = AUTO_CLOCKOUT_GRACE_SECONDS + 1
+        app.tracker._workstation_locked = False
+        # An on-site punch: /state answers CLOCKED_IN with an attendanceId,
+        # which is exactly what used to be closed by mistake.
+        app._attendance_state = SimpleNamespace(attendance_id="137", attendance_active=True)
+
+        called: list[object] = []
+        app._auto_clockout_worker = lambda *a, **k: called.append(a)  # type: ignore[method-assign]
+
+        app._evaluate_away_clockout()
+        app._clock_out_before_quit()
+
+        assert called == []
+        app.api_client.clock_out_remote.assert_not_called()
+
+    def test_a_mission_session_is_never_closed_from_here(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.tracker._clocked_in = True
+        app._attendance_state = SimpleNamespace(attendance_id="138", attendance_active=True)
+
+        assert app._active_attendance_id() is None
+        app._clock_out_before_quit()
+        app.api_client.clock_out_remote.assert_not_called()
+
+    def test_a_hub_session_with_tracking_off_is_not_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """The project's tracker is off: this device records nothing, so it
+        must not close the session either."""
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        _open_hub_session(app, "139", tracker_allowed=False)
+
+        assert app._active_attendance_id() is None
+
+    def test_the_hub_session_is_the_one_that_is_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        _open_hub_session(app, "900")
+        # /state names a different session; the hub's id must win, and it is
+        # the only one this Desktop may close.
+        app._attendance_state = SimpleNamespace(attendance_id="137", attendance_active=True)
+
+        assert app._active_attendance_id() == "900"
 
     def test_quit_closes_the_open_attendance(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

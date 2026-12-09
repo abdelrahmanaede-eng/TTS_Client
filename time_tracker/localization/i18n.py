@@ -315,6 +315,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tracker_login_device_invalid": "This device could not be registered. Please try again or contact your administrator.",
         "tracker_login_tenant_required": "Enter your company tenant code.",
         "tracker_login_tenant_not_found": "That company tenant was not found. Check the tenant code and try again.",
+        "tracker_login_password_change_required": "This account still uses its temporary password. Change it in the BUSSMA phone app first, then sign in here.",
 
         # About Dialog
         "about_title": "About BUSSMA_TTS — Time Tracking System",
@@ -623,6 +624,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tracker_login_inactive_employee": "حساب الموظف غير نشط ولا يمكنه تسجيل الدخول.",
         "tracker_login_locked_out": "حساب الموظف مقفل مؤقتاً. حاول مرة أخرى لاحقاً.",
         "tracker_login_device_invalid": "تعذّر تسجيل هذا الجهاز. حاول مرة أخرى أو تواصل مع المسؤول.",
+        "tracker_login_password_change_required": "هذا الحساب ما زال يستخدم كلمة المرور المؤقتة. غيّرها أولاً من تطبيق BUSSMA على الهاتف ثم سجّل الدخول هنا.",
         "tracker_login_tenant_required": "أدخل كود الشركة.",
         "tracker_login_tenant_not_found": "لم يتم العثور على الشركة بهذا الكود. راجع الكود وحاول مرة أخرى.",
 

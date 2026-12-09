@@ -124,6 +124,8 @@ CREATE TABLE IF NOT EXISTS remote_segment_outbox (
     last_error_message TEXT,
     server_ack_status TEXT,
     server_ack_at_utc TEXT,
+    tenant TEXT,
+    user_id TEXT,
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL,
     FOREIGN KEY(segment_id) REFERENCES remote_activity_segments(segment_id) ON DELETE RESTRICT
@@ -140,6 +142,8 @@ CREATE TABLE IF NOT EXISTS remote_event_outbox (
     last_attempt_at_utc TEXT,
     last_error_code TEXT,
     server_ack_status TEXT,
+    tenant TEXT,
+    user_id TEXT,
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
@@ -164,6 +168,8 @@ CREATE TABLE IF NOT EXISTS remote_client_session_outbox (
     last_error_code TEXT,
     server_ack_status TEXT,
     server_ack_at_utc TEXT,
+    tenant TEXT,
+    user_id TEXT,
     created_at_utc TEXT NOT NULL,
     updated_at_utc TEXT NOT NULL
 );
@@ -279,6 +285,11 @@ class Database:
         # Parsed attendance snapshots for worked-time parity with the Server.
         # Invalidated whenever a snapshot is saved or closed.
         self._remote_session_spans_cache: list[tuple[int, int | None, bool]] | None = None
+        # INT-015: the account whose Remote Work rows may be queued and sent.
+        # Empty until a session is known, which keeps the previous behaviour for
+        # a caller that never sets one.
+        self._outbox_tenant = ""
+        self._outbox_user_id = ""
         _live_databases.add(self)
         # Item 3: never migrate an existing database without a copy of it.
         self._backup_before_migration()
@@ -502,6 +513,21 @@ class Database:
                 seg_cols = {row["name"] for row in cursor.fetchall()}
                 if "context" not in seg_cols:
                     cursor.execute("ALTER TABLE remote_activity_segments ADD COLUMN context TEXT")
+
+                # 1c. INT-015: the Outboxes carry the account that queued each
+                # row. Without it, A's unsent events were uploaded as B's time
+                # after a sign-out on the same Windows profile.
+                for outbox_table in (
+                    "remote_segment_outbox",
+                    "remote_event_outbox",
+                    "remote_client_session_outbox",
+                ):
+                    cursor.execute(f"PRAGMA table_info({outbox_table})")
+                    outbox_cols = {row["name"] for row in cursor.fetchall()}
+                    if "tenant" not in outbox_cols:
+                        cursor.execute(f"ALTER TABLE {outbox_table} ADD COLUMN tenant TEXT")
+                    if "user_id" not in outbox_cols:
+                        cursor.execute(f"ALTER TABLE {outbox_table} ADD COLUMN user_id TEXT")
 
                 # 2. Add the new columns first so the constraint migration below
                 # can copy them even on very old databases.
@@ -831,18 +857,28 @@ class Database:
                     """
                     INSERT INTO remote_event_outbox (
                         event_ts, attendance_id, payload_json, state,
-                        attempt_count, created_at_utc, updated_at_utc
+                        attempt_count, tenant, user_id, created_at_utc, updated_at_utc
                     )
-                    VALUES (?, ?, ?, 'pending', 0, ?, ?)
+                    VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
                     ON CONFLICT(event_ts) DO UPDATE SET
                         attendance_id = excluded.attendance_id,
                         payload_json = excluded.payload_json,
+                        tenant = excluded.tenant,
+                        user_id = excluded.user_id,
                         state = CASE WHEN remote_event_outbox.state = 'uploading'
                                      THEN remote_event_outbox.state ELSE 'pending' END,
                         next_attempt_at_utc = NULL,
                         updated_at_utc = excluded.updated_at_utc
                     """,
-                    (int(ts), str(remote_attendance_id), payload, now_utc, now_utc),
+                    (
+                        int(ts),
+                        str(remote_attendance_id),
+                        payload,
+                        self._outbox_tenant,
+                        self._outbox_user_id,
+                        now_utc,
+                        now_utc,
+                    ),
                 )
             return recorded
 
@@ -1399,12 +1435,20 @@ class Database:
                 """
                 INSERT INTO remote_segment_outbox (
                     outbox_id, segment_id, batch_id, payload_json, state,
-                    attempt_count, created_at_utc, updated_at_utc
+                    attempt_count, tenant, user_id, created_at_utc, updated_at_utc
                 )
-                VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?)
+                VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?, ?, ?)
                 ON CONFLICT(segment_id) DO NOTHING
                 """,
-                (outbox_id, str(segment_id), payload_json, now_utc, now_utc),
+                (
+                    outbox_id,
+                    str(segment_id),
+                    payload_json,
+                    self._outbox_tenant,
+                    self._outbox_user_id,
+                    now_utc,
+                    now_utc,
+                ),
             )
             return str(segment_id)
 
@@ -1431,14 +1475,16 @@ class Database:
                 """
                 INSERT INTO remote_segment_outbox (
                     outbox_id, segment_id, batch_id, payload_json, state,
-                    attempt_count, created_at_utc, updated_at_utc
+                    attempt_count, tenant, user_id, created_at_utc, updated_at_utc
                 )
-                VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?)
+                VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?, ?, ?)
                 """,
                 (
                     outbox_id,
                     segment_id,
                     json.dumps(payload, ensure_ascii=False, separators=(",", ":")),
+                    self._outbox_tenant,
+                    self._outbox_user_id,
                     now_utc,
                     now_utc,
                 ),
@@ -1535,34 +1581,35 @@ class Database:
         due_at = now_utc or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            scope_sql, scope_params = self._outbox_scope_clause("o")
             if ignore_backoff:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT o.*, s.attendance_id, s.project_id, s.project_name,
                            s.application, s.start_utc, s.end_utc,
                            s.original_start_epoch, s.original_end_epoch
                     FROM remote_segment_outbox o
                     JOIN remote_activity_segments s ON s.segment_id = o.segment_id
-                    WHERE o.state IN ('pending', 'failed')
+                    WHERE o.state IN ('pending', 'failed'){scope_sql}
                     ORDER BY o.created_at_utc ASC
                     LIMIT ?
                     """,
-                    (int(limit),),
+                    (*scope_params, int(limit)),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT o.*, s.attendance_id, s.project_id, s.project_name,
                            s.application, s.start_utc, s.end_utc,
                            s.original_start_epoch, s.original_end_epoch
                     FROM remote_segment_outbox o
                     JOIN remote_activity_segments s ON s.segment_id = o.segment_id
-                    WHERE o.state IN ('pending', 'failed')
+                    WHERE o.state IN ('pending', 'failed'){scope_sql}
                       AND (o.next_attempt_at_utc IS NULL OR o.next_attempt_at_utc <= ?)
                     ORDER BY o.created_at_utc ASC
                     LIMIT ?
                     """,
-                    (due_at, int(limit)),
+                    (*scope_params, due_at, int(limit)),
                 ).fetchall()
             return [dict(row) for row in rows]
 
@@ -1596,28 +1643,29 @@ class Database:
         due_at = now_utc or datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+            scope_sql, scope_params = self._outbox_scope_clause()
             if ignore_backoff:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT event_ts, attendance_id, batch_id, payload_json, state, attempt_count
                     FROM remote_event_outbox
-                    WHERE state IN ('pending', 'failed')
+                    WHERE state IN ('pending', 'failed'){scope_sql}
                     ORDER BY event_ts ASC
                     LIMIT ?
                     """,
-                    (int(limit),),
+                    (*scope_params, int(limit)),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    """
+                    f"""
                     SELECT event_ts, attendance_id, batch_id, payload_json, state, attempt_count
                     FROM remote_event_outbox
-                    WHERE state IN ('pending', 'failed')
+                    WHERE state IN ('pending', 'failed'){scope_sql}
                       AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?)
                     ORDER BY event_ts ASC
                     LIMIT ?
                     """,
-                    (due_at, int(limit)),
+                    (*scope_params, due_at, int(limit)),
                 ).fetchall()
             return [dict(row) for row in rows]
 
@@ -1710,21 +1758,30 @@ class Database:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _client_session_wire_payload(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
-        """Build the Server item for one closed break (protocol: SendSessions).
+    def _client_session_wire_payload(
+        row: sqlite3.Row | dict[str, Any],
+        client_session_id: str,
+    ) -> dict[str, Any]:
+        """Build the Server item for one closed session (protocol: SendSessions).
 
-        ``clientSessionId`` is the sessions row id as text (the Server treats a
-        resend of the same id as "unchanged", or overwrites when the payload
-        changed), ``startTs``/``endTs`` are Unix seconds and ``source`` is the
-        stored auto/tray/manual value. There is no project field: the Server
-        attributes the break to the attendance session it fell inside.
+        ``clientSessionId`` is the key the Server stores the item under, scoped
+        to the user: a resend of the same id is "unchanged", or overwrites when
+        the payload changed. It is therefore ``<installation>:<rowId>`` and
+        never the bare row id — two PCs, or a reinstall, both start at row 1 and
+        used to overwrite each other's breaks (INT-020). The caller passes the
+        stored id for a row that was already reported, so a resend keeps the
+        key it was created with.
+
+        ``startTs``/``endTs`` are Unix seconds and ``source`` is the stored
+        auto/tray/manual value. There is no project field: the Server attributes
+        the session to the attendance it fell inside.
         """
         end_ts = row["end_ts"]
         note = str(row["note"] or "").strip()
         reason = str(row["reason"] or "").strip()
         return {
-            "clientSessionId": str(row["id"]),
-            "type": "break",
+            "clientSessionId": client_session_id,
+            "type": str(row["session_type"]),
             "source": str(row["source"]),
             "startTs": int(row["start_ts"]),
             "endTs": int(end_ts) if end_ts is not None else None,
@@ -1733,17 +1790,52 @@ class Database:
             "isPause": bool(row["is_pause"]),
         }
 
-    def sync_client_session_outbox(self, limit: int = 500) -> int:
-        """Queue closed break sessions that the Server has not accepted yet.
+    @staticmethod
+    def _client_session_prefix(conn: sqlite3.Connection) -> str:
+        """The per-installation prefix of a ``clientSessionId``.
 
-        A break is enqueued once its ``end_ts`` is set: sessions with no Outbox
-        row become ``pending``, and terminal rows ('synced'/'terminal_refused')
-        are re-queued only when the stored payload no longer matches the
-        session (an edited note/reason/end must be re-reported; the Server
-        overwrites on resend). Rows whose session no longer exists are dropped.
-        Returns the number of rows queued or re-queued.
+        Stored in ``settings`` so it is stable for the life of this database —
+        including across restarts — and unique per installation, which is what
+        makes ``<prefix>:<rowId>`` collision-free between two PCs and between a
+        reinstall and the copy it replaced. A GUID hex string (32 chars) plus
+        the row id stays well inside the Server's 64-character limit.
+        """
+        row = conn.execute(
+            "SELECT value FROM settings WHERE key = 'client_session_id_prefix'"
+        ).fetchone()
+        if row is not None and str(row["value"] or "").strip():
+            return str(row["value"]).strip()
+        prefix = uuid.uuid4().hex
+        conn.execute(
+            "INSERT INTO settings (key, value) VALUES ('client_session_id_prefix', ?) "
+            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            (prefix,),
+        )
+        return prefix
+
+    #: Session types the Server builds a dashboard figure from. It used to be
+    #: ``break`` alone, which is why the dashboard reported 0 meetings and 0
+    #: overtime and no meeting was ever linked to a phone meeting log (INT-019).
+    _UPLOADED_CLIENT_SESSION_TYPES = ("break", "meeting", "overtime")
+
+    def sync_client_session_outbox(self, limit: int = 500) -> int:
+        """Queue closed sessions that the Server has not accepted yet.
+
+        A session is enqueued once its ``end_ts`` is set: sessions with no
+        Outbox row become ``pending``, and terminal rows
+        ('synced'/'terminal_refused') are re-queued only when the stored payload
+        no longer matches the session (an edited note/reason/end must be
+        re-reported; the Server overwrites on resend). Rows whose session no
+        longer exists are dropped. Returns the number of rows queued or
+        re-queued.
+
+        The unsent scan and the changed-row scan are **two queries** on purpose:
+        one shared ``LIMIT`` over both used to stop queueing after 500 already
+        synced rows, because they are the oldest (INT-032).
         """
         now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        type_placeholders = ",".join("?" for _ in self._UPLOADED_CLIENT_SESSION_TYPES)
+        type_params = tuple(self._UPLOADED_CLIENT_SESSION_TYPES)
 
         def op(conn: sqlite3.Connection) -> int:
             cursor = conn.cursor()
@@ -1757,52 +1849,97 @@ class Database:
             if orphaned:
                 logger.info("Dropped %d client-session Outbox rows with no session.", orphaned)
 
-            cursor.execute(
-                """
-                SELECT s.id, s.start_ts, s.end_ts, s.source, s.note, s.reason, s.is_pause,
-                       o.outbox_id, o.payload_json, o.state
+            prefix = self._client_session_prefix(conn)
+
+            # 1. Never reported: no Outbox row yet.
+            unsent = cursor.execute(
+                f"""
+                SELECT s.id, s.start_ts, s.end_ts, s.session_type, s.source,
+                       s.note, s.reason, s.is_pause
                 FROM sessions s
-                LEFT JOIN remote_client_session_outbox o ON o.local_session_id = s.id
-                WHERE s.session_type = 'break'
+                WHERE s.session_type IN ({type_placeholders})
                   AND s.end_ts IS NOT NULL
-                  AND (o.local_session_id IS NULL OR o.state IN ('synced', 'terminal_refused'))
+                  AND NOT EXISTS (
+                      SELECT 1 FROM remote_client_session_outbox o
+                      WHERE o.local_session_id = s.id
+                  )
                 ORDER BY s.start_ts ASC
                 LIMIT ?
                 """,
-                (int(limit),),
-            )
+                (*type_params, int(limit)),
+            ).fetchall()
+            # 2. Already reported: only re-queue when the session itself changed.
+            reported = cursor.execute(
+                f"""
+                SELECT s.id, s.start_ts, s.end_ts, s.session_type, s.source,
+                       s.note, s.reason, s.is_pause,
+                       o.outbox_id, o.client_session_id, o.payload_json
+                FROM sessions s
+                JOIN remote_client_session_outbox o ON o.local_session_id = s.id
+                WHERE s.session_type IN ({type_placeholders})
+                  AND s.end_ts IS NOT NULL
+                  AND o.state IN ('synced', 'terminal_refused')
+                ORDER BY s.start_ts ASC
+                LIMIT ?
+                """,
+                (*type_params, int(limit)),
+            ).fetchall()
+
             changed = 0
-            for row in cursor.fetchall():
+            for row in unsent:
+                client_session_id = f"{prefix}:{int(row['id'])}"
                 payload = json.dumps(
-                    self._client_session_wire_payload(row), separators=(",", ":"), ensure_ascii=False
+                    self._client_session_wire_payload(row, client_session_id),
+                    separators=(",", ":"),
+                    ensure_ascii=False,
                 )
-                if row["outbox_id"] is not None:
-                    if str(row["payload_json"]) == payload:
-                        continue  # already reported with identical bytes
-                    cursor.execute(
-                        """
-                        UPDATE remote_client_session_outbox
-                        SET payload_json = ?, state = 'pending', attempt_count = 0,
-                            next_attempt_at_utc = NULL, last_attempt_at_utc = NULL,
-                            last_error_code = NULL, server_ack_status = NULL,
-                            server_ack_at_utc = NULL, batch_id = NULL, updated_at_utc = ?
-                        WHERE outbox_id = ?
-                        """,
-                        (payload, now_utc, row["outbox_id"]),
-                    )
-                    logger.info(
-                        "Re-queued edited break %s for client-sessions upload.", row["id"]
-                    )
-                else:
-                    cursor.execute(
-                        """
-                        INSERT OR IGNORE INTO remote_client_session_outbox
-                            (outbox_id, local_session_id, client_session_id, payload_json,
-                             state, attempt_count, created_at_utc, updated_at_utc)
-                        VALUES (?, ?, ?, ?, 'pending', 0, ?, ?)
-                        """,
-                        (str(uuid.uuid4()), int(row["id"]), str(row["id"]), payload, now_utc, now_utc),
-                    )
+                cursor.execute(
+                    """
+                    INSERT OR IGNORE INTO remote_client_session_outbox
+                        (outbox_id, local_session_id, client_session_id, payload_json,
+                         state, attempt_count, tenant, user_id, created_at_utc, updated_at_utc)
+                    VALUES (?, ?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(uuid.uuid4()),
+                        int(row["id"]),
+                        client_session_id,
+                        payload,
+                        self._outbox_tenant,
+                        self._outbox_user_id,
+                        now_utc,
+                        now_utc,
+                    ),
+                )
+                changed += 1
+
+            for row in reported:
+                # The key a row was created with is never regenerated: it is
+                # what the Server already stores this session under.
+                client_session_id = str(row["client_session_id"] or f"{prefix}:{int(row['id'])}")
+                payload = json.dumps(
+                    self._client_session_wire_payload(row, client_session_id),
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                )
+                if str(row["payload_json"]) == payload:
+                    continue  # already reported with identical bytes
+                cursor.execute(
+                    """
+                    UPDATE remote_client_session_outbox
+                    SET payload_json = ?, state = 'pending', attempt_count = 0,
+                        next_attempt_at_utc = NULL, last_attempt_at_utc = NULL,
+                        last_error_code = NULL, server_ack_status = NULL,
+                        server_ack_at_utc = NULL, batch_id = NULL, updated_at_utc = ?
+                    WHERE outbox_id = ?
+                    """,
+                    (payload, now_utc, row["outbox_id"]),
+                )
+                logger.info(
+                    "Re-queued edited %s %s for client-sessions upload.",
+                    row["session_type"],
+                    row["id"],
+                )
                 changed += 1
             return changed
 
@@ -1869,14 +2006,16 @@ class Database:
 
         def op(conn: sqlite3.Connection) -> list[dict[str, Any]]:
             backoff_clause = "" if ignore_backoff else "AND (next_attempt_at_utc IS NULL OR next_attempt_at_utc <= ?)"
+            scope_sql, scope_params = self._outbox_scope_clause("o")
             params: list[Any] = [] if ignore_backoff else [due_at]
+            params.extend(scope_params)
             params.append(int(limit))
             rows = conn.execute(
                 f"""
                 SELECT o.*, s.end_ts IS NOT NULL AS session_closed
                 FROM remote_client_session_outbox o
                 LEFT JOIN sessions s ON s.id = o.local_session_id
-                WHERE o.state IN ('pending', 'failed') {backoff_clause}
+                WHERE o.state IN ('pending', 'failed') {backoff_clause}{scope_sql}
                 ORDER BY o.created_at_utc ASC
                 LIMIT ?
                 """,
@@ -1903,6 +2042,91 @@ class Database:
 
         return self._execute_with_retry(op)
 
+    # ------------------------------------------------------------------
+    # Remote Work Outbox scope (INT-015)
+    # ------------------------------------------------------------------
+
+    @property
+    def outbox_scope(self) -> tuple[str, str]:
+        """``(tenant, user_id)`` the queued Remote Work rows belong to."""
+        return self._outbox_tenant, self._outbox_user_id
+
+    def set_outbox_scope(self, tenant: str | None, user_id: str | None) -> None:
+        """Tie queued Remote Work rows to the signed-in account.
+
+        The Outboxes had no account column, so signing out with unsent rows and
+        signing in as somebody else on the same Windows profile uploaded A's
+        events as B's time — and stored A's application names and break notes
+        under B. Rows are stamped with the account that queued them and only
+        rows matching the signed-in account are sent.
+
+        Rows queued before this version carry no scope. They are adopted once,
+        by the first account that signs in after the upgrade: at that moment
+        they can only belong to the person using this machine, and after the
+        adoption they are filtered like any other row. Doing nothing would
+        strand them for ever.
+        """
+        self._outbox_tenant = str(tenant or "").strip()
+        self._outbox_user_id = str(user_id or "").strip()
+        if not self._outbox_user_id:
+            return
+        try:
+            self._adopt_unscoped_outbox_rows()
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Could not adopt unscoped Remote Work Outbox rows: %s", exc)
+
+    def _adopt_unscoped_outbox_rows(self) -> None:
+        """Stamp pre-INT-015 rows with the account signing in now (once only)."""
+        tenant = self._outbox_tenant
+        user_id = self._outbox_user_id
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> None:
+            adopted = conn.execute(
+                "SELECT value FROM settings WHERE key = 'outbox_scope_adopted'"
+            ).fetchone()
+            if adopted is not None:
+                return
+            total = 0
+            for table in (
+                "remote_segment_outbox",
+                "remote_event_outbox",
+                "remote_client_session_outbox",
+            ):
+                cursor = conn.execute(
+                    f"UPDATE {table} SET tenant = ?, user_id = ?, updated_at_utc = ? "
+                    "WHERE COALESCE(user_id, '') = ''",
+                    (tenant, user_id, now_utc),
+                )
+                total += max(0, cursor.rowcount)
+            conn.execute(
+                "INSERT INTO settings (key, value) VALUES ('outbox_scope_adopted', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                (now_utc,),
+            )
+            if total:
+                logger.info(
+                    "Adopted %d pre-existing Remote Work Outbox row(s) for %s.",
+                    total,
+                    user_id,
+                )
+
+        self._execute_with_retry(op)
+
+    def _outbox_scope_clause(self, alias: str = "") -> tuple[str, tuple[Any, ...]]:
+        """SQL fragment limiting an Outbox read to the signed-in account.
+
+        Empty when no account is known (a caller that never set a scope keeps
+        the previous, unfiltered behaviour).
+        """
+        if not self._outbox_user_id:
+            return "", ()
+        prefix = f"{alias}." if alias else ""
+        return (
+            f" AND COALESCE({prefix}user_id, '') = ? AND COALESCE({prefix}tenant, '') = ?",
+            (self._outbox_user_id, self._outbox_tenant),
+        )
+
     def reset_stale_remote_uploads(self) -> int:
         """Return crash-interrupted uploads to a retryable state (same IDs/bytes)."""
         now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
@@ -1924,6 +2148,48 @@ class Database:
                 (now_utc,),
             )
             return segments + events + max(0, cursor.rowcount)
+
+        return self._execute_with_retry(op)
+
+    def clear_remote_outbox_holds(
+        self, keep_codes: frozenset[str] | set[str] = frozenset()
+    ) -> int:
+        """Release held rows so the next cycle sends them (INT-033).
+
+        A refused batch (401/403) parks every row in it for a while; once the
+        sign-in or the Hello succeeds, the cause is gone and the wait is
+        pointless — the day-final deadline is nearer than the hold. Rows whose
+        ``last_error_code`` is in ``keep_codes`` stay parked: those are this
+        client's own verdicts (an unreadable stored payload), which a fresh
+        connection cannot change.
+
+        Returns the number of rows released.
+        """
+        keep = tuple(str(code) for code in keep_codes)
+        keep_clause = (
+            " AND (last_error_code IS NULL OR last_error_code NOT IN ("
+            + ",".join("?" for _ in keep)
+            + "))"
+            if keep
+            else ""
+        )
+        now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+        def op(conn: sqlite3.Connection) -> int:
+            cursor = conn.cursor()
+            released = 0
+            for table in (
+                "remote_segment_outbox",
+                "remote_event_outbox",
+                "remote_client_session_outbox",
+            ):
+                cursor.execute(
+                    f"UPDATE {table} SET next_attempt_at_utc = NULL, updated_at_utc = ? "
+                    f"WHERE state = 'failed'{keep_clause}",
+                    (now_utc, *keep),
+                )
+                released += max(0, cursor.rowcount)
+            return released
 
         return self._execute_with_retry(op)
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
@@ -148,7 +149,26 @@ def test_closed_session_flush_uses_original_event_instants(tmp_path: Path) -> No
     assert collector.flush(BASE + 50, "900") == 1
     rows = db.get_due_remote_segment_outbox()
     assert rows[0]["original_start_epoch"] == BASE
-    assert rows[0]["original_end_epoch"] == BASE + 190
+    # INT-035: the tail is clipped at ``now`` (BASE + 50), never at
+    # ``last_input + grace`` (BASE + 190), which would end in the future.
+    assert rows[0]["original_end_epoch"] == BASE + 50
+
+
+def test_a_flushed_segment_never_ends_in_the_future(tmp_path: Path) -> None:
+    """INT-035: a 900 s idle threshold used to end the Segment 900 s ahead."""
+    db = _db(tmp_path)
+    _open_session(db)
+    _record(db, BASE)
+    _record(db, BASE + 10)
+
+    collector = RemoteSegmentCollector(db, grace_seconds=900)
+    assert collector.flush(BASE + 20, "900") == 1
+    [row] = db.get_due_remote_segment_outbox()
+
+    assert row["original_end_epoch"] <= BASE + 20
+    payload = json.loads(row["payload_json"])
+    ended = datetime.fromisoformat(str(payload["endedAtUtc"]).replace("Z", "+00:00"))
+    assert ended.timestamp() <= BASE + 20
 
 
 def test_segment_is_split_at_server_24_hour_limit(tmp_path: Path) -> None:

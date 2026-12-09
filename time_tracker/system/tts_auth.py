@@ -90,6 +90,11 @@ class TrackerAuthSession:
     user_id: str | None
     username: str | None
     email: str | None = None
+    #: The Server answered the login but refuses every tracker route until the
+    #: password is changed in the phone app (``isPasswordChanged: false``,
+    #: INT-018). Signing in "successfully" into a tracker that cannot do
+    #: anything is what made this look like a broken application.
+    password_change_required: bool = False
 
 
 class _DataBlob(ctypes.Structure):
@@ -353,6 +358,11 @@ class TrackerAuthClient:
         user_id = login.get("userId")
         username = login.get("username")
         email = login.get("email")
+        # INT-018: an account that still uses its temporary password signs in
+        # fine and is then refused with 403 on every route. The Server says so
+        # in the login reply; reading it lets the Desktop explain the refusal
+        # instead of looking broken.
+        password_change_required = _password_change_required(payload, login)
         return TrackerAuthSession(
             profile=updated_profile,
             access_token=access_token,
@@ -360,7 +370,27 @@ class TrackerAuthClient:
             user_id=str(user_id) if user_id is not None else None,
             username=str(username) if username is not None else None,
             email=email if isinstance(email, str) else None,
+            password_change_required=password_change_required,
         )
+
+
+def _password_change_required(payload: dict[str, Any], login: dict[str, Any]) -> bool:
+    """Does this account still use its temporary password (INT-018)?
+
+    The Server answers the login, then refuses every tracker route with 403
+    until the password is changed in the phone app. It flags that in the login
+    reply as ``isPasswordChanged: false``; the field is read at the root of the
+    response and inside ``login`` because the contract puts it at the root and
+    a wrapper would not be surprising. A Server that omits it keeps the old
+    behaviour (``False``): an unknown flag must never block a sign-in.
+    """
+    for source in (payload, login):
+        value = source.get("isPasswordChanged")
+        if isinstance(value, bool):
+            return not value
+        if isinstance(value, str) and value.strip().casefold() in {"true", "false"}:
+            return value.strip().casefold() == "false"
+    return False
 
 
 def problem_details(data: Any) -> tuple[str, str]:

@@ -48,6 +48,16 @@ MAX_RETRY_DELAY_SECONDS = 300
 #: A non-retryable batch failure (e.g. an invalid payload) is held for support
 #: instead of being retried unchanged every cycle.
 PERMANENT_HOLD_SECONDS = 86400
+#: A whole batch refused with 403 (licence, password state, a permission) is
+#: retried with a long backoff instead of being parked for a day: the cause is
+#: usually short-lived and the day-final deadline is nearer than 24 hours
+#: (INT-033).
+FORBIDDEN_RETRY_DELAY_SECONDS = 3600
+#: Verdicts *this* client reached on its own (an unreadable stored payload).
+#: They stay parked even after a successful Hello — a fresh connection cannot
+#: make them readable. Every other failure is a Server answer and is released
+#: once the connection or the credentials are proven good again.
+LOCAL_PERMANENT_ERROR_CODES = frozenset({"local_payload_invalid", "local_invalid"})
 
 #: The Server rate-limits every tracker write route under the
 #: ``attendance-punch`` policy (20 calls/minute per user). A flush sends up to
@@ -100,6 +110,25 @@ def retry_delay_seconds(attempt_count: int) -> int:
     return min(MAX_RETRY_DELAY_SECONDS, 15 * (2 ** exponent))
 
 
+def _classify_failure(exc: TrackerApiError) -> tuple[bool, int, int | None]:
+    """``(retryable, max backoff, minimum wait)`` for a batch-wide HTTP failure.
+
+    * 401 and 403 mean "not now", not "never": the row is kept and retried. A
+      403 is given an hour — long enough not to hammer a Server that keeps
+      refusing, short enough to recover inside the same working day (INT-033).
+    * 429, 5xx and a network error are the ordinary transient set.
+    * Everything else (400, 404, 409, 413, 422) keeps the 24-hour hold: the
+      batch is malformed for this Server and repeating it unchanged is noise.
+
+    The minimum wait is the Server's ``Retry-After`` when it sent one, the
+    hour-long floor for a 403, and ``None`` otherwise (plain backoff).
+    """
+    if exc.status_code == 403:
+        return True, FORBIDDEN_RETRY_DELAY_SECONDS, exc.retry_after_seconds or FORBIDDEN_RETRY_DELAY_SECONDS
+    retryable = bool(exc.is_temporary or exc.status_code == 401)
+    return retryable, MAX_RETRY_DELAY_SECONDS, exc.retry_after_seconds
+
+
 class RemoteUploader:
     """Drain the durable Outbox using the approved per-item outcomes."""
 
@@ -149,6 +178,20 @@ class RemoteUploader:
             return self.db.reset_stale_remote_uploads()
         except Exception as exc:  # pragma: no cover - defensive
             logger.warning("Could not reset interrupted Remote Work uploads: %s", exc)
+            return 0
+
+    def clear_holds(self) -> int:
+        """Release rows parked by a refused batch (INT-033).
+
+        Called after a successful sign-in or Hello: a 401/403 held the batch for
+        a while, and whatever caused it is gone. Only verdicts this client
+        reached on its own (an unreadable payload) stay parked — no new
+        connection can make those readable.
+        """
+        try:
+            return self.db.clear_remote_outbox_holds(LOCAL_PERMANENT_ERROR_CODES)
+        except Exception as exc:  # pragma: no cover - defensive
+            logger.warning("Could not release held Remote Work uploads: %s", exc)
             return 0
 
     def upload_pending(self, *, force: bool = False) -> dict[str, int]:
@@ -262,10 +305,11 @@ class RemoteUploader:
         try:
             result = self.api_client.upload_activity_segments(batch_id, payloads)
         except TrackerApiError as exc:
-            # 401 is a temporary state: retain and retry after sign-in.
-            transient = exc.is_temporary or exc.status_code == 401
+            transient, max_delay, wait = _classify_failure(exc)
             for row in rows:
-                self._fail_segment(row, exc.code, transient, exc.retry_after_seconds)
+                self._fail_segment(
+                    row, exc.code, transient, wait, max_delay=max_delay
+                )
             return 0
         except Exception as exc:  # pragma: no cover - defensive
             for row in rows:
@@ -415,13 +459,15 @@ class RemoteUploader:
         code: str | None,
         temporary: bool,
         hint_seconds: int | None = None,
+        *,
+        max_delay: int = MAX_RETRY_DELAY_SECONDS,
     ) -> None:
         self._last_segments_failed = True
         segment_id = str(row.get("segment_id") or "")
         if not segment_id:
             return
         retry_after = (
-            self._retry_after(row.get("attempt_count"), hint_seconds)
+            self._retry_after(row.get("attempt_count"), hint_seconds, max_delay=max_delay)
             if temporary
             else self._hold_after()
         )
@@ -481,9 +527,11 @@ class RemoteUploader:
         try:
             result = self.api_client.upload_events(batch_id, events)
         except TrackerApiError as exc:
-            transient = exc.is_temporary or exc.status_code == 401
+            transient, max_delay, wait = _classify_failure(exc)
             for row in usable:
-                self._fail_event(row, exc.code, transient, exc.retry_after_seconds)
+                self._fail_event(
+                    row, exc.code, transient, wait, max_delay=max_delay
+                )
             return 0
         except Exception as exc:  # pragma: no cover - defensive
             for row in usable:
@@ -513,6 +561,8 @@ class RemoteUploader:
         code: str | None,
         temporary: bool,
         hint_seconds: int | None = None,
+        *,
+        max_delay: int = MAX_RETRY_DELAY_SECONDS,
     ) -> None:
         self._last_events_failed = True
         try:
@@ -520,7 +570,7 @@ class RemoteUploader:
         except (KeyError, TypeError, ValueError):
             return
         retry_after = (
-            self._retry_after(row.get("attempt_count"), hint_seconds)
+            self._retry_after(row.get("attempt_count"), hint_seconds, max_delay=max_delay)
             if temporary
             else self._hold_after()
         )
@@ -601,10 +651,11 @@ class RemoteUploader:
         try:
             result = self.api_client.upload_client_sessions(payloads)
         except TrackerApiError as exc:
-            # 401 is a temporary state: retain and retry after sign-in.
-            transient = exc.is_temporary or exc.status_code == 401
+            transient, max_delay, wait = _classify_failure(exc)
             for row in rows:
-                self._fail_client_session(row, exc.code, transient, exc.retry_after_seconds)
+                self._fail_client_session(
+                    row, exc.code, transient, wait, max_delay=max_delay
+                )
             return 0
         except Exception as exc:  # pragma: no cover - defensive
             for row in rows:
@@ -654,6 +705,8 @@ class RemoteUploader:
         code: str | None,
         temporary: bool,
         hint_seconds: int | None = None,
+        *,
+        max_delay: int = MAX_RETRY_DELAY_SECONDS,
     ) -> None:
         self._last_client_sessions_failed = True
         try:
@@ -661,7 +714,7 @@ class RemoteUploader:
         except (KeyError, TypeError, ValueError):
             return
         retry_after = (
-            self._retry_after(row.get("attempt_count"), hint_seconds)
+            self._retry_after(row.get("attempt_count"), hint_seconds, max_delay=max_delay)
             if temporary
             else self._hold_after()
         )
@@ -690,17 +743,23 @@ class RemoteUploader:
             return [row for row in rows if str(row.get("batch_id") or "") == batch_id], batch_id
         return [row for row in rows if not row.get("batch_id")], str(uuid.uuid4())
 
-    def _retry_after(self, attempt_count: object, hint_seconds: int | None = None) -> str:
+    def _retry_after(
+        self,
+        attempt_count: object,
+        hint_seconds: int | None = None,
+        *,
+        max_delay: int = MAX_RETRY_DELAY_SECONDS,
+    ) -> str:
         try:
             attempts = int(attempt_count or 0)
         except (TypeError, ValueError):
             attempts = 0
-        delay = retry_delay_seconds(attempts + 1)
+        delay = min(max_delay, retry_delay_seconds(attempts + 1))
         # A ``Retry-After`` from the Server's limiter wins when it asks for a
         # longer wait than the computed backoff; shorten only down to the
         # backoff floor so a 0-second hint cannot cause a hot loop (INT-004).
         if hint_seconds is not None:
-            delay = max(delay, min(int(hint_seconds), MAX_RETRY_DELAY_SECONDS))
+            delay = max(delay, min(int(hint_seconds), max_delay))
         return datetime.fromtimestamp(self._now_fn().timestamp() + delay, tz=timezone.utc).isoformat(
             timespec="milliseconds"
         ).replace("+00:00", "Z")

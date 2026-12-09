@@ -129,11 +129,40 @@ def _authenticate_tracker_at_startup(
             client = TrackerAuthClient(profile.server_url)
             session = client.refresh(profile)
             save_profile(session.profile)
-            logging.info("TTS server login refreshed for %s.", session.username or profile.email)
-            return session
+            if session.password_change_required:
+                # INT-018: the device token still works, but every tracker route
+                # answers 403 until the temporary password is changed in the
+                # phone app. Starting here would record nothing all day.
+                logging.warning(
+                    "TTS sign-in for %s requires a password change in the phone app.",
+                    session.username or profile.email,
+                )
+                prompt_error = t("tracker_login_password_change_required", config.language)
+            else:
+                logging.info("TTS server login refreshed for %s.", session.username or profile.email)
+                return session
         except TrackerAuthError as exc:
             if exc.is_temporary:
-                logging.warning("Could not refresh the TTS server login: %s", exc)
+                # A Windows logon before Wi-Fi or the VPN is up answers 429, a
+                # 5xx, or no network at all. None of that says anything about
+                # the token, so the tracker starts on the stored profile and
+                # refreshes on its own later — exiting here meant no tracking
+                # for the whole day, with no message (INT-007). Only
+                # ``tracker.relogin_required`` means the token is dead.
+                logging.warning(
+                    "Could not reach the TTS server at startup (%s, HTTP %s); "
+                    "starting with the stored device profile and retrying later.",
+                    exc.code,
+                    exc.status_code,
+                )
+                return TrackerAuthSession(
+                    profile=profile,
+                    access_token="",
+                    expiry_date=None,
+                    user_id=None,
+                    username=profile.email or None,
+                    email=profile.email or None,
+                )
             prompt_error = _tracker_auth_error_text(exc, config.language)
             logging.info("The saved TTS device login needs attention (HTTP %s, %s).", exc.status_code, exc.code)
         except TrackerCredentialStoreError as exc:
@@ -182,13 +211,10 @@ def _authenticate_tracker_at_startup(
             device_id=profile.device_id,
             server_url=result["server_url"],
         )
-        try:
-            save_profile(profile)
-        except TrackerCredentialStoreError as exc:
-            logging.error("Could not save the TTS login profile securely: %s", exc)
-            prompt_error = t("tracker_login_secure_storage_error", config.language)
-            continue
-
+        # The profile is saved only *after* a successful login. Saving it here
+        # wrote an empty ``device_token`` over the stored one before the Server
+        # had answered, so a failed or cancelled attempt permanently lost the
+        # device token (INT-007).
         password = result.pop("password")
         try:
             client = TrackerAuthClient(profile.server_url)
@@ -205,6 +231,17 @@ def _authenticate_tracker_at_startup(
         except TrackerCredentialStoreError as exc:
             logging.error("TTS sign-in succeeded but its device token could not be saved: %s", exc)
             prompt_error = t("tracker_login_secure_storage_error", config.language)
+            continue
+
+        if session.password_change_required:
+            # INT-018: the login is accepted but every tracker route answers
+            # 403 until the temporary password is changed in the phone app.
+            # Say so instead of starting a tracker that can do nothing.
+            logging.warning(
+                "TTS sign-in for %s requires a password change in the phone app.",
+                session.username or profile.email,
+            )
+            prompt_error = t("tracker_login_password_change_required", config.language)
             continue
 
         logging.info("TTS server login succeeded for %s.", session.username or profile.email)

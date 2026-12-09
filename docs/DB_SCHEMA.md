@@ -3,7 +3,7 @@
 قاعدة البيانات من نوع **SQLite**، ومعرّفة في `timetracker/database.py` (الثابت `SCHEMA` + دوال الـ migrations في `_init_db`).
 
 - **ملف القاعدة:** `%LOCALAPPDATA%/TimeTracker/data.db` (افتراضياً عبر `get_app_dir() / "data.db"`).
-- **إصدار الـ schema الحالي:** `14` (ثابت `SCHEMA_VERSION`)، مخزّن في جدول `schema_version`.
+- **إصدار الـ schema الحالي:** `15` (ثابت `SCHEMA_VERSION`)، مخزّن في جدول `schema_version`.
 - **النسخ الاحتياطي:** قبل أي ترقية schema يُعمل backup تلقائي في `Documents\TimeTracker\Backups`.
 
 > ملاحظة: لا يوجد ملف `.db` داخل مجلد المشروع؛ الـ schema أدناه هو ما ينشئه الكود عند أول تشغيل.
@@ -105,6 +105,16 @@
 | `remote_client_session_outbox` | حالة إرسال الاستراحات المغلقة إلى `POST /api/Attendance/tracker/client-sessions` |
 
 أعمدة `remote_activity_segments`: `segment_id` (PK)، `attendance_id`، `project_id`، `project_name`، `application`، `context` (أُضيف في v14 — نفس وسم `input_events.context`، يُرسل إلى الخادم فقط عندما يعلن دعم `activityContextEnabled`)، `start_utc`، `end_utc`، `original_start_epoch`، `original_end_epoch`، `payload_hash`، `created_at_utc`، `updated_at_utc`.
+
+جداول الـ outbox الثلاثة (`remote_segment_outbox`، `remote_event_outbox`، `remote_client_session_outbox`) تحمل كذلك عمودَي `tenant` و`user_id` (INT-015): كل صف يُوسم بالحساب الذي أنشأه، ولا يُرسل إلا لحسابه. الصفوف القديمة التي سبقت الترقية تُنسب مرة واحدة إلى أول حساب يسجّل الدخول (مفتاح `settings.outbox_scope_adopted`).
+
+### مفاتيح `settings` التي يقرأها العميل
+
+| المفتاح | الغرض |
+|---------|-------|
+| `dayver:YYYY-MM-DD` | عدّاد إصدار بيانات اليوم |
+| `client_session_id_prefix` | بادئة hex ثابتة (uuid4) تُبنى بها هوية الجلسة المرسلة: `<prefix>:<rowId>` — تمنع تصادم `clientSessionId` بين جهازين أو إعادة تثبيت (INT-020) |
+| `outbox_scope_adopted` | علامة أن صفوف الـ outbox القديمة نُسبت لحساب (تُكتب مرة واحدة) |
 
 ---
 

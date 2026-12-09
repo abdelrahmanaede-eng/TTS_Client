@@ -40,7 +40,12 @@ RELOGIN_REQUIRED = "ReloginRequired"
 DAY_FINAL = "DayFinal"
 OVERTIME_REQUEST_CHANGED = "OvertimeRequestChanged"
 SESSION_CLOSED = "SessionClosed"
-RECONNECT_DELAYS_SECONDS = (1, 3, 5, 10, 15)
+#: Backoff for reconnecting to the hub. The last value repeats for ever: giving
+#: up after five attempts (1, 3, 5, 10, 15 s) left the Desktop with no overtime
+#: decisions and no close reasons after a deploy or a short outage until the
+#: employee restarted it (INT-037). A minute is short enough to recover on its
+#: own and long enough not to hammer a Server that is down.
+RECONNECT_DELAYS_SECONDS = (1, 3, 5, 10, 15, 30, 60)
 HELLO_TIMEOUT_SECONDS = 15
 STABLE_CONNECTION_SECONDS = 60
 
@@ -273,17 +278,17 @@ class TrackerSignalRClient:
         last_connected_at = 0.0
         while not self._stop_event.is_set():
             if not first_connection:
-                if failures > len(self._reconnect_delays):
-                    self._set_status("disconnected")
-                    self._retry_event.wait()
+                delay = self._reconnect_delays[
+                    min(max(failures - 1, 0), len(self._reconnect_delays) - 1)
+                ]
+                # A manual retry from the tray interrupts the wait; a healthy
+                # wait simply expires. Either way the loop never parks itself
+                # waiting for a human (INT-037).
+                if self._retry_event.wait(delay):
                     self._retry_event.clear()
                     failures = 0
-                    if self._stop_event.is_set():
-                        return
-                else:
-                    delay = self._reconnect_delays[failures - 1]
-                    if self._stop_event.wait(delay):
-                        return
+                if self._stop_event.is_set():
+                    return
                 try:
                     current_token = self.api_client.session.access_token
                     self.api_client.refresh_access_token(

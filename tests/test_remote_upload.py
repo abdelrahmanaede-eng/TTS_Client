@@ -5,8 +5,14 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from time_tracker.core.database import Database
-from time_tracker.core.remote_upload import RemoteUploader
+from time_tracker.core.remote_upload import (
+    FORBIDDEN_RETRY_DELAY_SECONDS,
+    PERMANENT_HOLD_SECONDS,
+    RemoteUploader,
+)
 from time_tracker.system.tts_api import (
     TrackerApiError,
     TrackerClientSessionBatchResult,
@@ -554,10 +560,25 @@ def _closed_break(
     return int(session_id)
 
 
-def _saved_client(session_id: int, status: str = "saved", code: str | None = None) -> TrackerClientSessionResult:
+def _saved_client(
+    client_session_id: str, status: str = "saved", code: str | None = None
+) -> TrackerClientSessionResult:
     return TrackerClientSessionResult(
-        client_session_id=str(session_id), status=status, attendance_id=900, code=code
+        client_session_id=str(client_session_id), status=status, attendance_id=900, code=code
     )
+
+
+def _client_key(db: Database, session_id: int) -> str:
+    """The ``<installation>:<rowId>`` key the Outbox gives this session.
+
+    The key is not the bare row id any more (INT-020): two PCs, or a reinstall,
+    both start at row 1 and used to overwrite each other's breaks. The scan is
+    idempotent, so calling it here only makes the row exist.
+    """
+    db.sync_client_session_outbox()
+    row = db.get_client_session_outbox_row(int(session_id))
+    assert row is not None
+    return str(row["client_session_id"])
 
 
 def test_closed_break_is_enqueued_with_the_documented_payload(tmp_path: Path) -> None:
@@ -569,7 +590,7 @@ def test_closed_break_is_enqueued_with_the_documented_payload(tmp_path: Path) ->
     assert len(api.client_session_calls) == 1
     [item] = api.client_session_calls[0]
     assert item == {
-        "clientSessionId": str(session_id),
+        "clientSessionId": _client_key(db, session_id),
         "type": "break",
         "source": "tray",
         "startTs": BASE,
@@ -592,7 +613,7 @@ def test_open_break_is_not_enqueued(tmp_path: Path) -> None:
 def test_closed_break_is_enqueued_only_once(tmp_path: Path) -> None:
     db = _db(tmp_path)
     _closed_break(db)
-    api = FakeApi(client_session_results=[_saved_client(1)])
+    api = FakeApi(client_session_results=[_saved_client(_client_key(db, 1))])
     uploader = _uploader(db, api)
 
     assert uploader.send_client_sessions() == 1
@@ -603,7 +624,7 @@ def test_closed_break_is_enqueued_only_once(tmp_path: Path) -> None:
 def test_saved_parks_the_row_as_synced(tmp_path: Path) -> None:
     db = _db(tmp_path)
     session_id = _closed_break(db)
-    api = FakeApi(client_session_results=[_saved_client(session_id, "saved")])
+    api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id), "saved")])
     uploader = _uploader(db, api)
 
     assert uploader.send_client_sessions() == 1
@@ -616,7 +637,7 @@ def test_saved_parks_the_row_as_synced(tmp_path: Path) -> None:
 def test_unchanged_parks_the_row_as_synced(tmp_path: Path) -> None:
     db = _db(tmp_path)
     session_id = _closed_break(db)
-    api = FakeApi(client_session_results=[_saved_client(session_id, "unchanged")])
+    api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id), "unchanged")])
     uploader = _uploader(db, api)
 
     assert uploader.send_client_sessions() == 1
@@ -626,7 +647,7 @@ def test_unchanged_parks_the_row_as_synced(tmp_path: Path) -> None:
 def test_refused_is_parked_final_and_not_resent(tmp_path: Path) -> None:
     db = _db(tmp_path)
     session_id = _closed_break(db)
-    api = FakeApi(client_session_results=[_saved_client(session_id, "refused", "event_invalid")])
+    api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id), "refused", "event_invalid")])
     uploader = _uploader(db, api)
 
     assert uploader.send_client_sessions() == 1
@@ -649,7 +670,7 @@ def test_transient_failure_retries_with_identical_bytes(tmp_path: Path) -> None:
     assert db.get_due_client_session_outbox(limit=5, ignore_backoff=True)
 
     api.client_session_error = None
-    api.client_session_results = [_saved_client(session_id)]
+    api.client_session_results = [_saved_client(_client_key(db, session_id))]
     assert uploader.send_client_sessions(force=True) == 1
     # The stored payload bytes were resent verbatim (the Server answers
     # "unchanged" for a duplicate id, never double-counting the break).
@@ -674,7 +695,7 @@ def test_rate_limited_client_session_honours_retry_after(tmp_path: Path) -> None
 def test_edited_break_is_requeued_with_the_new_payload(tmp_path: Path) -> None:
     db = _db(tmp_path)
     session_id = _closed_break(db)
-    api = FakeApi(client_session_results=[_saved_client(session_id)])
+    api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id))])
     uploader = _uploader(db, api)
     assert uploader.send_client_sessions() == 1
 
@@ -686,7 +707,7 @@ def test_edited_break_is_requeued_with_the_new_payload(tmp_path: Path) -> None:
 def test_upload_pending_reports_the_client_sessions_counter(tmp_path: Path) -> None:
     db = _db(tmp_path)
     session_id = _closed_break(db)
-    api = FakeApi(client_session_results=[_saved_client(session_id)])
+    api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id))])
 
     counts = _uploader(db, api).upload_pending(force=True)
     assert counts == {"segments": 0, "events": 0, "client_sessions": 1}
@@ -697,7 +718,7 @@ def test_orphaned_client_session_rows_are_dropped(tmp_path: Path) -> None:
 
     db = _db(tmp_path)
     session_id = _closed_break(db)
-    api = FakeApi(client_session_results=[_saved_client(session_id)])
+    api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id))])
     uploader = _uploader(db, api)
     assert uploader.send_client_sessions() == 1
     # Simulate the session row disappearing (no production path does this
@@ -707,3 +728,145 @@ def test_orphaned_client_session_rows_are_dropped(tmp_path: Path) -> None:
         conn.commit()
     assert uploader.send_client_sessions() == 0
     assert len(api.client_session_calls) == 1
+
+
+# ---------------------------------------------------------------------------
+# INT-033: a refused batch must not park the data for 24 hours
+# ---------------------------------------------------------------------------
+
+
+def test_a_403_holds_the_batch_for_an_hour_not_a_day(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _closed_break(db)
+    api = FakeApi(
+        client_session_error=TrackerApiError(
+            403, "auth.forbidden", "Change your password in the phone app first."
+        )
+    )
+
+    _uploader(db, api).send_client_sessions()
+
+    [row] = db.get_due_client_session_outbox(limit=5, ignore_backoff=True)
+    retry_at = datetime.fromisoformat(str(row["next_attempt_at_utc"]).replace("Z", "+00:00"))
+    delay = retry_at.timestamp() - NOW.timestamp()
+    assert delay == pytest.approx(FORBIDDEN_RETRY_DELAY_SECONDS, abs=5)
+    # Not the 24-hour support hold.
+    assert delay < PERMANENT_HOLD_SECONDS / 2
+
+
+def test_a_successful_hello_releases_the_held_batch(tmp_path: Path) -> None:
+    """One 403 then success: the rows go out on the next cycle after sign-in."""
+    db = _db(tmp_path)
+    _closed_break(db)
+    api = FakeApi(
+        client_session_error=TrackerApiError(403, "auth.forbidden", "Refused.")
+    )
+    uploader = _uploader(db, api)
+
+    assert uploader.send_client_sessions() == 0
+    assert db.get_due_client_session_outbox(limit=5, now_utc=_iso(BASE + 60), ignore_backoff=False) == []
+
+    api.client_session_error = None
+    api.client_session_results = [
+        _saved_client(str(item["clientSessionId"])) for item in api.client_session_calls[0]
+    ]
+    assert uploader.clear_holds() >= 1
+    assert uploader.send_client_sessions() == 1
+
+
+def test_a_locally_unreadable_payload_stays_parked(tmp_path: Path) -> None:
+    """A verdict this client reached itself is not released by a Hello."""
+    import sqlite3
+
+    db = _db(tmp_path)
+    _closed_break(db)
+    db.sync_client_session_outbox()
+    conn = sqlite3.connect(db.db_path)
+    try:
+        conn.execute("UPDATE remote_client_session_outbox SET payload_json = '{not json'")
+        conn.commit()
+    finally:
+        conn.close()
+
+    api = FakeApi()
+    uploader = _uploader(db, api)
+    assert uploader.send_client_sessions() == 0
+
+    uploader.clear_holds()
+
+    [row] = db.get_due_client_session_outbox(limit=5, ignore_backoff=True)
+    assert row["last_error_code"] == "local_payload_invalid"
+    assert row["next_attempt_at_utc"] is not None, "the hold must survive the Hello"
+
+
+# ---------------------------------------------------------------------------
+# INT-015: queued rows belong to the account that queued them
+# ---------------------------------------------------------------------------
+
+
+def test_nothing_queued_by_one_account_is_sent_by_another(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.set_outbox_scope("bussma", "employee-A")
+    _queue_segment(db, application="secret-client.exe")
+    db.record_input_event(ts=BASE, app_name="secret-client.exe", remote_attendance_id="900")
+    assert db.get_due_remote_segment_outbox(ignore_backoff=True)
+    assert db.get_due_remote_event_outbox(ignore_backoff=True)
+
+    # A signs out, B signs in on the same Windows profile.
+    db.set_outbox_scope("bussma", "employee-B")
+
+    assert db.get_due_remote_segment_outbox(ignore_backoff=True) == []
+    assert db.get_due_remote_event_outbox(ignore_backoff=True) == []
+
+    api = FakeApi()
+    uploader = _uploader(db, api)
+    assert uploader.send_segments(force=True) == 0
+    assert uploader.send_events(force=True) == 0
+    assert api.segment_calls == []
+    assert api.event_calls == []
+
+
+def test_the_owning_account_still_sends_its_rows(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.set_outbox_scope("bussma", "employee-A")
+    _queue_segment(db)
+    db.set_outbox_scope("bussma", "employee-B")
+    # B works and queues something of their own.
+    segment_b = _queue_segment(db, start=BASE + 500, end=BASE + 600)
+    # A signs back in: A's rows are still there, B's are not sent under A.
+    db.set_outbox_scope("bussma", "employee-A")
+
+    due = db.get_due_remote_segment_outbox(ignore_backoff=True)
+    assert [row["segment_id"] for row in due] != [segment_b]
+    assert all(row["segment_id"] != segment_b for row in due)
+    assert len(due) == 1
+
+
+def test_a_different_tenant_is_isolated_too(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    db.set_outbox_scope("tenant-one", "employee-1")
+    _queue_segment(db)
+    db.set_outbox_scope("tenant-two", "employee-1")
+
+    assert db.get_due_remote_segment_outbox(ignore_backoff=True) == []
+
+
+def test_rows_queued_before_scoping_are_adopted_once(tmp_path: Path) -> None:
+    """Pre-upgrade rows are claimed by the first account that signs in.
+
+    Doing nothing would strand them for ever; claiming them at the upgrade is
+    the only moment they can only belong to the person at this machine.
+    """
+    db = _db(tmp_path)
+    _queue_segment(db)  # no scope set yet: what an upgrade finds
+    assert db.get_due_remote_segment_outbox(ignore_backoff=True)
+
+    db.set_outbox_scope("bussma", "employee-A")
+
+    due = db.get_due_remote_segment_outbox(ignore_backoff=True)
+    assert len(due) == 1
+    assert due[0]["user_id"] == "employee-A"
+
+    # A second account does not inherit them.
+    db.set_outbox_scope("bussma", "employee-B")
+    assert db.get_due_remote_segment_outbox(ignore_backoff=True) == []

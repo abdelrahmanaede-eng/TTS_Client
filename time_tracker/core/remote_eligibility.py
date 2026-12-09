@@ -466,11 +466,21 @@ def select_remote_plan(plans: Iterable[object] | None, now_utc: datetime) -> obj
     With none covering now the first remote plan is returned, which keeps the
     window computation deterministic (and yields "no work day" when today is a
     day off).
+
+    A ``flexible`` plan whose place is remote counts as remote (INT-006): its
+    work day is the employee's remote work day, and falling back to the
+    employee-wide ``Hello.shift`` would quote another project's hours.
     """
+    now = as_utc(now_utc)
     remote = [
         plan
         for plan in (plans or ())
-        if str(getattr(plan, "work_type", "") or "").strip().casefold() == "remote"
+        if _normalized_token(getattr(plan, "work_type", None)) == "remote"
+        or (
+            now is not None
+            and _normalized_token(getattr(plan, "work_type", None)) == "flexible"
+            and plan_remote_verdict(plan, now) is True
+        )
     ]
     if not remote:
         return None
@@ -519,7 +529,9 @@ def resolve_shift_window(
 
 
 def session_project_remote_verdict(
-    project_id: object, plans: Iterable[object] | None
+    project_id: object,
+    plans: Iterable[object] | None,
+    now_utc: datetime | None = None,
 ) -> bool | None:
     """Is the open session's project worked remotely?
 
@@ -531,12 +543,100 @@ def session_project_remote_verdict(
     (which the Server accepts as an unplanned remote session, §47) is not
     recorded by a Desktop the employee asked to work remotely only. The session
     carries no work type of its own, so the plan is the only source.
+
+    A plan is not simply "``workType == remote``" (INT-006). Two legitimate
+    remote plans used to be refused:
+
+    * a **flexible** plan answers ``workType: "flexible"`` and keeps the place
+      in ``flexibleWorkType`` — the employee works remotely there;
+    * a fixed **on-site** plan can still have a remote day, which the Server
+      writes as today's ``week[].status``.
+
+    Both are read here, case-insensitively, and an unrecognised status stays
+    ``None``: only a day the Server positively marks as on site is refused.
     """
     wanted = str(project_id or "").strip()
     if not wanted:
         return None
+    now = as_utc(now_utc) if now_utc is not None else datetime.now(timezone.utc)
     for plan in plans or ():
         if str(getattr(plan, "project_id", "") or "").strip() != wanted:
             continue
-        return str(getattr(plan, "work_type", "") or "").strip().casefold() == "remote"
+        return plan_remote_verdict(plan, now)
+    return None
+
+
+#: ``week[].status`` values that mean "worked away from the site today". Compared
+#: after normalisation (case folded, separators dropped), so ``workFromHome``,
+#: ``Work From Home`` and ``work_from_home`` are the same day.
+_REMOTE_DAY_STATUSES = frozenset(
+    {"remote", "remotework", "workfromhome", "wfh", "home", "homeoffice"}
+)
+
+#: ``week[].status`` values that mean "worked at the site today".
+_ON_SITE_DAY_STATUSES = frozenset({"onsite", "site", "office", "officeday", "atoffice"})
+
+
+def _normalized_token(value: object) -> str:
+    """Case-fold a Server token and drop separators for stable comparison."""
+    text = str(value or "").strip().casefold()
+    return "".join(char for char in text if char.isalnum())
+
+
+def plan_today_status(plan: object | None, now_utc: datetime) -> str | None:
+    """Today's normalised ``week[].status`` for ``plan``, or ``None``.
+
+    The plan's own zone decides which calendar day "today" is, exactly like
+    :func:`plan_shift_window`; the entry is matched on ``dayIndex`` first
+    (Server: Sunday=0) and on the day name second, so a payload with either
+    field works.
+    """
+    now = as_utc(now_utc)
+    if plan is None or now is None:
+        return None
+    tz = _zone(getattr(plan, "time_zone_id", None))
+    local_now = now.astimezone(tz) if tz is not None else now
+    server_day_index = (local_now.weekday() + 1) % 7
+    today_name = local_now.strftime("%A").casefold()
+    for day in getattr(plan, "week", ()) or ():
+        index = getattr(day, "day_index", None)
+        name = str(getattr(day, "day", "") or "").strip().casefold()
+        if index == server_day_index or (index is None and name == today_name):
+            return _normalized_token(getattr(day, "status", None)) or None
+    return None
+
+
+def plan_remote_verdict(plan: object | None, now_utc: datetime) -> bool | None:
+    """Does ``plan`` mean "remote" today? ``None`` when the plan cannot say.
+
+    Order matters: an explicit remote work type wins, then a flexible plan's
+    declared place, then today's weekly grid. Anything unrecognised is ``None``
+    so an odd Server value never stops recording.
+    """
+    if plan is None:
+        return None
+    work_type = _normalized_token(getattr(plan, "work_type", None))
+    if work_type == "remote":
+        return True
+    if work_type == "onsite":
+        # A fixed on-site plan may still have a remote day: only the grid can
+        # say, and a missing grid leaves the answer unknown rather than on site.
+        status = plan_today_status(plan, now_utc)
+        if status in _REMOTE_DAY_STATUSES:
+            return True
+        if status in _ON_SITE_DAY_STATUSES:
+            return False
+        return None
+    if work_type == "flexible":
+        place = _normalized_token(getattr(plan, "flexible_work_type", None))
+        if place in _REMOTE_DAY_STATUSES:
+            return True
+        if place in _ON_SITE_DAY_STATUSES:
+            return False
+        status = plan_today_status(plan, now_utc)
+        if status in _REMOTE_DAY_STATUSES:
+            return True
+        if status in _ON_SITE_DAY_STATUSES:
+            return False
+        return None
     return None

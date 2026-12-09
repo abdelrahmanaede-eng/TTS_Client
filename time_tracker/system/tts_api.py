@@ -34,6 +34,15 @@ logger = logging.getLogger(__name__)
 #: spurious ``network_error`` (INT-003).
 TRACKER_DASHBOARD_TIMEOUT_SECONDS = 45
 
+#: ``GET api/projects/attendance-plans/me`` pages, and the endpoint defaults to
+#: 10 rows — which silently dropped every plan past the tenth (INT-038). 100 is
+#: the Server's maximum, so one request usually holds them all.
+ATTENDANCE_PLAN_PAGE_SIZE = 100
+#: Safety stop for the ``totalCount`` loop: 100 pages of 100 plans is far past
+#: any real account, and a Server that never satisfies the count cannot hang the
+#: caller.
+ATTENDANCE_PLAN_MAX_PAGES = 100
+
 
 def parse_utc_iso(value: str | None, field_name: str) -> datetime | None:
     """Parse an API UTC timestamp without accepting timezone-ambiguous strings."""
@@ -249,6 +258,11 @@ class TrackerAttendancePlan:
     clock_out: str | None
     working_days: tuple[str, ...]
     week: tuple[TrackerPlanDay, ...] = ()
+    #: Where a ``workType: "flexible"`` plan is worked (``flexibleWorkType``).
+    #: ``remote`` means the employee works away from the site on that plan, so a
+    #: remote session there is legitimate (INT-006). ``None`` when the Server
+    #: does not send it, which keeps the previous behaviour.
+    flexible_work_type: str | None = None
 
     @property
     def is_remote(self) -> bool:
@@ -688,12 +702,30 @@ class TrackerApiClient:
         ``Hello.shift`` is one shift for the whole employee, so it answers with
         whichever project the Server picked. This is the per-project answer the
         remote-only Desktop needs to know *when its own work day is*.
+
+        The endpoint pages, and it defaults to ``pageSize=10`` (maximum 100), so
+        an employee on 11+ projects silently lost the rest — including the
+        remote one this Desktop records (INT-038). The largest page is asked
+        for, and ``totalCount`` is followed when a single page cannot hold
+        everything.
         """
-        payload = self._authorized_request(
-            "GET",
-            "/api/projects/attendance-plans/me",
-        )
-        return parse_attendance_plans(payload)
+        plans: list[TrackerAttendancePlan] = []
+        seen: set[str] = set()
+        page = 1
+        while True:
+            payload = self._authorized_request(
+                "GET",
+                f"/api/projects/attendance-plans/me?page={page}&pageSize={ATTENDANCE_PLAN_PAGE_SIZE}",
+            )
+            for plan in parse_attendance_plans(payload):
+                if plan.project_id in seen:
+                    continue
+                seen.add(plan.project_id)
+                plans.append(plan)
+            total = _optional_int(payload.get("totalCount")) if isinstance(payload, dict) else None
+            if total is None or len(plans) >= total or page >= ATTENDANCE_PLAN_MAX_PAGES:
+                return plans
+            page += 1
 
     def create_overtime_request(
         self, project_id: int, reason: str
@@ -712,11 +744,32 @@ class TrackerApiClient:
     def clock_in_remote_overtime(
         self, project_id: int, overtime_request_id: int
     ) -> TrackerClockInResult:
-        """Clock in remotely on an existing overtime request."""
+        """Clock in remotely on an existing overtime request.
+
+        ``userId`` is mandatory here for the same reason it is on the clock-out
+        (see :meth:`clock_out_remote`): the Server's request DTO declares a
+        non-nullable ``UserId``, so ``[ApiController]`` refuses a body without
+        it before the action runs — which is exactly what made every Desktop
+        overtime clock-in fail with *"UserId: The UserId field is required."*
+        (INT-005). The request stayed ``pending`` and each retry reused it and
+        failed again.
+        """
+        body: dict[str, object] = {
+            "projectId": int(project_id),
+            "overtimeRequestId": int(overtime_request_id),
+        }
+        user_id = str(getattr(self.session, "user_id", None) or "").strip()
+        if user_id:
+            body["userId"] = user_id
+        else:
+            logger.warning(
+                "The signed-in session carries no employee id; the Server requires "
+                "`userId` on a remote overtime clock-in and will most likely reject this one."
+            )
         payload = self._authorized_request(
             "POST",
             "/api/Attendance/WorkFromHome",
-            {"projectId": int(project_id), "overtimeRequestId": int(overtime_request_id)},
+            body,
         )
         return parse_clock_in_result(payload)
 
@@ -929,6 +982,11 @@ class TrackerApiClient:
         timeout: int | None = None,
     ) -> Any:
         session = self.session
+        if not session.access_token:
+            # Started from a stored profile while the network was down
+            # (INT-007): there is no in-memory token yet, so get one before the
+            # first call instead of spending a request on a guaranteed 401.
+            session = self.refresh_access_token(force=True)
         try:
             return self._request_once(method, route, payload, session, timeout=timeout)
         except TrackerApiError as exc:
@@ -1408,6 +1466,7 @@ def parse_attendance_plans(payload: Any) -> list[TrackerAttendancePlan]:
                     str(day) for day in (value.get("workingDays") or ()) if isinstance(day, str)
                 ),
                 week=tuple(week),
+                flexible_work_type=_optional_string(value.get("flexibleWorkType")),
             )
         )
     return plans
