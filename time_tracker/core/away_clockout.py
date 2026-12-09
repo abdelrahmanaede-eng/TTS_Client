@@ -14,12 +14,12 @@ performs the clock-out through ``POST /api/Attendance/clock-out`` — the same
 endpoint the mobile uses, so the Server still owns the attendance lifecycle and
 the result is indistinguishable from a clock-out done on the phone.
 
-Why ten minutes: the owner asked for ten on 2026-12-09 (it used to be five,
-the grace period agreed for a lost connection, FR-08 /
-``OFFLINE_CAPTURE_CUTOFF_SECONDS``). The two are now separate on purpose: a
-lost connection stops *recording* after five minutes, a person leaving the
-machine closes the *session* after ten. Anything longer than ten would let an
-abandoned laptop count time nobody worked.
+Why ten minutes: the owner asked for ten on 2026-12-09 (it used to be five).
+The lost-connection cutoff (FR-08 / ``OFFLINE_CAPTURE_CUTOFF_SECONDS``) moved
+to ten the same day, so the two rules share one number again: a person away
+from the machine, or a machine that lost the connection, is given the same
+ten minutes. Anything longer than ten would let an abandoned laptop count
+time nobody worked.
 
 A lock is *not* the same as idle: Windows forces ``GetLastInputInfo`` to a large
 value while the workstation is locked, so the guard tracks the lock separately

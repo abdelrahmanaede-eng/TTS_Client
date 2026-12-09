@@ -2957,10 +2957,9 @@ The owner asked for the away clock-out to wait ten minutes. It was five
 - **Quit is unchanged.** Quitting closes the session at once: there is nothing
   to wait for, and making a quit wait ten minutes would keep a closed
   application running.
-- **Not changed on purpose.** Recording still stops after five minutes without
-  a connection (`OFFLINE_CAPTURE_CUTOFF_SECONDS`, section 43). The two were
-  once the same number; they are not any more. A lost connection stops
-  *recording*, a person leaving the machine closes the *session*.
+- **The lost-connection cutoff moved to ten the same day**, so the two rules
+  share one number again (section 69). A person away from the machine, or a
+  machine that lost the connection, is given the same ten minutes.
 
 ### Consequence the Server owns
 
@@ -2970,7 +2969,7 @@ talking to the Server, so a running Desktop that sees ten minutes of idle is
 the one that closes the session. A machine that sleeps or is shut down goes
 quiet, and the Server then closes the session after five minutes, not ten. The
 ten minutes are complete only if the Server team moves its sweep to ten
-minutes too.
+minutes too (section 69 says what that involves).
 
 ### Tests
 
@@ -2980,49 +2979,58 @@ new check that five minutes of idleness and a five-minute sleep gap close
 nothing. `tests/test_banner_hide.py` expects the banner to say ten.
 `docs/test_checklist.md` D2 describes the ten-minute run.
 
-## 68. Away clock-out: ten minutes instead of five (2026-12-09)
+## 69. A ten-minute outage keeps its ten minutes of work (2026-12-09)
 
 ### Report
 
-> «بعد 5 دقايق inactive بيعمل clockout اتوماتيك ... عايزها 10 دقايق بدل 5»
+> «حد شغال والنت فصل 10 دقايق ورجع تاني ... طالما لسة جوة interval الشغل المفروض
+> الـ 10 دقايق يتعملها sync مع الـ server و تتبعتله علشان شغله ميكونش راح»
 
-The owner asked for the away clock-out to wait ten minutes. It was five
-(`AUTO_CLOCKOUT_GRACE_SECONDS = 300`, section 52).
+### What happened before
+
+Recording stopped five minutes after the last contact with the Server
+(`OFFLINE_CAPTURE_CUTOFF_SECONDS = 300`, section 43). The first five minutes
+of an outage were recorded, kept in the outbox and uploaded when the
+connection returned; minutes six to ten were never recorded.
 
 ### Decision
 
-`core/away_clockout.py`
+1. **`OFFLINE_CAPTURE_CUTOFF_SECONDS = 600`.** A Desktop that lost the
+   connection keeps recording for ten minutes. The rule itself is unchanged:
+   no successful `/state` or `Hello` within the cutoff and no live hub means
+   "offline", the check still rides the 60 s eligibility poll (so the cutoff
+   lands 10–11 minutes after the last contact), one tray notice per outage,
+   and recording resumes by itself when the Server is reached.
+2. **Nothing recorded is thrown away.** Events and segments captured during
+   the outage keep their original timestamps, stay in the outbox and are sent
+   as soon as the connection returns: the hub's reconnect flushes the outbox
+   at once, and the 60 s cycle picks up the rest.
+3. **"Still inside the work interval" is the Server's answer, not ours.** On
+   reconnect the Desktop re-reads the session. If it is still open, the work is
+   uploaded against it and recording simply continues. If the Server closed it
+   meanwhile, the Desktop stops, uploads what it has for the time the session
+   was open, and shows the "You were clocked out automatically" banner.
 
-- `AUTO_CLOCKOUT_GRACE_SECONDS = 300` becomes `600`. One number drives
-  everything: the idle rule (no keyboard or mouse input), the lock rule (ten
-  minutes from the moment the screen was locked, never from the 30-minute idle
-  floor Windows reports while locked), the sleep-gap rule, the reason stored on
-  the attendance (`AUTO_CLOCKOUT_REASON` now reads its minutes from the
-  constant instead of saying "5"), the "Auto Clock-out" toast, and the
-  "You were clocked out automatically" banner, whose `away_minutes` default
-  also comes from the constant so the wording cannot drift.
-- **Quit is unchanged.** Quitting closes the session at once: there is nothing
-  to wait for, and making a quit wait ten minutes would keep a closed
-  application running.
-- **Not changed on purpose.** Recording still stops after five minutes without
-  a connection (`OFFLINE_CAPTURE_CUTOFF_SECONDS`, section 43). The two were
-  once the same number; they are not any more. A lost connection stops
-  *recording*, a person leaving the machine closes the *session*.
+### What only the Server can finish
 
-### Consequence the Server owns
+The Server's no-contact sweep (INT-016, `doc/SERVER_TEAM_AUTO_CLOCKOUT_NO_
+CONTACT_5MIN.md`) closes an open remote session five minutes after the last
+authenticated request from the Desktop, with the clock-out at last request +
+5 minutes. That sweep does not know the Desktop now records for ten. Until it
+also waits ten minutes, this is what an employee sees after a ten-minute
+outage: the minutes are recorded and uploaded, but the session was already
+closed at minute five, and the employee has to clock in again from the mobile.
 
-The Server's own no-contact sweep (INT-016) still closes a session five
-minutes after the Desktop goes quiet. While the application runs it keeps
-talking to the Server, so a running Desktop that sees ten minutes of idle is
-the one that closes the session. A machine that sleeps or is shut down goes
-quiet, and the Server then closes the session after five minutes, not ten. The
-ten minutes are complete only if the Server team moves its sweep to ten
-minutes too.
+For the outage to cost nothing, the Server team has to:
+
+- move the sweep and the clock-out time from 5 to 10 minutes
+  (`clockOutAtUtc = last_authenticated_request_at + 10 minutes`);
+- accept events and segments that arrive after up to ten minutes of silence,
+  with their original timestamps, counted as work inside the still-open
+  session.
 
 ### Tests
 
-`tests/test_away_clockout.py` pins `AUTO_CLOCKOUT_GRACE_SECONDS == 600` and the
-new reason text; every guard case is written against the constant, including a
-new check that five minutes of idleness and a five-minute sleep gap close
-nothing. `tests/test_banner_hide.py` expects the banner to say ten.
-`docs/test_checklist.md` D2 describes the ten-minute run.
+`tests/test_remote_only_gate.py` pins `OFFLINE_CAPTURE_CUTOFF_SECONDS == 600`;
+the boundary cases already follow the constant, and the once-per-outage notice
+now expects ten minutes.

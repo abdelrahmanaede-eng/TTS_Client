@@ -34,10 +34,17 @@ OVERTIME_REASON = "overtime"
 #: How long the Desktop may go without reaching the Server and still record.
 #:
 #: An offline device cannot upload what it collects, and the employee has no way
-#: to know the time stopped counting, so the client stops on its own after five
-#: minutes. The tray says so, and the work already captured stays local and is
-#: uploaded when the connection returns.
-OFFLINE_CAPTURE_CUTOFF_SECONDS = 300
+#: to know the time stopped counting, so the client stops on its own after ten
+#: minutes (five until 2026-12-09, when the owner asked for ten: a person who
+#: keeps working through a ten-minute outage must not lose those minutes). The
+#: tray says so, and the work already captured stays local and is uploaded
+#: when the connection returns.
+#:
+#: This is the client's half of one grace period. The Server's no-contact
+#: sweep is the other half: until the Server also waits ten minutes, it closes
+#: the session five minutes after the Desktop goes quiet, and the minutes
+#: between five and ten reach a session that is already closed.
+OFFLINE_CAPTURE_CUTOFF_SECONDS = 600
 
 #: Only these Server states authorize activity inside the requested interval.
 OVERTIME_QUALIFYING_STATES = frozenset({"pending", "approved"})
@@ -136,7 +143,7 @@ class CapturePolicy:
         * an open mobile remote session exists (the hub says so);
         * the employee's tracking setting is on;
         * the session's project allowed the tracker when it started;
-        * the device has reached the Server within the last five minutes.
+        * the device has reached the Server within the last ten minutes.
 
         Shift and overtime windows keep their Server meaning for reporting, but
         they never authorize recording — neither does a plain attendance

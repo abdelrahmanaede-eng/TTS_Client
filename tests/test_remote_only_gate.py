@@ -323,8 +323,14 @@ def test_unreachable_state_clears_clock_in_without_a_session(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# Five minutes offline stops recording
+# Ten minutes offline stops recording (five until 2026-12-09)
 # ---------------------------------------------------------------------------
+
+
+def test_the_offline_cutoff_is_ten_minutes() -> None:
+    # The owner asked for ten: a person who keeps working through a ten-minute
+    # outage must not lose those minutes.
+    assert OFFLINE_CAPTURE_CUTOFF_SECONDS == 600
 
 
 def test_policy_requires_a_recent_server_contact() -> None:
@@ -348,7 +354,7 @@ def test_policy_requires_a_recent_server_contact() -> None:
     assert offline.capture_allowed is False
 
 
-def test_five_minutes_offline_stops_recording(tmp_path) -> None:
+def test_ten_minutes_offline_stops_recording(tmp_path) -> None:
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     app = _app(
@@ -376,6 +382,26 @@ def test_a_contact_inside_the_cutoff_keeps_recording(tmp_path) -> None:
         session=_session(),
         attendance_state=_attendance_state(),
         attendance_age=OFFLINE_CAPTURE_CUTOFF_SECONDS - 1,
+    )
+
+    app._evaluate_capture_eligibility()
+    assert tracker.server_eligible is True
+
+    tracker.set_clocked_in(True)
+    tracker._tick()
+    assert len(_events(db)) == 1
+
+
+def test_an_outage_of_six_minutes_keeps_recording(tmp_path) -> None:
+    """Six minutes used to stop recording; the owner wants ten kept."""
+    clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
+    tracker, db = _tracker(tmp_path, clock)
+    app = _app(
+        tracker,
+        session=_session(),
+        attendance_state=_attendance_state(),
+        attendance_age=360,
+        hello_age=360,
     )
 
     app._evaluate_capture_eligibility()
@@ -422,7 +448,7 @@ def test_offline_stop_is_announced_once_per_outage(tmp_path) -> None:
     app._evaluate_capture_eligibility()
     assert len(notifications) == 1
     assert notifications[0][1] == "Recording Stopped"
-    assert "5 minutes" in notifications[0][0]
+    assert "10 minutes" in notifications[0][0]
 
     # Back online: nothing is announced, and the notice re-arms.
     app._attendance_state_received_monotonic = time.monotonic()

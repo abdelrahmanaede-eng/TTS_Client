@@ -2308,7 +2308,7 @@ class TrayApp:
     ) -> None:
         """Tell the employee once when the offline cutoff stops recording.
 
-        A device that has been offline for five minutes stops on its own, but
+        A device that has been offline for ten minutes stops on its own, but
         the session is still open and the Server cannot be reached to explain
         why the total froze — so the tray says it, once per outage.
         """
