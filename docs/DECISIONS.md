@@ -3139,3 +3139,144 @@ plan with no switch to turn it off.
 The duplicated INT-006 block that had been pasted twice into
 `test_remote_only_gate.py` (so half of it never ran) was removed.
 Full suite: **1098 passed**.
+
+---
+
+## 71. A name is never cut in the middle: `owner/repo` arrives whole (2026-12-10)
+
+### Report
+
+> «الاسم دا بيوصل ناقص من عندي ولا اي؟ لاقيت الـ tts server team باعتلي انها
+> ناقصة»
+
+The timeline endpoint returned, for a remote Segment on `chrome.exe`:
+
+```json
+{ "application": "chrome.exe", "context": "abdelrahmanaede-eng/HR-…",
+  "isMeeting": false, "meetingProvider": null }
+```
+
+### What happened before
+
+`site_label()` turns a browser page title into a short label, capped by
+`MAX_LABEL_CHARS = 24` / `MAX_LABEL_WORDS = 3`. The cap was applied by
+`_fit_words()` **mid-word**: when the first word alone was longer than 24
+characters, it was sliced to 23 and given an ellipsis. A GitHub tab is titled
+`owner/repo: description`, one "word" of 30 characters, so the Server received
+`abdelrahmanaede-eng/HR-…` — not a site, not a name, and impossible to search
+for. Nothing on the Server cut it: the column is `nvarchar(80)` and the payload
+carried exactly what the Desktop stored.
+
+### Decision
+
+1. **A label is never shortened inside a word.** `_fit_words()` either returns a
+   whole word or returns `""`. Half a name is worse than no name: the Segment
+   then stays plain `chrome.exe`, which is the truth.
+2. **A one-word name gets its own ceiling — `MAX_SINGLE_TOKEN_CHARS = 40`.**
+   `YouTube` and `abdelrahmanaede-eng/HR-System` are names, not sentences; the
+   24-character product limit exists to keep a *page title* out of a table cell,
+   and it was never meant to chop a name.
+3. **A leading `owner/repo` is recognised as the name** (`_SLUG_RE`), because
+   forges put it first and follow it with a description
+   (`abdelrahmanaede-eng/HR-System: HR Management`). The description is dropped,
+   the slug is kept whole.
+4. **A trailing title segment is a name only if it reads like one**
+   (`_tail_is_name()`): one word up to 40 characters, or up to three words within
+   24. So `Commits · abdelrahmanaede-eng/HR-System` now yields the repository,
+   not the word `Commits`.
+
+### Consequences
+
+- The Server's `nvarchar(80)` column is still a ceiling, never the expected
+  size: the longest label we send is 40 characters.
+- Nothing can be repaired retroactively. The Segment payload is immutable
+  (`conflict` on a resend with different values), the local row is deleted after
+  `saved`, and the window title is never stored — the fix applies to new
+  Segments only.
+- A title whose first word is a long non-name
+  (`internationalizationconfiguration …`) now contributes **no** label instead of
+  a truncated one.
+- Splitting by tab is unchanged: a repository is one stable label, so browsing
+  one repo is still one Segment.
+
+### Tests
+
+`tests/test_site_label.py`:
+`test_a_repository_name_is_never_cut_in_the_middle` (five title shapes) and
+`test_a_name_that_does_not_fit_is_dropped_not_shortened` (three), plus the nine
+existing site-label cases unchanged. Full suite: **1106 passed**.
+
+---
+
+## 72. The end of the work day says so — and says whether recording stopped (2026-12-10)
+
+### Report
+
+> «عايز لما الوقت يخلص بتاع الشغل يظهرلي اشعار ان الوقت خلص يعرفني يعني انة وقف
+> تسجيل»
+
+### What happened before
+
+Two separate silences, both visible in the 2026-12-10 log:
+
+1. **The shift end itself said nothing.** The only notice tied to the window was
+   the generic *"You are currently outside your scheduled shift. Activity is not
+   counted automatically."* — which appears only when shift, attendance **and**
+   overtime are all inactive, and says nothing about recording.
+2. **When the Server closed the session at the shift end, the wording was
+   wrong.** At 17:00:19 the hub reported `reason=autoClockOut,
+   source=shift_end` and the tray used the outage text — *"The TTS Server ended
+   your session automatically because the connection was lost"* — for a normal
+   end of the work day. `closeSource` existed on `TrackerSessionClosed` and was
+   never read.
+
+### Decision
+
+1. **A close that lands on the end of the window is a shift end, not a fault.**
+   `_is_shift_end_source()` reads `closeSource` (`shift_end`, `shift_end_*`,
+   `end_of_shift`), and the wording is chosen before the generic
+   `autoClockOut` branch. The pure `clockout_message()` holds the order:
+   project switch → admin override → missed clock-out → shift end → automatic
+   close → mobile clock-out.
+2. **The window is a second witness.** `SessionClosed` and the attendance
+   reconciliation race for the same announcement and only the first carries
+   `closeSource`, so `_closed_at_shift_end()` also treats an `autoClockOut`
+   that lands within ten minutes of the resolved window's end as a shift end.
+   The employee gets the right sentence whichever thread speaks first.
+3. **The end of the day is announced even when the Server says nothing.**
+   `_notify_shift_end()` runs on the existing 60 s eligibility poll and speaks
+   once per window, with two truthful variants: *"recording has stopped"* when
+   capture is off, *"recording is still running, clock out from the mobile app"*
+   when the session is still open. It stays silent when nothing was open
+   (clocked out at noon), during approved overtime (the day has not ended), and
+   for a window that ended more than ten minutes ago (a Desktop started at 21:00
+   must not announce the 17:00 end as news).
+4. **One toast, not two.** The generic "outside your shift" notice is suppressed
+   for five minutes after the work-time-over message, because it says the same
+   thing worse.
+
+### Consequences
+
+- The employee is told the moment the work day ends, and the sentence matches
+  the state: stopped, or still running.
+- An outage keeps its own wording ("the connection was lost"); only a close at
+  the window's end is reported as the day ending.
+- A night shift that started yesterday is not covered by the poll-based notice
+  (after the end, `plan_shift_window` answers *tonight's* window) — the
+  `SessionClosed` path still announces it correctly.
+- Nothing new is asked of the Server: `closeSource` was already on the wire.
+
+### Tests
+
+`tests/test_tray_notifications_and_idle.py` (11 new):
+`test_work_time_over_is_announced_once_when_recording_stopped`,
+`..._says_recording_is_still_running`, `..._is_silent_when_nothing_was_open`,
+`..._is_silent_during_approved_overtime`, `..._ignores_a_window_that_ended_long_ago`,
+`..._waits_for_the_end`, `..._speaks_arabic_when_that_is_the_language`,
+`test_a_shift_end_close_does_not_blame_the_connection`,
+`test_a_close_at_the_end_of_the_window_is_read_as_a_shift_end`,
+`test_an_auto_close_mid_shift_keeps_the_connection_wording`,
+`test_the_outside_shift_toast_does_not_repeat_the_work_time_over_message`.
+Full suite: **1119 passed**.
+
+

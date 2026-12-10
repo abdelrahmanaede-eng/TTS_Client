@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 from dataclasses import replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -171,6 +171,66 @@ def _is_auto_clockout(close_reason: str | None) -> bool:
         return False
     normalized = "".join(ch for ch in str(close_reason).lower() if ch.isalnum())
     return normalized in _AUTO_CLOCKOUT_REASONS
+
+
+#: ``closeSource`` values that mean "the work day ended", not "the connection
+#: dropped". The Server sends ``closeReason=autoClockOut`` for both, so the
+#: source is the only thing that tells a 17:00 shift end apart from an outage —
+#: and the employee needs different words for each: one is normal, the other is
+#: a fault. A shift end reported as "the connection was lost" (2026-12-10,
+#: ``reason=autoClockOut, source=shift_end``) is a lie the employee cannot check.
+_SHIFT_END_SOURCES = frozenset({"shiftend", "shiftended", "endofshift", "shiftendauto"})
+
+
+def _is_shift_end_source(close_source: str | None) -> bool:
+    """True when the Server closed the session because the work day ended."""
+    if not close_source:
+        return False
+    return "".join(ch for ch in str(close_source).lower() if ch.isalnum()) in _SHIFT_END_SOURCES
+
+
+def clockout_message(
+    close_reason: str | None,
+    close_source: str | None,
+    lang: str,
+) -> tuple[str, str]:
+    """Pick the wording for a session the Server closed: ``(message, title)``.
+
+    ``closeReason`` says *what* happened and ``closeSource`` says *who* did it.
+    The shift-end source wins over the generic automatic close, because
+    ``autoClockOut`` covers both an outage and the end of the work day.
+    """
+    normalized = "".join(ch for ch in str(close_reason or "").lower() if ch.isalnum())
+    if normalized == "projectswitch":
+        return (
+            t("notif_session_closed_project_switch", lang),
+            t("notif_session_closed_title", lang),
+        )
+    if normalized == "adminoverride":
+        return (
+            t("notif_session_closed_admin", lang),
+            t("notif_session_closed_title", lang),
+        )
+    if normalized == "missedclockout":
+        # The Server's day-final close, not a lost connection.
+        return (
+            t("notif_session_closed_missed", lang),
+            t("notif_session_closed_title", lang),
+        )
+    if _is_shift_end_source(close_source):
+        return (
+            t("notif_shift_end", lang),
+            t("notif_shift_end_title", lang),
+        )
+    if _is_auto_clockout(close_reason):
+        return (
+            t("notif_auto_clockout", lang),
+            t("notif_auto_clockout_title", lang),
+        )
+    return (
+        t("notif_remote_clockout", lang),
+        t("notif_remote_clockout_title", lang),
+    )
 
 
 def _worked_seconds_from_payload(source: Any) -> int | None:
@@ -407,6 +467,13 @@ class TrayApp:
         #: so a Server outage does not notify every retry.
         self._auto_clockout_failure_notified: set[str] = set()
         self._outside_shift_notified: bool = False
+        #: The shift window whose end we already announced (its ``end`` in ISO
+        #: form), so a 60 s poll does not repeat "your work time is over" all
+        #: evening — and a new window is announced again tomorrow.
+        self._shift_end_announced_for: str | None = None
+        #: When that announcement was made, to keep the generic "outside your
+        #: shift" toast from repeating the same news seconds later.
+        self._shift_end_announced_monotonic: float | None = None
         self._was_connected_to_server: bool = False
         self._connection_lost_notified: bool = False
         #: One-shot notice that recording stopped because the Server has been
@@ -925,7 +992,10 @@ class TrayApp:
             self._clockout_notifications_seen.add(attendance_id)
         if not had_active_session:
             return
-        message, title = self._clockout_notification(getattr(closed, "close_reason", None))
+        message, title = self._clockout_notification(
+            getattr(closed, "close_reason", None),
+            getattr(closed, "close_source", None),
+        )
         logger.info(
             "Hello reported the last closed remote session %s (reason=%s).",
             attendance_id,
@@ -1113,40 +1183,47 @@ class TrayApp:
         message, title = self._clockout_notification(close_reason)
         self._on_notification(message, title)
 
-    def _clockout_notification(self, close_reason: str | None) -> tuple[str, str]:
+    def _clockout_notification(
+        self,
+        close_reason: str | None,
+        close_source: str | None = None,
+    ) -> tuple[str, str]:
         """FR-17.5: an automatic close gets its own wording, not the mobile one.
 
         ``closeReason`` also says *who* ended the session (2026-12-02 contract),
         so a project switch and an admin override are no longer reported as a
-        mobile clock-out the employee never made.
+        mobile clock-out the employee never made. ``closeSource`` refines it
+        once more: ``autoClockOut`` from ``shift_end`` is the work day ending,
+        not a dropped connection.
         """
-        lang = self.config.language
-        normalized = "".join(ch for ch in str(close_reason or "").lower() if ch.isalnum())
-        if normalized == "projectswitch":
-            return (
-                t("notif_session_closed_project_switch", lang),
-                t("notif_session_closed_title", lang),
-            )
-        if normalized == "adminoverride":
-            return (
-                t("notif_session_closed_admin", lang),
-                t("notif_session_closed_title", lang),
-            )
-        if normalized == "missedclockout":
-            # The Server's day-final close, not a lost connection.
-            return (
-                t("notif_session_closed_missed", lang),
-                t("notif_session_closed_title", lang),
-            )
-        if _is_auto_clockout(close_reason):
-            return (
-                t("notif_auto_clockout", lang),
-                t("notif_auto_clockout_title", lang),
-            )
-        return (
-            t("notif_remote_clockout", lang),
-            t("notif_remote_clockout_title", lang),
-        )
+        source = close_source
+        if source is None and self._closed_at_shift_end(close_reason):
+            # The window the Desktop follows is the second witness.
+            source = "shift_end"
+        if _is_shift_end_source(source):
+            # Remembered so the generic "outside your shift" toast does not
+            # repeat the same news a moment later.
+            self._shift_end_announced_monotonic = time.monotonic()
+        return clockout_message(close_reason, source, self.config.language)
+
+    def _closed_at_shift_end(self, close_reason: str | None) -> bool:
+        """True when an automatic close landed on the end of the work window.
+
+        ``SessionClosed`` and the attendance reconciliation are two threads
+        racing for the same announcement; only one of them carries
+        ``closeSource``. The window the Desktop is already following is the
+        second witness, so the employee does not get the outage wording for a
+        normal 17:00 end depending on which thread spoke first.
+        """
+        if not _is_auto_clockout(close_reason):
+            return False
+        bounds = getattr(self, "_shift_window_bounds", None)
+        if not bounds or bounds[1] is None:
+            return False
+        try:
+            return abs((datetime.now(timezone.utc) - bounds[1]).total_seconds()) <= 600
+        except TypeError:  # naive Server timestamp: not comparable, stay silent
+            return False
 
     def _on_signalr_session_closed(self, closed: TrackerSessionClosed) -> None:
         """Say why recording stopped, the moment the Server says it (P2-1).
@@ -1182,7 +1259,7 @@ class TrayApp:
             logger.warning("Could not record the clock-out for session %s: %s", attendance_id, exc)
         if already_announced:
             return
-        message, title = self._clockout_notification(closed.close_reason)
+        message, title = self._clockout_notification(closed.close_reason, closed.close_source)
         self._on_notification(message, title)
 
     def _sync_remote_work_snapshot(
@@ -2029,6 +2106,10 @@ class TrayApp:
         to answer stale, or null).
         """
         shift_date = str(getattr(getattr(snapshot, "shift", None), "date", None) or "") or "null"
+        #: The window the Desktop is following right now, kept for the clock-out
+        #: wording: a close that lands on the window's end is a shift end even
+        #: when the Server's ``closeSource`` did not reach this code path.
+        self._shift_window_bounds = (start, end)
         key = (
             start.isoformat() if start else None,
             end.isoformat() if end else None,
@@ -2201,6 +2282,13 @@ class TrayApp:
         self.tracker.set_server_eligible(policy.capture_allowed)
         self.tracker.set_server_tracking_enabled(policy.tracking_enabled)
         self.tracker.set_server_app_tracking_enabled(policy.app_tracking_enabled)
+        self._notify_shift_end(
+            shift_end=end,
+            capture_allowed=policy.capture_allowed,
+            remote_session_active=remote_session_active,
+            attendance_active=bool(getattr(attendance_state, "attendance_active", False)),
+            overtime_active=bool(result.overtime_active),
+        )
         self._notify_offline_capture_stop(
             remote_session_active=remote_session_active,
             tracking_enabled=policy.tracking_enabled,
@@ -2244,7 +2332,12 @@ class TrayApp:
             )
             with self._server_state_lock:
                 self._missing_clockin_notified = missing_clockin
-                should_notify_outside = outside_shift and not self._outside_shift_notified
+                should_notify_outside = (
+                    outside_shift
+                    and not self._outside_shift_notified
+                    # "Work time is over" already said this, better.
+                    and not self._shift_end_just_announced()
+                )
                 self._outside_shift_notified = outside_shift
             if should_notify_outside:
                 self._on_notification(
@@ -2264,6 +2357,63 @@ class TrayApp:
                         t("notif_overtime_active", self.config.language, request_id=ot_id),
                         t("notif_overtime_active_title", self.config.language),
                     )
+
+    def _notify_shift_end(
+        self,
+        *,
+        shift_end: datetime | None,
+        capture_allowed: bool,
+        remote_session_active: bool,
+        attendance_active: bool,
+        overtime_active: bool = False,
+    ) -> None:
+        """Say once that the work day is over — and whether recording stopped.
+
+        The employee asked for this in as many words (2026-12-10): *"when the
+        work time ends, tell me the time is over — that it stopped recording"*.
+        Until now the end of the shift was silent unless the Server happened to
+        close the session, and when it did the wording blamed a lost connection
+        (``closeReason=autoClockOut``) even though ``closeSource`` said
+        ``shift_end``.
+
+        It speaks only when it has something true to say:
+
+        * inside a known shift window that has actually just ended — a Desktop
+          started at 21:00 must not announce a 17:00 shift end as news;
+        * while something is still open (capture, a hub session, an attendance),
+          so an employee who clocked out at noon hears nothing at 17:00;
+        * never during approved overtime, where the work day has not ended.
+        """
+        if shift_end is None or overtime_active:
+            return
+        now_utc = datetime.now(timezone.utc)
+        if now_utc < shift_end:
+            return
+        # One poll interval late is fine; ten minutes late is not news.
+        if now_utc - shift_end > timedelta(minutes=10):
+            return
+        if not (capture_allowed or remote_session_active or attendance_active):
+            return
+        key = shift_end.isoformat()
+        if key == getattr(self, "_shift_end_announced_for", None):
+            return
+        self._shift_end_announced_for = key
+        self._shift_end_announced_monotonic = time.monotonic()
+        lang = self.config.language
+        logger.info(
+            "Work time is over (%s local); recording %s.",
+            shift_end.astimezone().strftime("%H:%M"),
+            "still running" if capture_allowed else "stopped",
+        )
+        self._on_notification(
+            t("notif_shift_end_still_recording" if capture_allowed else "notif_shift_end", lang),
+            t("notif_shift_end_title", lang),
+        )
+
+    def _shift_end_just_announced(self, within_seconds: float = 300) -> bool:
+        """True when "your work time is over" was said moments ago."""
+        announced = getattr(self, "_shift_end_announced_monotonic", None)
+        return announced is not None and (time.monotonic() - announced) < within_seconds
 
     def _notify_offline_capture_stop(
         self,

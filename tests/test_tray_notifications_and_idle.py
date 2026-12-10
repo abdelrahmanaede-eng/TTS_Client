@@ -22,7 +22,7 @@ from time_tracker.system.tts_api import (
     parse_overtime_decision,
     parse_session,
 )
-from time_tracker.ui.tray import TrayApp
+from time_tracker.ui.tray import TrayApp, clockout_message
 
 
 def _iso_offset(seconds: int) -> str:
@@ -466,3 +466,197 @@ def test_replayed_overtime_decisions_are_announced_once_across_restarts(tmp_path
     restarted, _tracker2, restarted_notifications = _make_tray(tmp_path)
     restarted._announce_overtime_decisions((decision,))
     assert restarted_notifications == []
+
+
+# ---------------------------------------------------------------------------
+# End of the work day (2026-12-10: "tell me the time is over")
+# ---------------------------------------------------------------------------
+
+
+def _ended(seconds_ago: int = 30) -> datetime:
+    return datetime.now(timezone.utc) - timedelta(seconds=seconds_ago)
+
+
+def test_work_time_over_is_announced_once_when_recording_stopped(tmp_path: Path) -> None:
+    """The Server closed the session at 17:00; /state still says clocked in."""
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    kwargs = dict(
+        shift_end=_ended(),
+        capture_allowed=False,
+        remote_session_active=False,
+        attendance_active=True,
+    )
+
+    tray._notify_shift_end(**kwargs)
+    assert notifications == [(t("notif_shift_end", "en"), t("notif_shift_end_title", "en"))]
+
+    # The 60 s poll keeps seeing "past the end": one message, not one a minute.
+    tray._notify_shift_end(**kwargs)
+    assert len(notifications) == 1
+
+
+def test_work_time_over_says_recording_is_still_running(tmp_path: Path) -> None:
+    """An open session past the shift end is not "stopped" — say what is true."""
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._notify_shift_end(
+        shift_end=_ended(),
+        capture_allowed=True,
+        remote_session_active=True,
+        attendance_active=True,
+    )
+    assert notifications == [
+        (t("notif_shift_end_still_recording", "en"), t("notif_shift_end_title", "en"))
+    ]
+
+
+def test_work_time_over_is_silent_when_nothing_was_open(tmp_path: Path) -> None:
+    """Clocked out at noon: 17:00 has nothing to report."""
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._notify_shift_end(
+        shift_end=_ended(),
+        capture_allowed=False,
+        remote_session_active=False,
+        attendance_active=False,
+    )
+    assert notifications == []
+
+
+def test_work_time_over_is_silent_during_approved_overtime(tmp_path: Path) -> None:
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._notify_shift_end(
+        shift_end=_ended(),
+        capture_allowed=True,
+        remote_session_active=True,
+        attendance_active=True,
+        overtime_active=True,
+    )
+    assert notifications == []
+
+
+def test_work_time_over_ignores_a_window_that_ended_long_ago(tmp_path: Path) -> None:
+    """A Desktop started at 21:00 must not announce the 17:00 end as news."""
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._notify_shift_end(
+        shift_end=_ended(3 * 3600),
+        capture_allowed=False,
+        remote_session_active=False,
+        attendance_active=True,
+    )
+    assert notifications == []
+
+
+def test_work_time_over_waits_for_the_end(tmp_path: Path) -> None:
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._notify_shift_end(
+        shift_end=datetime.now(timezone.utc) + timedelta(minutes=5),
+        capture_allowed=True,
+        remote_session_active=True,
+        attendance_active=True,
+    )
+    assert notifications == []
+
+
+def test_work_time_over_speaks_arabic_when_that_is_the_language(tmp_path: Path) -> None:
+    tray, _tracker, notifications = _make_tray(tmp_path, lang="ar")
+    tray._notify_shift_end(
+        shift_end=_ended(),
+        capture_allowed=False,
+        remote_session_active=False,
+        attendance_active=True,
+    )
+    assert notifications == [(t("notif_shift_end", "ar"), t("notif_shift_end_title", "ar"))]
+    assert "انتهى وقت العمل" in notifications[0][1]
+
+
+def test_a_shift_end_close_does_not_blame_the_connection(tmp_path: Path) -> None:
+    """``autoClockOut`` + ``shift_end`` is the work day ending, not an outage.
+
+    On 2026-12-10 the Server closed session 161 with exactly that pair and the
+    employee was told the connection had been lost.
+    """
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._on_signalr_session_closed(
+        TrackerSessionClosed(
+            attendance_id="161",
+            close_reason="autoClockOut",
+            close_source="shift_end",
+        )
+    )
+    assert len(notifications) == 1
+    assert notifications[0] == (t("notif_shift_end", "en"), t("notif_shift_end_title", "en"))
+    assert "connection" not in notifications[0][0]
+
+
+def test_an_auto_close_without_a_shift_source_still_blames_the_connection() -> None:
+    """The outage wording survives: only ``closeSource`` distinguishes the two."""
+    assert clockout_message("autoClockOut", None, "en") == (
+        t("notif_auto_clockout", "en"),
+        t("notif_auto_clockout_title", "en"),
+    )
+    assert clockout_message("autoClockOut", "shift_end", "en") == (
+        t("notif_shift_end", "en"),
+        t("notif_shift_end_title", "en"),
+    )
+
+
+def test_a_close_at_the_end_of_the_window_is_read_as_a_shift_end(tmp_path: Path) -> None:
+    """The attendance reconciliation has no ``closeSource``: the window answers.
+
+    Both threads race for the same announcement, and only ``SessionClosed``
+    carries ``closeSource`` — so a 17:00 close must not say "connection lost"
+    just because the other thread spoke first.
+    """
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._shift_window_bounds = (_ended(9 * 3600), _ended(5))
+
+    message, title = tray._clockout_notification("autoClockOut")
+    assert (message, title) == (t("notif_shift_end", "en"), t("notif_shift_end_title", "en"))
+    assert tray._shift_end_just_announced()
+
+
+def test_an_auto_close_mid_shift_keeps_the_connection_wording(tmp_path: Path) -> None:
+    tray, _tracker, _notifications = _make_tray(tmp_path)
+    tray._shift_window_bounds = (
+        datetime.now(timezone.utc) - timedelta(hours=2),
+        datetime.now(timezone.utc) + timedelta(hours=4),
+    )
+
+    message, _title = tray._clockout_notification("autoClockOut")
+    assert message == t("notif_auto_clockout", "en")
+
+
+def test_clockout_wording_keeps_every_other_reason() -> None:
+    assert clockout_message("projectSwitch", "project_switch", "en")[0] == t(
+        "notif_session_closed_project_switch", "en"
+    )
+    assert clockout_message("adminOverride", None, "en")[0] == t(
+        "notif_session_closed_admin", "en"
+    )
+    assert clockout_message("missedClockOut", "day_final", "en")[0] == t(
+        "notif_session_closed_missed", "en"
+    )
+    assert clockout_message("employeeClockOut", "manual", "en")[0] == t(
+        "notif_remote_clockout", "en"
+    )
+
+
+def test_the_outside_shift_toast_does_not_repeat_the_work_time_over_message(
+    tmp_path: Path,
+) -> None:
+    """Two toasts in the same minute, saying the same thing, is noise."""
+    tray, _tracker, notifications = _make_tray(tmp_path)
+    tray._shift_end_announced_monotonic = time.monotonic()
+
+    result = MagicMock()
+    result.shift_active = False
+    result.attendance_active = False
+    result.overtime_active = False
+    result.eligible = False
+    result.reason = None
+    tray._notify_eligibility_transitions(
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        result=result,
+        attendance_state=None,
+    )
+    assert notifications == []
