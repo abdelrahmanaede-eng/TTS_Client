@@ -57,6 +57,19 @@ MAX_CONTEXT_CHARS = 80
 MAX_LABEL_CHARS = 24
 MAX_LABEL_WORDS = 3
 
+#: Longest *single-word* label kept whole. A name is not a sentence, and cutting
+#: it produces something nobody can read or search: a live run stored
+#: ``abdelrahmanaede-eng/HR-…`` for a GitHub repository page, because the 24-char
+#: product limit fell inside the slug. A name that does not fit in this ceiling is
+#: dropped instead of cut — the Segment then stays plain ``chrome.exe``, which is
+#: the truth, rather than a label nobody can resolve.
+MAX_SINGLE_TOKEN_CHARS = 40
+
+#: ``owner/repo`` — the shape GitHub (and most forges) put first in a page title:
+#: ``abdelrahmanaede-eng/HR-System: HR Management``. The rest of that title is a
+#: description, not part of the name.
+_SLUG_RE = re.compile(r"^[\w.\-]+/[\w.\-]+$")
+
 #: Separators sites use between the page and their own name: ``Title - YouTube``,
 #: ``Title | Jira``, ``Title — Stack Overflow``, ``Commits · owner/repo``.
 _LABEL_SEPARATOR_RE = re.compile(r"\s+[|·•]\s+|\s+[–—-]\s+")
@@ -248,16 +261,48 @@ def normalize_page_title(page_title: str) -> str:
 
 
 def _fit_words(text: str) -> str:
-    """Trim to :data:`MAX_LABEL_WORDS` / :data:`MAX_LABEL_CHARS`, at a word break."""
+    """Trim to :data:`MAX_LABEL_WORDS` / :data:`MAX_LABEL_CHARS`, at a word break.
+
+    A word is **never** cut. The old version truncated mid-word, so a long
+    ``owner/repo`` slug reached the Server as ``abdelrahmanaede-eng/HR-…``: not a
+    site, not a name, and impossible to search for. Either the whole label fits
+    or there is no label (:data:`MAX_SINGLE_TOKEN_CHARS` is the ceiling for a
+    one-word name).
+    """
+    words = text.split()
+    if not words:
+        return ""
+    head = words[0].rstrip(":")
+    if _SLUG_RE.match(head) or len(words) == 1:
+        # A one-word label is a name (``YouTube``, ``owner/repo``): keep it whole
+        # or drop it, never shorten it.
+        return head if len(head) <= MAX_SINGLE_TOKEN_CHARS else ""
     kept: list[str] = []
-    for word in text.split():
+    for word in words:
         if kept and (len(" ".join(kept + [word])) > MAX_LABEL_CHARS or len(kept) >= MAX_LABEL_WORDS):
             break
         kept.append(word)
-    out = " ".join(kept) or text
-    if len(out) > MAX_LABEL_CHARS:
-        out = out[: MAX_LABEL_CHARS - 1].rstrip() + "…"
-    return out
+    out = " ".join(kept)
+    # ``out`` can only exceed the limit when the first word alone does; that word
+    # is a name we could not fit, so the title contributes no label.
+    return out if len(out) <= MAX_LABEL_CHARS else ""
+
+
+def _tail_is_name(tail: str) -> bool:
+    """True when a trailing title segment reads like a site name.
+
+    ``YouTube``, ``Stack Overflow``, ``owner/repo`` are names; ``on and on and
+    on``, ``404 Not Found`` and ``Why the build broke?`` are not.
+    """
+    if not (2 <= len(tail) <= MAX_SINGLE_TOKEN_CHARS):
+        return False
+    if not any(ch.isalpha() for ch in tail):
+        return False
+    if tail.endswith((".", "?", "!", "…")):
+        return False
+    if len(tail.split()) == 1:
+        return True
+    return len(tail.split()) <= MAX_LABEL_WORDS and len(tail) <= MAX_LABEL_CHARS
 
 
 def site_label(page_title: str) -> str:
@@ -280,12 +325,7 @@ def site_label(page_title: str) -> str:
     parts = [p.strip() for p in _LABEL_SEPARATOR_RE.split(text) if p.strip()]
     if len(parts) > 1:
         tail = parts[-1]
-        if (
-            2 <= len(tail) <= MAX_LABEL_CHARS
-            and len(tail.split()) <= MAX_LABEL_WORDS
-            and any(ch.isalpha() for ch in tail)
-            and not tail.endswith((".", "?", "!", "…"))
-        ):
+        if _tail_is_name(tail):
             return tail
         if any(ch.isalpha() for ch in parts[0]):
             return _fit_words(parts[0])

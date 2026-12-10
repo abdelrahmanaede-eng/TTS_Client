@@ -119,10 +119,14 @@ existing DTO:
   browser tab (`YouTube`, `Jira`, `Stack Overflow` — the name the site appends to
   its own page title), and empty for every other application. A native
   application's window title is never sent.
-- `context` is a **label, not a page title**: the Desktop caps it at 24
-  characters / 3 words, strips browser suffixes (` - Google Chrome`) and unread
-  counters (`(3) Inbox`), and never sends the rest of the title. The 80-character
-  column is a Server-side ceiling, not the expected size.
+- `context` is a **label, not a page title**: the Desktop caps a multi-word label
+  at 24 characters / 3 words, strips browser suffixes (` - Google Chrome`) and
+  unread counters (`(3) Inbox`), and never sends the rest of the title. A
+  one-word *name* — `YouTube`, or a forge slug such as
+  `abdelrahmanaede-eng/HR-System` — is kept whole up to 40 characters. A word is
+  never cut: a name that does not fit is **omitted**, so the Segment stays plain
+  `chrome.exe` instead of carrying half a word. The 80-character column is a
+  Server-side ceiling, not the expected size.
 
 ---
 
@@ -215,8 +219,8 @@ The Desktop's public promise, unchanged:
 - no keystrokes, no clipboard, no screenshots, no file names;
 - no URLs, no page bodies, no email subjects;
 - no window titles for native applications;
-- `context` only for browsers (site label, ≤ 24 chars) and for detected
-  meetings (provider name);
+- `context` only for browsers (site label, ≤ 24 chars for a multi-word label,
+  ≤ 40 for a one-word name) and for detected meetings (provider name);
 - no context at all when the employee turns off **Show browser tab** in
   Settings, or when `appTracking` is `false` on the Server.
 

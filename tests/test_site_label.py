@@ -9,14 +9,20 @@ So ``context_label`` keeps the *site*: the trailing segment most sites append to
 their own title. When that segment is not name-shaped (``Commits · owner/repo``)
 the leading one is used, and a title with no separator is trimmed at a word
 break. The Server's 80-character column limit is untouched; the product limit is
-:data:`MAX_LABEL_CHARS`.
+:data:`MAX_LABEL_CHARS` for a multi-word label and
+:data:`MAX_SINGLE_TOKEN_CHARS` for a one-word name.
 """
 
 from __future__ import annotations
 
 import pytest
 
-from time_tracker.core.meeting_detect import MAX_LABEL_CHARS, context_label, site_label
+from time_tracker.core.meeting_detect import (
+    MAX_LABEL_CHARS,
+    MAX_SINGLE_TOKEN_CHARS,
+    context_label,
+    site_label,
+)
 
 
 @pytest.mark.parametrize(
@@ -35,6 +41,42 @@ from time_tracker.core.meeting_detect import MAX_LABEL_CHARS, context_label, sit
 )
 def test_the_label_is_the_site_not_the_page(title: str, label: str) -> None:
     assert site_label(title) == label
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        # The shape GitHub puts in the tab: ``owner/repo: description``.
+        "abdelrahmanaede-eng/HR-System: HR Management System",
+        "abdelrahmanaede-eng/HR-System",
+        "Commits · abdelrahmanaede-eng/HR-System",
+        "Pull requests · abdelrahmanaede-eng/HR-System",
+        "GitHub - abdelrahmanaede-eng/HR-System",
+    ],
+)
+def test_a_repository_name_is_never_cut_in_the_middle(title: str) -> None:
+    """A live run stored ``abdelrahmanaede-eng/HR-…`` — a name nobody can read.
+
+    The 24-character product limit fell inside the slug, so the Server received a
+    truncated word: not a site, not a name, and impossible to search for. A
+    one-word label is now kept whole up to :data:`MAX_SINGLE_TOKEN_CHARS`.
+    """
+    label = site_label(title)
+    assert label == "abdelrahmanaede-eng/HR-System"
+    assert "…" not in label
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "averylongorganizationname/HR-System-Extra-Long",  # slug over the ceiling
+        "internationalizationconfiguration another word",  # first word too long
+        "x" * (MAX_SINGLE_TOKEN_CHARS + 1),
+    ],
+)
+def test_a_name_that_does_not_fit_is_dropped_not_shortened(title: str) -> None:
+    """No label beats a label that is half a word."""
+    assert site_label(title) == ""
 
 
 def test_label_is_short() -> None:
