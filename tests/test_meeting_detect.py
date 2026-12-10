@@ -395,14 +395,15 @@ def test_no_meeting_is_recorded_without_an_authorised_session(tmp_path) -> None:
 def test_browser_events_carry_the_tab_label(tmp_path) -> None:
     clock = Clock()
     clock.app = "chrome.exe"
-    clock.title = "Quarterly report - Google Chrome"
+    clock.title = "Quarterly report - Google Docs - Google Chrome"
     tracker, db = _tracker(tmp_path, clock)
 
     _run(tracker, clock, 20)
 
     rows = db.get_input_events_with_context(0, 2_000_000_000)
     assert rows, "expected recorded activity"
-    assert all(row[5] == "Quarterly report" for row in rows)
+    # 2026-12-10 D8: the recognised site is stored, never the page text.
+    assert all(row[5] == "Google Docs" for row in rows)
 
     # The tray summary names the tab, not only the executable.
     tracker._today_app_usage = [
@@ -412,10 +413,10 @@ def test_browser_events_carry_the_tab_label(tmp_path) -> None:
             active_hours=0.17,
             formatted="10m",
             percentage=100.0,
-            context="Quarterly report",
+            context="Google Docs",
         )
     ]
-    assert tracker.top_app_formatted == "chrome.exe · Quarterly report (10m)"
+    assert tracker.top_app_formatted == "chrome.exe · Google Docs (10m)"
 
 
 def test_tab_context_can_be_switched_off(tmp_path) -> None:

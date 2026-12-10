@@ -305,32 +305,43 @@ def _tail_is_name(tail: str) -> bool:
     return len(tail.split()) <= MAX_LABEL_WORDS and len(tail) <= MAX_LABEL_CHARS
 
 
+#: Sites whose name may be stored as the context (2026-12-10 readiness decisions
+#: D1 / D8). A label is sent only when one whole part of the page title is one of
+#: these names; page text itself (a document name, a repository, a video title)
+#: is never sent. Keep every name within :data:`MAX_LABEL_CHARS`.
+KNOWN_SITES: tuple[str, ...] = (
+    "YouTube", "Gmail", "Google", "Google Search", "Google Docs", "Google Sheets", "Google Slides",
+    "Google Drive", "Google Calendar", "Google Forms", "Google Maps", "Google Translate", "Google Meet",
+    "Outlook", "Microsoft Teams", "OneDrive", "SharePoint", "Microsoft 365", "Office 365",
+    "Word", "Excel", "PowerPoint", "Jira", "Confluence", "Trello", "Asana", "Notion", "Slack",
+    "WhatsApp", "WhatsApp Web", "Telegram", "Telegram Web", "Facebook", "Instagram", "LinkedIn",
+    "Reddit", "Stack Overflow", "GitHub", "GitLab", "Bitbucket", "Azure DevOps", "Postman",
+    "ChatGPT", "Claude", "Gemini", "Copilot", "Figma", "Canva", "Miro", "Zoom", "Wikipedia",
+    "Amazon", "Netflix", "Spotify", "Bussma",
+)
+
+_KNOWN_SITE_BY_KEY = {name.casefold(): name for name in KNOWN_SITES}
+
+
 def site_label(page_title: str) -> str:
-    """Return the short site name of a page title, not the page title itself.
+    """Return the recognised site name in a page title, never the page text.
 
-    The dashboard shows ``chrome.exe · YouTube``, never ``How to fix X - YouTube``:
-    a label has to be recognisable at a glance, stable across the tabs of one
-    site, and short enough to sit in a table cell.
+    The dashboard shows ``chrome.exe · YouTube``, never ``How to fix X - YouTube``
+    or ``Q3 salaries.xlsx``. A label is one whole part of the title (split at the
+    usual separators) that matches :data:`KNOWN_SITES`, looked up from the end
+    because most sites put their own name last. The list's spelling is returned.
 
-    Most sites put their own name last (``YouTube``, ``Gmail``, ``Stack Overflow``,
-    ``Jira``), so the trailing segment after a separator wins when it looks like a
-    name. When it does not (``Commits · owner/repo``), the leading segment is used
-    instead, and a title with no separator at all is trimmed at a word break.
-
-    ``""`` when the title carries nothing usable.
+    ``""`` when no part is a recognised site (D1 / D8: page text is never sent).
     """
     text = _page_text(page_title)
     if not text:
         return ""
     parts = [p.strip() for p in _LABEL_SEPARATOR_RE.split(text) if p.strip()]
-    if len(parts) > 1:
-        tail = parts[-1]
-        if _tail_is_name(tail):
-            return tail
-        if any(ch.isalpha() for ch in parts[0]):
-            return _fit_words(parts[0])
-    label = _fit_words(text)
-    return label if any(ch.isalpha() for ch in label) else ""
+    for part in reversed(parts):
+        name = _KNOWN_SITE_BY_KEY.get(part.casefold())
+        if name is not None:
+            return name
+    return ""
 
 
 def detect_meeting(app_name: str, window_title: str) -> MeetingSignal | None:

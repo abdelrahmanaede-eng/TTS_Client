@@ -1,16 +1,13 @@
-"""Regression tests — the stored context is a site label, not a page title.
+"""Regression tests — the stored context is a recognised site name, never page text.
 
-The dashboard shows ``chrome.exe · YouTube``. What it must never show is the
-whole page title: ``chrome.exe · How to fix the build in 5 minutes - YouTube``
-is unreadable in a table cell, and it also splits one site into dozens of
-Segments a day (every video, every email would be its own row).
+The dashboard shows ``chrome.exe · YouTube``. It must never show page text:
+``chrome.exe · Q3 salaries.xlsx`` reveals what the employee was reading, and the
+privacy notice promises no window titles are sent.
 
-So ``context_label`` keeps the *site*: the trailing segment most sites append to
-their own title. When that segment is not name-shaped (``Commits · owner/repo``)
-the leading one is used, and a title with no separator is trimmed at a word
-break. The Server's 80-character column limit is untouched; the product limit is
-:data:`MAX_LABEL_CHARS` for a multi-word label and
-:data:`MAX_SINGLE_TOKEN_CHARS` for a one-word name.
+2026-12-10 readiness decision D1 / D8: the label is a name from
+:data:`KNOWN_SITES` (or a meeting provider) found as one whole part of the
+title. Anything else, including the start of the page title, a repository
+name or a title with no separator, gives no label at all.
 """
 
 from __future__ import annotations
@@ -18,8 +15,8 @@ from __future__ import annotations
 import pytest
 
 from time_tracker.core.meeting_detect import (
+    KNOWN_SITES,
     MAX_LABEL_CHARS,
-    MAX_SINGLE_TOKEN_CHARS,
     context_label,
     site_label,
 )
@@ -33,55 +30,38 @@ from time_tracker.core.meeting_detect import (
         ("PROJ-123 Fix login - Jira", "Jira"),
         ("python - How to sort a dict - Stack Overflow", "Stack Overflow"),
         ("Quarterly numbers - Google Docs", "Google Docs"),
+        ("Q3 salaries.xlsx - Google Sheets", "Google Sheets"),
         ("BUSSMA_TTS — Time Tracking System | Bussma", "Bussma"),
-        ("Commits · HR_Project_Ai", "HR_Project_Ai"),
+        ("GitHub - abdelrahmanaede-eng/HR-System", "GitHub"),
         ("WhatsApp Web", "WhatsApp Web"),
-        ("إذاعة القران الكريم من القاهرة مباشر", "إذاعة القران الكريم"),
+        ("inbox - gmail", "Gmail"),  # the list's spelling is sent, not the title's
     ],
 )
-def test_the_label_is_the_site_not_the_page(title: str, label: str) -> None:
+def test_the_label_is_a_recognised_site(title: str, label: str) -> None:
     assert site_label(title) == label
 
 
 @pytest.mark.parametrize(
     "title",
     [
-        # The shape GitHub puts in the tab: ``owner/repo: description``.
+        # Page text with no recognised site: nothing is sent.
+        "Q3 salaries.xlsx",
+        "Q3 salaries - Budget",
+        "Commits · HR_Project_Ai",
         "abdelrahmanaede-eng/HR-System: HR Management System",
-        "abdelrahmanaede-eng/HR-System",
-        "Commits · abdelrahmanaede-eng/HR-System",
         "Pull requests · abdelrahmanaede-eng/HR-System",
-        "GitHub - abdelrahmanaede-eng/HR-System",
+        "إذاعة القران الكريم من القاهرة مباشر",
+        "A very long page title that goes on and on and on and on",
+        # A known name inside a part is not a whole part.
+        "My YouTube notes",
     ],
 )
-def test_a_repository_name_is_never_cut_in_the_middle(title: str) -> None:
-    """A live run stored ``abdelrahmanaede-eng/HR-…`` — a name nobody can read.
-
-    The 24-character product limit fell inside the slug, so the Server received a
-    truncated word: not a site, not a name, and impossible to search for. A
-    one-word label is now kept whole up to :data:`MAX_SINGLE_TOKEN_CHARS`.
-    """
-    label = site_label(title)
-    assert label == "abdelrahmanaede-eng/HR-System"
-    assert "…" not in label
-
-
-@pytest.mark.parametrize(
-    "title",
-    [
-        "averylongorganizationname/HR-System-Extra-Long",  # slug over the ceiling
-        "internationalizationconfiguration another word",  # first word too long
-        "x" * (MAX_SINGLE_TOKEN_CHARS + 1),
-    ],
-)
-def test_a_name_that_does_not_fit_is_dropped_not_shortened(title: str) -> None:
-    """No label beats a label that is half a word."""
+def test_page_text_is_never_a_label(title: str) -> None:
     assert site_label(title) == ""
 
 
-def test_label_is_short() -> None:
-    label = site_label("A very long page title that goes on and on and on and on")
-    assert len(label) <= MAX_LABEL_CHARS
+def test_every_known_site_fits_the_label_limit() -> None:
+    assert all(len(name) <= MAX_LABEL_CHARS for name in KNOWN_SITES)
 
 
 def test_a_title_with_nothing_usable_is_empty() -> None:
@@ -104,12 +84,7 @@ def test_a_title_with_nothing_usable_is_empty() -> None:
     ],
 )
 def test_an_error_page_is_not_a_site(title: str) -> None:
-    """A dead page is not a destination — it must contribute no label.
-
-    A live run stored ``ERR_NGROK_6024`` as the site name, so the dashboard
-    showed ``chrome.exe · ERR_NGROK_6024``: a row that means nothing to the
-    reader and one extra Segment for the same browsing stretch.
-    """
+    """A dead page is not a destination — it must contribute no label."""
     assert site_label(title) == ""
 
 
@@ -121,6 +96,7 @@ def test_a_real_site_behind_an_error_word_survives() -> None:
 
 def test_context_label_uses_the_site_label_for_browsers() -> None:
     assert context_label("chrome.exe", "Some video - YouTube - Google Chrome") == "YouTube"
+    assert context_label("chrome.exe", "Q3 salaries.xlsx - Google Chrome") == ""
 
 
 def test_context_label_still_hides_native_titles() -> None:

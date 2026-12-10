@@ -310,11 +310,13 @@ def main() -> None:
 
         # Check First-Run Privacy Consent. An autostart launch never shows a
         # dialog: without recorded consent the hidden watcher simply does not run.
-        if not db.get_setting("privacy_consent_accepted"):
+        from time_tracker.core.consent import PRIVACY_CONSENT_VERSION, consent_is_current
+
+        if not consent_is_current(db.get_setting("privacy_consent_accepted")):
             if autostart_launch:
                 logging.info("Autostart launch without recorded privacy consent; exiting quietly.")
                 sys.exit(0)
-            logging.info("First run detected: prompting user for privacy & activity consent.")
+            logging.info("Privacy notice not accepted in its current version: prompting user.")
             from time_tracker.ui.dialogs import show_consent_dialog_async, stop_ui
             consent_granted = [False]
             consent_event = threading.Event()
@@ -346,7 +348,7 @@ def main() -> None:
                 stop_ui()
                 sys.exit(0)
 
-            db.set_setting("privacy_consent_accepted", "1")
+            db.set_setting("privacy_consent_accepted", PRIVACY_CONSENT_VERSION)
             logging.info("Privacy consent accepted and recorded.")
 
         auth_session = _authenticate_tracker_at_startup(

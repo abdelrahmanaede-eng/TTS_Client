@@ -49,6 +49,8 @@ logger = logging.getLogger(__name__)
 # Named constants (QUAL-06) instead of inline magic numbers.
 PAUSE_UNTIL_RESUMED_SECONDS = 86400 * 30  # ~30 days, effectively "until resumed"
 SLEEP_WAKE_THRESHOLD_SECONDS = 300.0
+#: A backward clock step larger than this is logged (G-12).
+CLOCK_BACK_LOG_SECONDS = 2.0
 WORKSTATION_LOCK_IDLE_FLOOR_SECONDS = 1800.0
 ACTIVE_CHECK_TIMEOUT_SECONDS = 60
 
@@ -1278,6 +1280,11 @@ class ActivityTracker:
             # Foreground window may have changed while asleep; invalidate the HWND cache.
             reset_active_app_cache()
 
+        if wall_elapsed < -CLOCK_BACK_LOG_SECONDS:
+            # G-12: events keep their order (see _event_timestamp); say why the
+            # next ones are stamped ahead of the PC clock.
+            logger.warning("PC clock moved back %.1f s; events continue after the last one.", -wall_elapsed)
+
         self._prev_tick_wall_clock = now_time_wall
 
         # 2. Day Change
@@ -1433,12 +1440,16 @@ class ActivityTracker:
         ``now - idle`` recovers the real input moment; the result is kept
         strictly increasing so two events never collide on the timestamp
         primary key.
+
+        G-12 (2026-12-10): it is **not** capped at ``now``. After the PC clock is
+        moved back, the new clock times fall on seconds that already hold an
+        event, and the upsert would overwrite that earlier event. Events instead
+        continue right after the last stored one, on the timeline the Server
+        has already received, until the clock catches up.
         """
         candidate = now_ts - max(0, int(self._idle_seconds))
         if self._last_event_ts and candidate <= self._last_event_ts:
             candidate = self._last_event_ts + 1
-        if candidate > now_ts:
-            candidate = now_ts
         self._last_event_ts = candidate
         return candidate
 

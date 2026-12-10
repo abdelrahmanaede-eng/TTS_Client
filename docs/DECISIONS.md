@@ -3355,3 +3355,56 @@ Three separate disagreements, all visible in one screenshot:
 `tests/test_tts_api.py` (+1: `test_timeline_segment_carries_the_context_label`),
 `tests/test_timeline_window.py` (+4, class `TestSegmentDrivenKpis`),
 `tests/test_session_block_apps.py` (overlap assertion follows `blockSpan`).
+
+## 74. Only a recognised site name, a re-accepted notice, and no event lost to a clock change (2026-12-10)
+
+### Report
+
+The TTS readiness review of 2026-12-10 (server repo
+`docs/module-readiness/tracker/tts/2026-12-10/`, findings G-01 and G-12) found:
+
+- `site_label` fell back to the start of the page title when the trailing part
+  was not a site name, so `Q3 salaries.xlsx`, a repository name or an Arabic
+  page title reached the Server as the "site" (G-01).
+- The privacy notice said no window titles are observed, while the app sends
+  a site label, and an employee who had accepted it was never asked again.
+- After the PC clock was moved back, the next input event was capped at the
+  new clock time, fell on a second that already held an event, and the
+  `ON CONFLICT` upsert overwrote that earlier event (G-12).
+
+### Decision
+
+- **D1 / D8 (product owner, 2026-12-10): a known-site list.** `site_label`
+  returns a name only when one whole part of the title (split at the usual
+  separators) is in `KNOWN_SITES` (YouTube, Gmail, Google Docs/Sheets, Jira,
+  GitHub, Stack Overflow, WhatsApp Web, Bussma, …), spelled as in the list.
+  Anything else gives no label: the dashboard shows the program name only.
+  Meeting providers are unchanged.
+- **Versioned notice.** `time_tracker/core/consent.py` holds
+  `PRIVACY_CONSENT_VERSION = "2"`. The stored `privacy_consent_accepted` must
+  equal it; an older value shows the notice again before tracking (an
+  autostart launch still exits quietly until the employee opens the app). The
+  new text (en/ar) names site labels, says page titles are never sent, and
+  says the Server deletes site names after 90 days.
+- **Strictly increasing events.** `_event_timestamp` is no longer capped at
+  `now`. After a backward step, events continue right after the last stored
+  one, on the timeline the Server has already received, until the PC clock
+  catches up. A step back of more than 2 s is logged.
+
+### Consequences
+
+- Sites outside the list lose their label (decided). Add a name to
+  `KNOWN_SITES` to show it; keep it within `MAX_LABEL_CHARS`.
+- Every employee sees the notice once more after this update.
+- After a clock step back, events are stamped ahead of the PC clock by up to
+  the size of the step. If the clock was set back by mistake, these stamps
+  match real time. If a fast clock was corrected, the earlier events were
+  already ahead of the Server; it refuses events more than 5 minutes ahead of
+  its own clock, so such events stay local only.
+
+### Tests
+
+`tests/test_site_label.py` (rewritten for D8), `tests/test_privacy_consent_version.py`
+(new, 8), `tests/test_clock_backward.py` (new, 1; fails on the old code);
+`test_bidi_window_titles.py` and `test_meeting_detect.py` updated to recognised
+sites.

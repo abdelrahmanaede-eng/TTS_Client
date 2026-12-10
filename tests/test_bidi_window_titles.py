@@ -27,14 +27,15 @@ def test_browser_suffix_is_removed_through_a_bidi_wrapper() -> None:
 
 
 def test_unread_counter_is_removed_through_a_bidi_wrapper() -> None:
-    title = "\u202b(31) بث مباشر - Radio Quran\u202c"
-    assert context_label("chrome.exe", title) == "Radio Quran"
+    # 2026-12-10 D8: only a recognised site is a label, so the site here is YouTube.
+    title = "\u202b(31) بث مباشر - YouTube\u202c"
+    assert context_label("chrome.exe", title) == "YouTube"
 
 
 def test_label_carries_no_invisible_controls() -> None:
-    title = "\u202aCommits · HR_Project_Ai - Google Chrome\u202c"
+    title = "\u202aCommits · HR_Project_Ai | GitHub - Google Chrome\u202c"
     label = context_label("chrome.exe", title)
-    assert label == "HR_Project_Ai"
+    assert label == "GitHub"
     assert not any(0x200B <= ord(ch) <= 0x200F or 0x202A <= ord(ch) <= 0x202E for ch in label)
 
 
