@@ -65,6 +65,67 @@ RETRY_BASE_SECONDS = 3.0
 #: hang rather than an error the retry loop could see.
 UPLOAD_TIMEOUT_SECONDS = 600.0
 
+#: Everything that ends up inside the installer. The upload ships whatever
+#: ``dist/TimeTracker_Setup.exe`` happens to be on disk, so if one of these is
+#: newer than that file the build is stale.
+BUILD_INPUT_PATTERNS = (
+    "time_tracker/**/*.py",
+    "assets/**/*",
+    "TimeTracker.spec",
+    "installer.iss",
+    "requirements.txt",
+)
+
+
+def newest_build_input(root: Path) -> tuple[float, Path | None]:
+    """Return ``(mtime, path)`` of the most recently changed build input."""
+    newest_ts = 0.0
+    newest_path: Path | None = None
+    for pattern in BUILD_INPUT_PATTERNS:
+        for path in root.glob(pattern):
+            if not path.is_file():
+                continue
+            try:
+                ts = path.stat().st_mtime
+            except OSError:
+                continue
+            if ts > newest_ts:
+                newest_ts, newest_path = ts, path
+    return newest_ts, newest_path
+
+
+def stale_installer_reason(installer: Path, root: Path) -> str:
+    """Explain why ``installer`` cannot be published, or ``""`` when it can.
+
+    Publishing a stale installer is silent and expensive: ``version.json``
+    advertises the new version while the Setup.exe inside still contains the old
+    one, so every client installs it, reads the old ``APP_VERSION``, and updates
+    again on the next check — a loop that looks like a broken updater and is
+    fixed only by rebuilding.
+
+    The mtime comparison is deliberately conservative: a source file touched
+    after the build refuses the upload, and the fix is always the same command.
+    """
+    try:
+        built_at = installer.stat().st_mtime
+    except OSError as exc:
+        return f"cannot read {installer}: {exc}"
+
+    newest_ts, newest_path = newest_build_input(root)
+    if newest_path is None or built_at >= newest_ts:
+        return ""
+
+    built = time.strftime("%Y-%m-%d %H:%M", time.localtime(built_at))
+    changed = time.strftime("%Y-%m-%d %H:%M", time.localtime(newest_ts))
+    return (
+        f"{installer.name} was built at {built}, but {newest_path.relative_to(root)} "
+        f"changed at {changed}.\n"
+        f"        The installer does not contain that change. Publishing it would make "
+        f"version.json advertise {APP_VERSION}\n"
+        f"        while every client installs the old build and updates again in a loop.\n"
+        f"        Run: build_installer.bat"
+    )
+
 
 def sha256_file(path: Path) -> str:
     """Compute hex SHA-256 digest of a file."""
@@ -268,6 +329,11 @@ def main() -> None:
     parser.add_argument("--notes", type=str, default="", help="Release notes")
     parser.add_argument("--token", type=str, default="", help="GitHub Personal Access Token")
     parser.add_argument("--repo", type=str, default="", help="GitHub target repository")
+    parser.add_argument(
+        "--allow-stale",
+        action="store_true",
+        help="Publish even when dist/TimeTracker_Setup.exe is older than the sources",
+    )
     args = parser.parse_args()
 
     token = (args.token or os.environ.get("GITHUB_TOKEN") or "").strip()
@@ -290,6 +356,17 @@ def main() -> None:
         print(f"[ERROR] Installer not found: {installer_path}")
         print("Please run build_installer.bat first to compile TimeTracker_Setup.exe!")
         sys.exit(1)
+
+    stale = stale_installer_reason(installer_path, PROJECT_DIR)
+    if stale and not args.allow_stale:
+        print("\n[ERROR] Refusing to publish a stale installer.")
+        print(f"        {stale}")
+        print("        If the build really is current (a rebuild produced identical")
+        print("        bytes, or the file was copied in), rerun with --allow-stale.")
+        sys.exit(1)
+    if stale:
+        print("\n[WARN] --allow-stale: publishing an installer older than the sources.")
+        print(f"       {stale.splitlines()[0]}")
 
     print("========================================================")
     print("      TimeTracker - GitHub Automatic Release Uploader   ")
