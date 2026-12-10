@@ -3279,4 +3279,79 @@ Two separate silences, both visible in the 2026-12-10 log:
 `test_the_outside_shift_toast_does_not_repeat_the_work_time_over_message`.
 Full suite: **1119 passed**.
 
+## 73. The dashboard stops contradicting itself: cards, direction, and the tab behind the browser (2026-12-10)
 
+### Report
+
+> «دلوقتي في الداشبورد … الـ work time مكتوب ساعتين وربع تمام … الميتينج صفر …
+> والبريك والايدل صفر. إزاي أصلاً وفيه idle؟ … في الـ 14 day activity trend لما
+> بخليه بالإنجليزي، اليوم بيبدأ من اليمين، المفروض يبقى على الشمال … وفي التايملاين
+> كروم مش مكتوب أنهو تاب جوا كروم.»
+
+Three separate disagreements, all visible in one screenshot:
+
+1. **The cards and the timeline read two different sources.** The four KPI cards
+   printed the Server's *day totals* (`meeting_formatted` / `break_formatted`)
+   while the timeline under them was drawn from the Server's *segments*. A day
+   whose meetings only existed as segments read `Meetings 0h 00m` above a track
+   full of meeting blocks, and a day with a visible 10-minute idle gap read
+   `Break / Idle 0h 00m` — the break total is explicit break sessions only, and
+   idle gaps are never part of it.
+2. **The trend strip ignored the language.** `.history-bars` was hard-coded
+   `direction: ltr`, so the strip read left→right in both languages, and the
+   newest day (today) sat on the right even in English.
+3. **The browser block named the executable only.** `chrome.exe` for 18 minutes
+   said nothing about the tab, and the same meetings were painted twice (row 1
+   and a second "Meetings (from TTS Server)" row that filtered the very same
+   `status_blocks`).
+
+### Decision
+
+1. **One source for the number and the picture.** `segmentTotals()` sums the
+   `duration_sec` of the day's `status_blocks`, and `applySegmentKpis()` writes
+   `Meetings` (type `meeting`) and `Break / Idle` (types `inactive`/`idle` +
+   `break`) from it. The Server's own totals stay the fallback for a day with no
+   segments, and for a day whose segments contain no meeting at all — a meeting
+   held outside the tracked window must not vanish from the card. The sub-line
+   says which source was used. `applySegmentKpis()` runs in `renderSelectedDay()`
+   and again after `/api/official` merges a richer set of segments.
+2. **The strip starts at today, on the side the language starts from.** The DOM
+   is emitted newest-first (`windowDates.slice().reverse()`) and the container's
+   `dir` follows `LANG`, so English puts today on the left and Arabic on the
+   right. Arabic looks exactly as it did; English is mirrored. The hard-coded
+   `direction: ltr` is gone, and `revealActiveDayColumn()` negates its scroll
+   target in an RTL strip (the browser counts `scrollLeft` from 0 down to
+   `-max` there).
+3. **A block names what was on screen.** `TimelineSegment` gained an optional
+   `context` (`context` / `Context` / `contextLabel` on the wire, `None` when the
+   Server does not echo it) which `_build_blocks_from_timeline()` copies into
+   both `status_blocks` and `app_blocks`. Blocks read `chrome.exe · YouTube`,
+   and a block's tooltip lists every app inside it with its tab. `fitBlockLabel()`
+   measures instead of guessing (`scrollWidth` vs `clientWidth`) and drops the
+   detail rather than cutting a name in the middle.
+4. **The duplicate meetings row is gone.** It filtered `status_blocks` for
+   `type === 'meeting'` — the same blocks row 1 already drew. Meeting blocks now
+   name their provider inline (`Meeting · Google Meet`) and in the tooltip.
+5. **Both block lists carry real timestamps** (`start_ts` / `end_ts`) so the
+   "apps in this block" overlap is computed in seconds; `blockSpan()` falls back
+   to percentage space for a payload that only has `start_pct`/`width_pct`, and
+   never compares the two spaces.
+
+### Consequences
+
+- The four cards can no longer contradict the tracks printed under them.
+- Reading the day in English and in Arabic now matches the reading direction of
+  each language, with the same data.
+- A browser block answers "what was open in Chrome at 14:10" without a second
+  request, and when the Server has no `context` the tooltip says so explicitly
+  instead of leaving a bare executable name.
+- Nothing new is required from the Server: `context` is already sent on every
+  Segment; the timeline read echoing it is optional (`SERVER_TEAM_MESSAGE_TIMELINE_CONTEXT.md`).
+
+### Tests
+
+`tests/test_visualizer.py` (+2: `test_context_label_travels_with_the_block`,
+`test_blocks_keep_real_timestamps_for_overlap_maths`),
+`tests/test_tts_api.py` (+1: `test_timeline_segment_carries_the_context_label`),
+`tests/test_timeline_window.py` (+4, class `TestSegmentDrivenKpis`),
+`tests/test_session_block_apps.py` (overlap assertion follows `blockSpan`).

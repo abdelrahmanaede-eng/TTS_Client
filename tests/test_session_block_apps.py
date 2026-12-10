@@ -26,7 +26,12 @@ def _render_sessions_body() -> str:
 def test_the_breakdown_reads_the_servers_app_blocks() -> None:
     body = _render_sessions_body()
     assert "CURRENT_DATA.app_blocks" in body
-    assert "Math.min(e, be) - Math.max(s, bs)" in body, "expected an interval overlap"
+    # The overlap is still an interval overlap; the spans now come from
+    # blockSpan() so a payload that only carries percentages is compared in
+    # percentage space instead of being silently skipped.
+    assert "Math.min(span.e, target.e) - Math.max(span.s, target.s)" in body, (
+        "expected an interval overlap"
+    )
 
 
 def test_the_source_app_is_not_repeated() -> None:

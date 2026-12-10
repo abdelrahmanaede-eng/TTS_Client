@@ -364,10 +364,12 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .legend i { width: 8px; height: 8px; border-radius: 2px; display: inline-block; margin-inline-end: 4px; }
 
   /* ---------------- Trend strip ---------------- */
+  /* No `direction` here: the strip follows the page (LTR in English, RTL in
+     Arabic) so the first day of the window always sits on the side the reader
+     starts from. renderHistory() pins it explicitly per language. */
   .history-bars {
     display: flex; align-items: stretch; gap: 6px;
     height: 142px;
-    direction: ltr;
     overflow-x: auto;
   }
   .history-col {
@@ -956,12 +958,12 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     <div class="kpi-card kpi-meeting" role="group" aria-labelledby="kpi-title-meeting">
       <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-meeting" data-i18n="kpi.meeting">Meetings (in Worked)</span></div>
       <div class="kpi-val" id="kpi-val-meeting">__TT_MEETING__</div>
-      <div class="kpi-sub" data-i18n="kpi.meeting.sub">Confirmed meetings (included in Worked)</div>
+      <div class="kpi-sub" id="kpi-sub-meeting" data-i18n="kpi.meeting.sub">Confirmed meetings (included in Worked)</div>
     </div>
     <div class="kpi-card kpi-break" role="group" aria-labelledby="kpi-title-break">
       <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-break" data-i18n="kpi.break">Break / Idle</span></div>
       <div class="kpi-val" id="kpi-val-break">__TT_BREAK__</div>
-      <div class="kpi-sub" data-i18n="kpi.break.sub">Server-calculated breaks &amp; gaps</div>
+      <div class="kpi-sub" id="kpi-sub-break" data-i18n="kpi.break.sub">Server-calculated breaks &amp; gaps</div>
     </div>
   </div>
 
@@ -1065,9 +1067,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
         <div class="timeline-track-title" data-i18n="track.status">Activity Status (Worked / Meeting / Overtime / Break)</div>
         <div class="timeline-track" id="track-status"></div>
-
-        <div class="timeline-track-title" id="track-meetings-title" style="display:none;" data-i18n="track.meetings">Meetings (from TTS Server)</div>
-        <div class="timeline-track" id="track-meetings" style="display:none;"></div>
 
         <div class="timeline-track-title" data-i18n="track.apps">Active Applications Stream</div>
         <div class="timeline-track" id="track-apps"></div>
@@ -1208,8 +1207,10 @@ const I18N = {
     "kpi.overtime.sub": "Approved by TTS Server",
     "kpi.meeting": "Meetings (in Worked)",
     "kpi.meeting.sub": "Confirmed meetings (included in Worked)",
+    "kpi.meeting.sub.timeline": "From the TTS timeline segments",
     "kpi.break": "Break / Idle",
     "kpi.break.sub": "Server-calculated breaks & gaps",
+    "kpi.break.sub.timeline": "Idle {idle} · breaks {brk} (from the timeline)",
     "kpi.target": "Target: {target}h • {pct}% • Remaining: {remaining}",
     "trend.title": "14-Day Activity Trend",
     "trend.sub": "Authoritative TTS Server totals",
@@ -1260,7 +1261,6 @@ const I18N = {
     "timeline.range": "Interactive Activity Timeline — {start} to {end}",
     "timeline.hint": "Hover any segment to inspect it",
     "track.status": "Activity Status (Worked / Meeting / Overtime / Break)",
-    "track.meetings": "Meetings (from TTS Server)",
     "track.apps": "Active Applications Stream",
     "official.title": "Official TTS Server Dashboard",
     "official.sub": "Server-authoritative figures",
@@ -1342,6 +1342,8 @@ const I18N = {
     "tip.duration": "Duration",
     "tip.note": "Note",
     "tip.reason": "Reason",
+    "tip.appsInBlock": "Apps in this block",
+    "tip.noTabLabel": "The Server sent no tab label for this block",
     "unit.h": "h",
     "unit.m": "m",
     "unit.min": "min",
@@ -1375,8 +1377,10 @@ const I18N = {
     "kpi.overtime.sub": "معتمد من خادم TTS",
     "kpi.meeting": "اجتماعات (ضمن العمل)",
     "kpi.meeting.sub": "اجتماعات مؤكدة ومحسوبة داخل وقت العمل",
+    "kpi.meeting.sub.timeline": "من فترات الجدول الزمني لخادم TTS",
     "kpi.break": "استراحة / خمول",
     "kpi.break.sub": "الاستراحات والفجوات حسب الخادم",
+    "kpi.break.sub.timeline": "خمول {idle} · استراحات {brk} (من الجدول الزمني)",
     "kpi.target": "المستهدف: {target} س • {pct}% • المتبقي: {remaining}",
     "trend.title": "نشاط آخر 14 يومًا",
     "trend.sub": "إجماليات معتمدة من خادم TTS",
@@ -1427,7 +1431,6 @@ const I18N = {
     "timeline.range": "الجدول الزمني — من {start} إلى {end}",
     "timeline.hint": "مرّر المؤشر على أي جزء لعرض تفاصيله",
     "track.status": "حالة النشاط (عمل / اجتماع / إضافي / استراحة)",
-    "track.meetings": "الاجتماعات (من خادم TTS)",
     "track.apps": "سلسلة التطبيقات النشطة",
     "official.title": "لوحة خادم TTS الرسمية",
     "official.sub": "أرقام معتمدة من الخادم",
@@ -1509,6 +1512,8 @@ const I18N = {
     "tip.duration": "المدة",
     "tip.note": "ملاحظة",
     "tip.reason": "السبب",
+    "tip.appsInBlock": "التطبيقات داخل الفترة",
+    "tip.noTabLabel": "الخادم لم يرسل اسم التبويب لهذه الفترة",
     "unit.h": "س",
     "unit.m": "د",
     "unit.min": "دقيقة",
@@ -1745,8 +1750,15 @@ function revealActiveDayColumn() {
   if (!strip) return;
   const active = strip.querySelector('.history-col.active-day');
   if (!active || strip.scrollWidth <= strip.clientWidth + 1) return;
-  const target = active.offsetLeft - (strip.clientWidth - active.offsetWidth) / 2;
-  strip.scrollLeft = Math.max(0, target);
+  const centred = active.offsetLeft - (strip.clientWidth - active.offsetWidth) / 2;
+  // In a right-to-left strip the browser counts scrollLeft from 0 (start, on
+  // the right) down to -max, so the same target has the opposite sign.
+  if (strip.getAttribute('dir') === 'rtl') {
+    const maxScroll = strip.scrollWidth - strip.clientWidth;
+    strip.scrollLeft = -Math.max(0, Math.min(maxScroll, centred));
+  } else {
+    strip.scrollLeft = Math.max(0, centred);
+  }
 }
 
 function toast(message, actionLabel, actionFn, key) {
@@ -1921,6 +1933,13 @@ function renderHistory() {
   if (!container) return;
   container.innerHTML = '';
 
+  // The strip starts at the most recent day of the window, on the side the
+  // language starts from: English reads left→right, so today is the leftmost
+  // column; Arabic reads right→left, so today is the rightmost one. The DOM is
+  // emitted newest-first and the container direction follows the language,
+  // instead of a hard-coded LTR strip that put today on the right in English.
+  container.setAttribute('dir', LANG === 'ar' ? 'rtl' : 'ltr');
+
   const windowDates = buildTrendWindow();
   const totals = trendTotals();
   const rangeEl = document.getElementById('trend-range');
@@ -1933,7 +1952,7 @@ function renderHistory() {
     return rec ? rec.worked + rec.overtime : 0;
   }));
 
-  windowDates.forEach(key => {
+  windowDates.slice().reverse().forEach(key => {
     const rec = totals[key];
     const known = Boolean(rec);
     const workedH = rec ? rec.worked : 0;
@@ -2181,27 +2200,79 @@ function setLogFilter(filterType) {
   renderSessions();
 }
 
+/* The span of one timeline block, in whichever space it was sent in: real
+   timestamps when the Server provides them, percentages of the ruler when it
+   only provides those. ``pct`` marks the second case so two blocks are never
+   compared across the two spaces. */
+function blockSpan(block) {
+  if (!block) return null;
+  const s = Number(block.start_ts) || 0;
+  const e = Number(block.end_ts) || 0;
+  if (s && e && e > s) return { s: s, e: e, pct: false };
+  const sp = Number(block.start_pct);
+  const wp = Number(block.width_pct);
+  if (isFinite(sp) && isFinite(wp) && wp > 0) return { s: sp, e: sp + wp, pct: true };
+  return null;
+}
+
 /* The session log is a list of blocks, and each block carries ONE source: the
    app that dominated it. A browser used for 13 minutes inside a 47-minute
    editor block therefore never gets a row of its own, and its time looks like
    it belongs to the editor. This returns the other apps that were actually in
    the foreground inside the block, from the Server's own ``app_blocks`` — no
-   local computation and no extra request. */
+   local computation and no extra request.
+
+   Rows are grouped by app *and* context, so ten minutes of Chrome reads
+   "chrome.exe · YouTube 6m" + "chrome.exe · GitHub 4m" instead of one
+   anonymous "chrome.exe 10m". */
 function blockAppBreakdown(block, excludeApp) {
-  const bs = Number(block && block.start_ts) || 0;
-  const be = Number(block && block.end_ts) || 0;
-  if (!bs || !be || be <= bs) return [];
+  const target = blockSpan(block);
+  if (!target) return [];
   const acc = {};
   (CURRENT_DATA.app_blocks || []).forEach(b => {
-    const s = Number(b && b.start_ts) || 0;
-    const e = Number(b && b.end_ts) || 0;
-    if (!s || !e || !b.app || b.app === excludeApp) return;
-    const overlap = Math.min(e, be) - Math.max(s, bs);
-    if (overlap > 0) acc[b.app] = (acc[b.app] || 0) + overlap;
+    if (!b.app || b.app === excludeApp) return;
+    const span = blockSpan(b);
+    if (!span || span.pct !== target.pct) return;
+    const overlap = Math.min(span.e, target.e) - Math.max(span.s, target.s);
+    if (overlap <= 0) return;
+    const key = String(b.app) + '\u0000' + String(b.context || '');
+    if (!acc[key]) acc[key] = { app: b.app, context: String(b.context || ''), sec: 0 };
+    acc[key].sec += overlap;
   });
-  return Object.keys(acc)
-    .map(app => ({ app: app, sec: acc[app] }))
-    .sort((a, b) => b.sec - a.sec);
+  const rows = Object.keys(acc).map(key => acc[key]).sort((a, b) => b.sec - a.sec);
+  if (target.pct) {
+    // Percentage overlap only becomes a duration once the ruler's span is known.
+    const win = CURRENT_DATA.timeline_window || {};
+    const spanSec = (Number(win.end_ts) || 0) - (Number(win.start_ts) || 0);
+    rows.forEach(row => { row.sec = spanSec > 0 ? (row.sec / 100) * spanSec : 0; });
+  }
+  return rows;
+}
+
+/* "chrome.exe · YouTube" when the tab label is known, "chrome.exe" otherwise. */
+function appWithContext(app, context) {
+  const name = String(app || '');
+  const ctx = String(context || '').trim();
+  return ctx ? name + ' \u00b7 ' + ctx : name;
+}
+
+/* A block is only as wide as its slice of the day, so the longest label is not
+   always printable. Try the candidates from longest to shortest and keep the
+   first that fits: a name is never cut in the middle ("Meeting · Goo|"), the
+   block keeps the shorter form, and the tooltip always carries the full text.
+   The fit is measured, not guessed: the block clips its own overflow, so
+   ``scrollWidth`` against ``clientWidth`` is the exact answer. Must be called
+   after the element is in the document so it has a width. */
+function fitBlockLabel(el, candidates) {
+  if ((el.clientWidth || 0) <= 0) return '';
+  for (let i = 0; i < candidates.length; i += 1) {
+    const text = candidates[i];
+    if (!text) continue;
+    el.textContent = text;
+    if (el.scrollWidth <= el.clientWidth + 1) return text;
+  }
+  el.textContent = '';
+  return '';
 }
 
 function renderSessions() {
@@ -2242,7 +2313,7 @@ function renderSessions() {
       : [];
     let extraHtml = '';
     if (extras.length) {
-      const asText = x => esc(x.app) + ' ' + fmtSlice(x.sec);
+      const asText = x => esc(appWithContext(x.app, x.context)) + ' ' + fmtSlice(x.sec);
       const shown = extras.slice(0, 3).map(asText).join(' · ');
       const full = extras.map(asText).join(' · ');
       extraHtml = '<div class="block-apps" title="' + full + '">' + shown + '</div>';
@@ -2344,18 +2415,31 @@ function renderTimeline() {
         el.className = 'timeline-block block-' + esc(b.type);
         el.style.left = b.start_pct + '%';
         el.style.width = b.width_pct + '%';
-        el.textContent = b.width_pct > 3.0 ? blockLabel(b) : '';
+        const blockName = blockLabel(b);
+        // Name what the block actually was: the meeting provider, or the tab of
+        // the application that was on screen. A bare "Meeting" left the user
+        // guessing which call it was, and a bare "Work" which app.
+        const detail = String(b.context || b.app || '').trim();
+        const inlineName = detail ? blockName + ' \u00b7 ' + detail : blockName;
         el.addEventListener('mouseenter', e => {
+          const apps = blockAppBreakdown(b, null).filter(x => x.sec >= 30);
+          const appsHtml = apps.length
+            ? '<br><span style="color:var(--text-faint)">' + esc(t('tip.appsInBlock')) + '</span>' +
+              apps.slice(0, 5).map(x => '<br>\u2022 ' + esc(appWithContext(x.app, x.context)) +
+                ' \u2014 ' + fmtSlice(x.sec)).join('')
+            : '';
           showTooltip(e,
-            '<strong>' + esc(blockLabel(b)) + '</strong><br>' +
+            '<strong>' + esc(inlineName) + '</strong><br>' +
             esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
             esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min')) +
             (b.note ? '<br>' + esc(t('tip.note')) + ': ' + esc(b.note) : '') +
-            (b.reason ? '<br>' + esc(t('tip.reason')) + ': ' + esc(b.reason) : '')
+            (b.reason ? '<br>' + esc(t('tip.reason')) + ': ' + esc(b.reason) : '') +
+            appsHtml
           );
         });
         el.addEventListener('mouseleave', hideTooltip);
         statusTrack.appendChild(el);
+        el.textContent = fitBlockLabel(el, [inlineName, blockName]);
       });
     }
   }
@@ -2374,16 +2458,20 @@ function renderTimeline() {
         el.style.width = b.width_pct + '%';
         el.style.background = b.color;
         el.style.color = '#0b1424';
-        el.textContent = b.width_pct > 3.5 ? (b.app || '') : '';
+        // The tab/site the Server echoed back turns "chrome.exe" into
+        // "chrome.exe · YouTube" — the only way to read a browser block.
+        const label = appWithContext(b.app, b.context);
         el.addEventListener('mouseenter', e => {
           showTooltip(e,
-            '<strong>' + esc(b.app) + '</strong><br>' +
+            '<strong>' + esc(label) + '</strong><br>' +
             esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
-            esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min'))
+            esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min')) +
+            (b.context ? '' : '<br><span style="color:var(--text-faint)">' + esc(t('tip.noTabLabel')) + '</span>')
           );
         });
         el.addEventListener('mouseleave', hideTooltip);
         appsTrack.appendChild(el);
+        el.textContent = fitBlockLabel(el, [label, String(b.app || '')]);
       });
     }
   }
@@ -2483,6 +2571,65 @@ function updateWorkedKpiSub() {
   }
 }
 
+/* ---------------------------------------------------------------------
+   Meetings / Break-Idle: one source for the number and the picture
+   ---------------------------------------------------------------------
+   These two cards used to print the Server's *day totals*
+   (``meeting_formatted`` / ``break_formatted``) while the timeline below them
+   was drawn from the Server's *segments*. A day whose meetings only existed as
+   segments therefore read "Meetings 0h 00m" directly above a track full of
+   meeting blocks, and a day with visible idle gaps read "Break / Idle 0h 00m".
+   The cards now take their figure from the very segments the timeline draws,
+   so the number can never contradict the picture; the Server totals remain the
+   fallback for a day that carries no segments at all.
+   --------------------------------------------------------------------- */
+function segmentTotals() {
+  const totals = { meeting: 0, idle: 0, break: 0 };
+  (CURRENT_DATA.status_blocks || []).forEach(b => {
+    const sec = Number(b && b.duration_sec) || 0;
+    if (sec <= 0) return;
+    const type = String((b && b.type) || '').toLowerCase();
+    if (type === 'meeting') totals.meeting += sec;
+    else if (type === 'inactive' || type === 'idle') totals.idle += sec;
+    else if (type === 'break') totals.break += sec;
+  });
+  return totals;
+}
+
+function applySegmentKpis() {
+  const totals = segmentTotals();
+  const meetingVal = document.getElementById('kpi-val-meeting');
+  const meetingSub = document.getElementById('kpi-sub-meeting');
+  const breakVal = document.getElementById('kpi-val-break');
+  const breakSub = document.getElementById('kpi-sub-break');
+
+  // A day can carry segments without any meeting in them; the Server's own
+  // total still wins then, so a meeting held outside the tracked window is not
+  // dropped from the card just because the timeline has no block for it.
+  const serverMeetingSec = Math.round((Number(CURRENT_DATA.meeting_hours) || 0) * 3600);
+  const serverBreakSec = Math.round((Number(CURRENT_DATA.break_hours) || 0) * 3600);
+  const meetingFromSegments = totals.meeting > 0;
+  const meetingSec = meetingFromSegments ? totals.meeting : serverMeetingSec;
+
+  const gapFromSegments = (totals.idle + totals.break) > 0;
+  const gapSec = gapFromSegments ? (totals.idle + totals.break) : serverBreakSec;
+
+  if (meetingVal) meetingVal.textContent = fmtDur(hmString(meetingSec));
+  if (meetingSub) {
+    meetingSub.textContent = meetingFromSegments ? t('kpi.meeting.sub.timeline') : t('kpi.meeting.sub');
+  }
+
+  if (breakVal) breakVal.textContent = fmtDur(hmString(gapSec));
+  if (breakSub) {
+    breakSub.textContent = gapFromSegments
+      ? t('kpi.break.sub.timeline', {
+          idle: fmtDur(hmString(totals.idle)),
+          brk: fmtDur(hmString(totals.break))
+        })
+      : t('kpi.break.sub');
+  }
+}
+
 function renderSelectedDay() {
   const picker = document.getElementById('date-picker-input');
   if (picker) picker.value = ACTIVE_DATE;
@@ -2513,6 +2660,9 @@ function renderSelectedDay() {
   setText('kpi-val-meeting', fmtDur(CURRENT_DATA.meeting_formatted));
   setText('kpi-val-break', fmtDur(CURRENT_DATA.break_formatted));
   updateWorkedKpiSub();
+  // Meetings and Break/Idle are re-derived from the day's segments so they
+  // always agree with the timeline printed right below them.
+  applySegmentKpis();
 
   const appsCount = document.getElementById('apps-active-count');
   if (appsCount) appsCount.textContent = t('card.apps.count', { n: countDistinctApps(CURRENT_DATA.app_usage) });
@@ -3182,37 +3332,9 @@ async function fetchOfficialDashboardData(showLoading) {
       CURRENT_DATA.app_blocks = json.app_blocks || [];
       if (json.timeline_window) CURRENT_DATA.timeline_window = json.timeline_window;
       renderTimeline();
-
-      const meetingBlocks = json.status_blocks.filter(b => b.type === 'meeting');
-      const meetTrack = document.getElementById('track-meetings');
-      const meetTitle = document.getElementById('track-meetings-title');
-      if (meetTrack && meetTitle) {
-        if (meetingBlocks.length > 0) {
-          meetTitle.style.display = '';
-          meetTrack.style.display = '';
-          meetTrack.innerHTML = '';
-          meetingBlocks.forEach(b => {
-            const el = document.createElement('div');
-            el.className = 'timeline-block block-meeting';
-            el.style.left = b.start_pct + '%';
-            el.style.width = b.width_pct + '%';
-            el.textContent = b.width_pct > 3 ? (b.app || t('tip.meeting')) : '';
-            el.addEventListener('mouseenter', e => {
-              showTooltip(e,
-                '<strong>🤝 ' + esc(t('tip.meeting')) + (b.app ? ' — ' + esc(b.app) : '') + '</strong><br>' +
-                esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
-                esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min')) +
-                (b.note ? '<br>' + esc(t('tip.note')) + ': ' + esc(b.note) : '')
-              );
-            });
-            el.addEventListener('mouseleave', hideTooltip);
-            meetTrack.appendChild(el);
-          });
-        } else {
-          meetTitle.style.display = 'none';
-          meetTrack.style.display = 'none';
-        }
-      }
+      // The KPI cards read the same segments the timeline draws, so they have
+      // to be refreshed the moment a richer set of segments arrives.
+      applySegmentKpis();
     }
 
     if (state) state.style.display = 'none';

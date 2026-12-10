@@ -353,5 +353,47 @@ class TestDashboardReloadAuth(unittest.TestCase):
                 srv.shutdown()
 
 
+class TestSegmentDrivenKpis(unittest.TestCase):
+    """The KPI cards must never contradict the timeline printed under them.
+
+    Meetings and Break/Idle used to print the Server's day totals while the
+    timeline was drawn from the Server's segments, so a day whose meetings only
+    existed as segments read "0h 00m" above a track full of meeting blocks.
+    """
+
+    @staticmethod
+    def _html() -> str:
+        from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
+
+        return DASHBOARD_TEMPLATE
+
+    def test_kpis_are_derived_from_the_segments(self) -> None:
+        template = self._html()
+        self.assertIn("function applySegmentKpis", template)
+        self.assertIn("function segmentTotals", template)
+        # Wired into the day render and into the /api/official merge.
+        self.assertGreaterEqual(template.count("applySegmentKpis();"), 2)
+
+    def test_meeting_track_is_gone_because_it_duplicated_row_one(self) -> None:
+        template = self._html()
+        self.assertNotIn('id="track-meetings"', template)
+        self.assertNotIn("track-meetings-title", template)
+
+    def test_trend_strip_follows_the_language_direction(self) -> None:
+        template = self._html()
+        # No hard-coded direction on the strip: it is pinned per language.
+        self.assertNotIn("height: 142px;\n    direction: ltr;", template)
+        self.assertIn("container.setAttribute('dir', LANG === 'ar' ? 'rtl' : 'ltr')", template)
+        # Newest first: today must sit at the edge the language starts from,
+        # so English puts it on the left and Arabic on the right.
+        self.assertIn("windowDates.slice().reverse().forEach", template)
+
+    def test_block_labels_are_never_cut_mid_word(self) -> None:
+        template = self._html()
+        self.assertIn("function fitBlockLabel", template)
+        # The old width-percentage threshold printed "Meeting · Goo|".
+        self.assertNotIn("b.width_pct > 3.5 ? label", template)
+
+
 if __name__ == "__main__":
     unittest.main()

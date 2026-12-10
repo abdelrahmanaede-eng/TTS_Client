@@ -264,6 +264,46 @@ def test_timeline_parses_meeting_and_worked_segments(
     assert zoom.application == "Zoom"
 
 
+def test_timeline_segment_carries_the_context_label() -> None:
+    """The Desktop sends ``context`` with every Segment; the timeline read
+    echoes it back in some Server builds. Dropping it left the dashboard with
+    "chrome.exe" and no way to tell which tab the block was."""
+    with_context = tts_api._parse_timeline_segment(
+        {
+            "type": "worked",
+            "startedAtUtc": "2026-11-28T09:00:00Z",
+            "endedAtUtc": "2026-11-28T09:30:00Z",
+            "application": "chrome.exe",
+            "context": "YouTube",
+        }
+    )
+    assert with_context is not None
+    assert with_context.context == "YouTube"
+
+    capitalised = tts_api._parse_timeline_segment(
+        {
+            "type": "meeting",
+            "startedAtUtc": "2026-11-28T09:30:00Z",
+            "endedAtUtc": "2026-11-28T10:00:00Z",
+            "application": "chrome.exe",
+            "Context": "Google Meet",
+        }
+    )
+    assert capitalised is not None
+    assert capitalised.context == "Google Meet"
+
+    without = tts_api._parse_timeline_segment(
+        {
+            "type": "worked",
+            "startedAtUtc": "2026-11-28T10:00:00Z",
+            "endedAtUtc": "2026-11-28T10:30:00Z",
+            "application": "Code.exe",
+        }
+    )
+    assert without is not None
+    assert without.context is None
+
+
 def test_day_final_parser_requires_all_authoritative_fields() -> None:
     payload = {
         "workDate": "2026-11-28",

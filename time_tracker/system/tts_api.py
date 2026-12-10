@@ -376,6 +376,11 @@ class TimelineSegment:
     application: str | None
     note: str | None
     raw: dict[str, Any]         # original server object for forward-compat
+    #: The short label the Desktop sent beside the executable (``YouTube``,
+    #: ``Google Meet``, ``owner/repo``). Additive and optional: a Server build
+    #: that does not echo ``context`` back on the timeline read leaves it
+    #: ``None``, and the dashboard then shows the bare application name.
+    context: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1612,6 +1617,11 @@ def _parse_timeline_segment(raw: Any) -> TimelineSegment | None:
 
     application = _pick(raw, "application", "app", "appName", "Application")
     note = _pick(raw, "note", "Note", "description")
+    # The Desktop already sends ``context`` with every Segment it uploads
+    # (``remote_capture.segment_wire_payload``); the timeline read echoes it in
+    # some Server builds. Without this the dashboard could only ever say
+    # "chrome.exe" for a block that happened in a known tab.
+    context = _pick(raw, "context", "Context", "contextLabel")
 
     return TimelineSegment(
         segment_type=normalised_type,
@@ -1622,6 +1632,7 @@ def _parse_timeline_segment(raw: Any) -> TimelineSegment | None:
         application=application,
         note=note,
         raw=dict(raw),
+        context=context,
     )
 
 

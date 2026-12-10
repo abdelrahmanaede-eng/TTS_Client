@@ -201,6 +201,11 @@ def _build_blocks_from_timeline(
         name, coloured by application so the same app always gets the same
         colour within a day.
 
+    Both lists also carry the Segment's ``context`` — the short label the
+    Desktop captured beside the executable (``YouTube``, ``Google Meet``,
+    ``owner/repo``). The dashboard prints it after the application name, so a
+    browser block reads ``chrome.exe · YouTube`` instead of just ``chrome.exe``.
+
     ``timeline_window`` is used to compute ``start_pct`` / ``width_pct``
     (percentages across the ruler).  When it is absent every segment is still
     included but positioned at 0 % with a placeholder width so they are not
@@ -233,24 +238,30 @@ def _build_blocks_from_timeline(
         end_pct = _pct(seg.ended_ts)
         width_pct = max(0.2, end_pct - start_pct)   # min 0.2 % so the block is visible
         duration_sec = max(0, seg.ended_ts - seg.started_ts)
+        context = (getattr(seg, "context", None) or "").strip()
 
-        # Human label for the tooltip (type + optional app name)
+        # Human label for the tooltip (type + optional app name + tab label)
         type_label = seg.segment_type.capitalize()
+        label_parts = [type_label]
         if seg.application:
-            label = f"{type_label} — {seg.application}"
-        else:
-            label = type_label
+            label_parts.append(seg.application)
+        if context:
+            label_parts.append(context)
+        label = " — ".join(label_parts)
 
         status_blocks.append({
             "type": seg.segment_type,          # drives CSS class block-{type}
             "start_pct": round(start_pct, 3),
             "width_pct": round(width_pct, 3),
+            "start_ts": seg.started_ts,
+            "end_ts": seg.ended_ts,
             "start_time": _fmt(seg.started_ts),
             "end_time": _fmt(seg.ended_ts),
             "duration_sec": duration_sec,
             "label": label,
             "note": seg.note or "",
             "app": seg.application or "",
+            "context": context,
         })
 
         if seg.application and seg.segment_type != "inactive":
@@ -260,9 +271,12 @@ def _build_blocks_from_timeline(
                 app_colour_index[app_name] = _APP_COLOURS[idx]
             app_blocks.append({
                 "app": app_name,
+                "context": context,
                 "color": app_colour_index[app_name],
                 "start_pct": round(start_pct, 3),
                 "width_pct": round(width_pct, 3),
+                "start_ts": seg.started_ts,
+                "end_ts": seg.ended_ts,
                 "start_time": _fmt(seg.started_ts),
                 "end_time": _fmt(seg.ended_ts),
                 "duration_sec": duration_sec,

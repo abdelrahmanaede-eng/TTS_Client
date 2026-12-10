@@ -508,7 +508,8 @@ class TestTimelineBlockStyling(unittest.TestCase):
     """
 
     @staticmethod
-    def _segment(segment_type: str, *, application: str | None = None):
+    def _segment(segment_type: str, *, application: str | None = None,
+                 context: str | None = None):
         from time_tracker.system.tts_api import TimelineSegment
 
         return TimelineSegment(
@@ -520,6 +521,7 @@ class TestTimelineBlockStyling(unittest.TestCase):
             application=application,
             note=None,
             raw={},
+            context=context,
         )
 
     def _blocks(self, segments: tuple[Any, ...]):
@@ -550,6 +552,29 @@ class TestTimelineBlockStyling(unittest.TestCase):
         )
         self.assertEqual(status[0]["type"], "inactive")
         self.assertEqual(apps, [])
+
+    def test_context_label_travels_with_the_block(self):
+        """A browser block must name its tab, not just the executable."""
+        from time_tracker.reporting.visualizer import _build_blocks_from_timeline
+
+        status, apps = _build_blocks_from_timeline(
+            (self._segment("work", application="chrome.exe", context="YouTube"),), None
+        )
+        self.assertEqual(status[0]["context"], "YouTube")
+        self.assertEqual(status[0]["label"], "Work — chrome.exe — YouTube")
+        self.assertEqual(apps[0]["app"], "chrome.exe")
+        self.assertEqual(apps[0]["context"], "YouTube")
+
+    def test_blocks_keep_real_timestamps_for_overlap_maths(self):
+        """The dashboard lists the apps inside a block by overlapping spans, so
+        the block needs the same clock the app blocks carry."""
+        from time_tracker.reporting.visualizer import _build_blocks_from_timeline
+
+        status, apps = _build_blocks_from_timeline(
+            (self._segment("work", application="chrome.exe", context="YouTube"),), None
+        )
+        self.assertEqual(status[0]["start_ts"], apps[0]["start_ts"])
+        self.assertEqual(status[0]["end_ts"], apps[0]["end_ts"])
 
     def test_every_emitted_type_has_a_css_rule_and_label(self):
         """Guard: a future type must not render invisible or unlabelled."""
