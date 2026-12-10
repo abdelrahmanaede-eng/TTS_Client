@@ -566,6 +566,25 @@ def fit_dialog(window: tk.Misc, base_w: int, base_h: int) -> tuple[int, int]:
     return width, height
 
 
+def _wrap_label_to_width(label: tk.Label, margin: int = 4) -> None:
+    """Wrap a label's text to the width it is given instead of clipping it.
+
+    A Tk label never wraps on its own: a long line runs past the dialog edge
+    and is cut off (the privacy notice lost the ends of its v2 sentences in
+    both languages). The label must be packed with ``fill="x"`` so its width
+    follows the dialog, DPI and the scrollbar.
+    """
+    def _on_configure(event: Any) -> None:
+        width = max(120, int(event.width) - margin)
+        try:
+            if int(float(str(label.cget("wraplength")))) != width:
+                label.configure(wraplength=width)
+        except Exception:
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
+
+    label.bind("<Configure>", _on_configure, add="+")
+
+
 def make_scrollable(parent: tk.Misc, bg: str | None = None) -> tuple[tk.Frame, tk.Frame]:
     """Canvas + scrollbar wrapper. Returns ``(inner_frame, outer_frame)``.
 
@@ -2945,13 +2964,17 @@ def show_consent_dialog_async(
                 fg="#ffffff",
             ).pack(anchor="w" if lang == "en" else "e")
 
-            tk.Label(
+            consent_sub = tk.Label(
                 header_frame,
                 text=t("consent_sub", lang),
                 font=("Segoe UI", 9),
                 bg=UI.navy,
                 fg=UI.muted,
-            ).pack(anchor="w" if lang == "en" else "e", pady=(4, 0))
+                justify="left" if lang == "en" else "right",
+                anchor="w" if lang == "en" else "e",
+            )
+            consent_sub.pack(fill="x", pady=(4, 0))
+            _wrap_label_to_width(consent_sub)
 
             # Localised Arabic copy is longer than English; keep the privacy
             # text reachable with the wheel/keyboard instead of clipping it.
@@ -2971,7 +2994,7 @@ def show_consent_dialog_async(
             )
             box_tracked.pack(fill="x", pady=6)
 
-            tk.Label(
+            tracked_body_label = tk.Label(
                 box_tracked,
                 text=t("consent_tracked_body", lang),
                 font=("Segoe UI", 9),
@@ -2979,7 +3002,9 @@ def show_consent_dialog_async(
                 fg=UI.text,
                 justify="left" if lang == "en" else "right",
                 anchor="w" if lang == "en" else "e",
-            ).pack(fill="x")
+            )
+            tracked_body_label.pack(fill="x")
+            _wrap_label_to_width(tracked_body_label)
 
             # Never Tracked Box (Red/Slate accent)
             box_never = tk.LabelFrame(
@@ -2994,7 +3019,7 @@ def show_consent_dialog_async(
             )
             box_never.pack(fill="x", pady=6)
 
-            tk.Label(
+            never_tracked_body_label = tk.Label(
                 box_never,
                 text=t("consent_never_tracked_body", lang),
                 font=("Segoe UI", 9),
@@ -3002,7 +3027,9 @@ def show_consent_dialog_async(
                 fg=UI.text,
                 justify="left" if lang == "en" else "right",
                 anchor="w" if lang == "en" else "e",
-            ).pack(fill="x")
+            )
+            never_tracked_body_label.pack(fill="x")
+            _wrap_label_to_width(never_tracked_body_label)
 
             # Buttons
             btn_frame = tk.Frame(win, bg=UI.bg, padx=20, pady=12)

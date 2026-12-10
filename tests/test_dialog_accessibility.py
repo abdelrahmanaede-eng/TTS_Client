@@ -94,6 +94,44 @@ class TestConsentDialogAccessibility(unittest.TestCase):
     def test_rtl_still_applied_after_building(self) -> None:
         self.assertIn("apply_rtl(win, lang)", self.src)
 
+    def test_long_notice_text_wraps_instead_of_clipping(self) -> None:
+        # The v2 notice lines ran past the dialog edge and were cut off in
+        # both languages (desktop E2E TC01 / TC14a, 2026-12-10).
+        for label in ("consent_sub", "tracked_body_label", "never_tracked_body_label"):
+            self.assertIn(f"_wrap_label_to_width({label})", self.src)
+            self.assertIn(f"{label}.pack(fill=\"x\"", self.src)
+
+
+class TestWrapLabelToWidth(unittest.TestCase):
+    def setUp(self) -> None:
+        try:
+            self.root = dialogs.tk.Tk()
+        except dialogs.tk.TclError as exc:  # no display
+            self.skipTest(f"Tk unavailable: {exc}")
+        # Off screen, not withdrawn: a withdrawn root never lays out its
+        # children, so <Configure> would never fire.
+        self.root.geometry("+-3000+-3000")
+
+    def tearDown(self) -> None:
+        self.root.destroy()
+
+    def test_wraplength_follows_the_given_width(self) -> None:
+        frame = dialogs.tk.Frame(self.root, width=300, height=200)
+        frame.pack_propagate(False)
+        frame.pack()
+        label = dialogs.tk.Label(frame, text="word " * 200)
+        label.pack(fill="x")
+        dialogs._wrap_label_to_width(label)
+        self.root.update()
+        first = int(float(str(label.cget("wraplength"))))
+        self.assertGreater(first, 0)
+        self.assertLessEqual(first, 300)
+        self.assertLessEqual(label.winfo_reqwidth(), 300 + 4)
+
+        frame.configure(width=500)
+        self.root.update()
+        self.assertGreater(int(float(str(label.cget("wraplength")))), first)
+
 
 if __name__ == "__main__":
     unittest.main()
