@@ -2,18 +2,20 @@
 
 Two jobs, both **local only**:
 
-* **Context** — turn the foreground window title into a short, human label so a
-  browser is not just ``chrome.exe`` but ``chrome.exe · YouTube``. Only browser
-  page titles are kept, capped in length; native applications contribute a label
-  only when they are in a recognised meeting.
+* **Context** — turn the foreground window title into the label the dashboard
+  shows. For a browser that is the page title itself (``How to fix the build -
+  YouTube``), capped at :data:`MAX_CONTEXT_CHARS`, so the timeline says *which*
+  page and not only which site. Native applications contribute a label only when
+  they are in a recognised meeting.
 * **Meeting detection** — recognise a real meeting (native client or browser
   tab) and describe it as ``Google Meet on chrome.exe``.
 
 Nothing in this module talks to the network. The Server receives the executable
-name (``application``) and raw event timestamps; it also receives the short
-context label — but **only** when it advertises ``activityContextEnabled``, and
-never a full window title, a URL, a page body or a keystroke. See
-``docs/SERVER_CHANGES_ACTIVITY_CONTEXT.md`` and ``README.md`` → *Privacy*.
+name (``application``) and raw event timestamps; it also receives the context
+label — but **only** when it advertises ``activityContextEnabled``. Because that
+label is a page title, the privacy notice says so in as many words: see
+``docs/DECISIONS.md`` section 75, ``docs/SERVER_CHANGES_ACTIVITY_CONTEXT.md`` and
+``README.md`` → *Privacy*.
 
 The detector is deliberately conservative: a title must contain a distinctive
 meeting marker (``Meet - …``, ``Zoom Meeting``, ``… | Microsoft Teams`` with a
@@ -44,35 +46,11 @@ BROWSER_EXECUTABLES = frozenset(
     }
 )
 
-#: Longest label kept for a page title. A window title can be several hundred
-#: characters; storing all of it would make the database the place where the
-#: whole page (and often the whole email subject) ends up.
+#: Longest context label kept, and the Server's column limit. A page title is
+#: stored as it is up to this length and trimmed at the end with an ellipsis: the
+#: timeline has to answer *which* page, not only which site (decision 75), so the
+#: old 24-character site-only label no longer applies.
 MAX_CONTEXT_CHARS = 80
-
-#: Longest label we actually store for a browser surface. :data:`MAX_CONTEXT_CHARS`
-#: is the Server's column limit; this is the product limit. A page title is not a
-#: label — ``chrome.exe · YouTube`` reads at a glance, ``chrome.exe · How to fix
-#: the build - YouTube`` does not, and it also splits one site into dozens of
-#: Segments a day.
-MAX_LABEL_CHARS = 24
-MAX_LABEL_WORDS = 3
-
-#: Longest *single-word* label kept whole. A name is not a sentence, and cutting
-#: it produces something nobody can read or search: a live run stored
-#: ``abdelrahmanaede-eng/HR-…`` for a GitHub repository page, because the 24-char
-#: product limit fell inside the slug. A name that does not fit in this ceiling is
-#: dropped instead of cut — the Segment then stays plain ``chrome.exe``, which is
-#: the truth, rather than a label nobody can resolve.
-MAX_SINGLE_TOKEN_CHARS = 40
-
-#: ``owner/repo`` — the shape GitHub (and most forges) put first in a page title:
-#: ``abdelrahmanaede-eng/HR-System: HR Management``. The rest of that title is a
-#: description, not part of the name.
-_SLUG_RE = re.compile(r"^[\w.\-]+/[\w.\-]+$")
-
-#: Separators sites use between the page and their own name: ``Title - YouTube``,
-#: ``Title | Jira``, ``Title — Stack Overflow``, ``Commits · owner/repo``.
-_LABEL_SEPARATOR_RE = re.compile(r"\s+[|·•]\s+|\s+[–—-]\s+")
 
 #: Browsers append their own name to the page title. Longest alternatives come
 #: first so `` - Google Chrome`` is not clipped to ``Chrome``.
@@ -253,95 +231,16 @@ def _page_text(page_title: str) -> str:
 
 
 def normalize_page_title(page_title: str) -> str:
-    """Return a short, storable label for a page title (``""`` when useless)."""
+    """Return the page title as it is stored (``""`` when useless).
+
+    The whole title is kept so the timeline can say which page or which video;
+    only the length is capped, at :data:`MAX_CONTEXT_CHARS`, and the cut is
+    marked with an ellipsis so nobody mistakes it for the full title.
+    """
     text = _page_text(page_title)
     if len(text) > MAX_CONTEXT_CHARS:
         text = text[: MAX_CONTEXT_CHARS - 1].rstrip() + "…"
     return text
-
-
-def _fit_words(text: str) -> str:
-    """Trim to :data:`MAX_LABEL_WORDS` / :data:`MAX_LABEL_CHARS`, at a word break.
-
-    A word is **never** cut. The old version truncated mid-word, so a long
-    ``owner/repo`` slug reached the Server as ``abdelrahmanaede-eng/HR-…``: not a
-    site, not a name, and impossible to search for. Either the whole label fits
-    or there is no label (:data:`MAX_SINGLE_TOKEN_CHARS` is the ceiling for a
-    one-word name).
-    """
-    words = text.split()
-    if not words:
-        return ""
-    head = words[0].rstrip(":")
-    if _SLUG_RE.match(head) or len(words) == 1:
-        # A one-word label is a name (``YouTube``, ``owner/repo``): keep it whole
-        # or drop it, never shorten it.
-        return head if len(head) <= MAX_SINGLE_TOKEN_CHARS else ""
-    kept: list[str] = []
-    for word in words:
-        if kept and (len(" ".join(kept + [word])) > MAX_LABEL_CHARS or len(kept) >= MAX_LABEL_WORDS):
-            break
-        kept.append(word)
-    out = " ".join(kept)
-    # ``out`` can only exceed the limit when the first word alone does; that word
-    # is a name we could not fit, so the title contributes no label.
-    return out if len(out) <= MAX_LABEL_CHARS else ""
-
-
-def _tail_is_name(tail: str) -> bool:
-    """True when a trailing title segment reads like a site name.
-
-    ``YouTube``, ``Stack Overflow``, ``owner/repo`` are names; ``on and on and
-    on``, ``404 Not Found`` and ``Why the build broke?`` are not.
-    """
-    if not (2 <= len(tail) <= MAX_SINGLE_TOKEN_CHARS):
-        return False
-    if not any(ch.isalpha() for ch in tail):
-        return False
-    if tail.endswith((".", "?", "!", "…")):
-        return False
-    if len(tail.split()) == 1:
-        return True
-    return len(tail.split()) <= MAX_LABEL_WORDS and len(tail) <= MAX_LABEL_CHARS
-
-
-#: Sites whose name may be stored as the context (2026-12-10 readiness decisions
-#: D1 / D8). A label is sent only when one whole part of the page title is one of
-#: these names; page text itself (a document name, a repository, a video title)
-#: is never sent. Keep every name within :data:`MAX_LABEL_CHARS`.
-KNOWN_SITES: tuple[str, ...] = (
-    "YouTube", "Gmail", "Google", "Google Search", "Google Docs", "Google Sheets", "Google Slides",
-    "Google Drive", "Google Calendar", "Google Forms", "Google Maps", "Google Translate", "Google Meet",
-    "Outlook", "Microsoft Teams", "OneDrive", "SharePoint", "Microsoft 365", "Office 365",
-    "Word", "Excel", "PowerPoint", "Jira", "Confluence", "Trello", "Asana", "Notion", "Slack",
-    "WhatsApp", "WhatsApp Web", "Telegram", "Telegram Web", "Facebook", "Instagram", "LinkedIn",
-    "Reddit", "Stack Overflow", "GitHub", "GitLab", "Bitbucket", "Azure DevOps", "Postman",
-    "ChatGPT", "Claude", "Gemini", "Copilot", "Figma", "Canva", "Miro", "Zoom", "Wikipedia",
-    "Amazon", "Netflix", "Spotify", "Bussma",
-)
-
-_KNOWN_SITE_BY_KEY = {name.casefold(): name for name in KNOWN_SITES}
-
-
-def site_label(page_title: str) -> str:
-    """Return the recognised site name in a page title, never the page text.
-
-    The dashboard shows ``chrome.exe · YouTube``, never ``How to fix X - YouTube``
-    or ``Q3 salaries.xlsx``. A label is one whole part of the title (split at the
-    usual separators) that matches :data:`KNOWN_SITES`, looked up from the end
-    because most sites put their own name last. The list's spelling is returned.
-
-    ``""`` when no part is a recognised site (D1 / D8: page text is never sent).
-    """
-    text = _page_text(page_title)
-    if not text:
-        return ""
-    parts = [p.strip() for p in _LABEL_SEPARATOR_RE.split(text) if p.strip()]
-    for part in reversed(parts):
-        name = _KNOWN_SITE_BY_KEY.get(part.casefold())
-        if name is not None:
-            return name
-    return ""
 
 
 def detect_meeting(app_name: str, window_title: str) -> MeetingSignal | None:
@@ -372,10 +271,11 @@ def detect_meeting(app_name: str, window_title: str) -> MeetingSignal | None:
 
 
 def context_label(app_name: str, window_title: str) -> str:
-    """Return the short context to store beside ``app_name``.
+    """Return the context to store beside ``app_name``.
 
     * a meeting → the provider name (``Google Meet``), for every surface;
-    * a browser → the site label (``YouTube``), never the page title;
+    * a browser → the page title itself (``How to fix the build - YouTube``),
+      capped at :data:`MAX_CONTEXT_CHARS`, whatever the site is;
     * anything else → ``""`` (a native app's title is never stored).
 
     Callers still decide *whether* context may be captured at all.
@@ -386,7 +286,7 @@ def context_label(app_name: str, window_title: str) -> str:
     if not is_browser(app_name):
         return ""
     page, _browser = split_browser_title(window_title)
-    return site_label(page)
+    return normalize_page_title(page)
 
 
 #: Every provider :func:`detect_meeting` can return. A stored context equal to

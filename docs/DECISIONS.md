@@ -3358,6 +3358,10 @@ Three separate disagreements, all visible in one screenshot:
 
 ## 74. Only a recognised site name, a re-accepted notice, and no event lost to a clock change (2026-12-10)
 
+> **Superseded by section 75** — the product owner rejected the site whitelist
+> (D8) the day it arrived. The clock fix and the versioned notice stand; the
+> label is the page title again, and the notice says so.
+
 ### Report
 
 The TTS readiness review of 2026-12-10 (server repo
@@ -3408,3 +3412,65 @@ The TTS readiness review of 2026-12-10 (server repo
 (new, 8), `tests/test_clock_backward.py` (new, 1; fails on the old code);
 `test_bidi_window_titles.py` and `test_meeting_detect.py` updated to recognised
 sites.
+
+## 75. The label is the page title: no site whitelist (2026-12-11)
+
+### Report
+
+Section 74 shipped the server team's D8: `site_label` returns a name only when a
+whole part of the page title is in `KNOWN_SITES`. The product owner read it and
+refused it the same day:
+
+> «لا انا عايز التسجيل بتاع اسم التاب يبقي صح زي ماهو يعني فاتح youtube يقولي
+> انهي فيديوا في youtube مش مجرد اسماء انا حاطتها عندي اي موقع يتكتب»
+
+The timeline exists to answer *what was the person working on*. `chrome.exe ·
+YouTube` does not answer it: forty videos in a day collapse into one row, and a
+site nobody thought to add to the list collapses into `chrome.exe`. D8 traded the
+product's whole reason for recording a context for a privacy guarantee the
+product owner did not ask for.
+
+### Decision
+
+- **The context label is the browser page title**, for every site. The browser's
+  own name and the unread counter are removed (`split_browser_title`,
+  `_LEADING_MARKER_RE`), the rest is kept as it is, capped at
+  :data:`MAX_CONTEXT_CHARS` (80 — the Server's column limit) and marked with an
+  ellipsis when cut. `normalize_page_title` is the only entry point;
+  `site_label`, `KNOWN_SITES`, `_fit_words` and `_tail_is_name` are gone.
+- **Unchanged:** a native application still contributes no label, a meeting
+  still contributes its provider, and an error page or `New Tab` still
+  contributes nothing — those are not destinations.
+- **The notice says so.** The v2 text (en + ar) now names the page title as what
+  is recorded, says it is cut at 80 characters and deleted after 90 days, and
+  the old sentence "NO URLs, browser history, or page and window titles" is
+  replaced by "NO web addresses or browser history" / "NO page contents — only
+  the title line" / "NO window titles of other programs". The version stays
+  `"2"`: v2 was never released, so nobody accepts a text that no longer exists.
+- **The Arabic text was re-read and corrected** before release: «أو الاجتماع» →
+  «أو اسم الاجتماع», «مجاميع وقتك» → «إجماليات وقتك محفوظة», «ولا تسجيل لها» →
+  «ولا تسجيل للشاشة», «ولا حافظة» → «ولا محتوى الحافظة», and `Desktop` →
+  «تطبيق سطح المكتب» in the body copy.
+
+### Consequences
+
+- The Server's privacy position (D1, "page text is never sent") is contradicted
+  on purpose. This has to be agreed with the server team **before** the release,
+  not after: `SERVER_TEAM_MESSAGE.md` → section 75. If they refuse, the fallback
+  is a longer whitelist, not a silent change of the consent text.
+- Titles are cut at 80 characters. A long video title keeps its first ~79
+  characters and loses the tail; the site name usually sits at the end, so a cut
+  title may no longer say which site it was. Accepted: the executable is still
+  recorded beside it.
+- A day of browsing now produces many distinct contexts instead of a handful of
+  sites. The timeline reads as a list of pages, which is what was asked for.
+- The dashboard and the tray tooltip already render `context` as free text; no
+  layout change was needed.
+
+### Tests
+
+`tests/test_browser_context.py` (new, replaces `test_site_label.py`),
+`tests/test_bidi_window_titles.py` (the label is now the whole title),
+`tests/test_meeting_detect.py` (stored context),
+`tests/test_privacy_consent_version.py` (the notice names the page title and no
+longer denies it).

@@ -402,8 +402,8 @@ def test_browser_events_carry_the_tab_label(tmp_path) -> None:
 
     rows = db.get_input_events_with_context(0, 2_000_000_000)
     assert rows, "expected recorded activity"
-    # 2026-12-10 D8: the recognised site is stored, never the page text.
-    assert all(row[5] == "Google Docs" for row in rows)
+    # Decision 75: the page title itself is stored, browser name stripped.
+    assert all(row[5] == "Quarterly report - Google Docs" for row in rows)
 
     # The tray summary names the tab, not only the executable.
     tracker._today_app_usage = [

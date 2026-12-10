@@ -44,8 +44,8 @@ CREATE TABLE IF NOT EXISTS input_events (
     remote_attendance_id TEXT,
     remote_project_id TEXT,
     remote_project_name TEXT,
-    -- v13: label of the foreground surface: a recognised site name (YouTube,
-    -- Gmail...) or a meeting provider, never a page title (2026-12-10 D1/D8).
+    -- v13: label of the foreground surface: the browser page title (capped at
+    -- 80 chars) or a meeting provider, never a URL (2026-12-11 decision 75).
     -- Uploaded only when the Server advertises activityContextEnabled.
     context TEXT
 );
@@ -808,9 +808,10 @@ class Database:
     ) -> bool:
         """Record a single timestamp, active app, source, and project into input_events.
 
-        ``context`` is the label of the foreground surface: a recognised site
-        name or a meeting provider, never a page title (2026-12-10 D1/D8). The
-        Server receives it only when it advertises ``activityContextEnabled``.
+        ``context`` is the label of the foreground surface: the browser page
+        title (capped at 80 characters) or a meeting provider, never a URL
+        (2026-12-11 decision 75). The Server receives it only when it
+        advertises ``activityContextEnabled``.
         """
         def op(conn: sqlite3.Connection) -> bool:
             cursor = conn.cursor()

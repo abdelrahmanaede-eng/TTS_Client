@@ -27,15 +27,16 @@ def test_browser_suffix_is_removed_through_a_bidi_wrapper() -> None:
 
 
 def test_unread_counter_is_removed_through_a_bidi_wrapper() -> None:
-    # 2026-12-10 D8: only a recognised site is a label, so the site here is YouTube.
+    # Decision 75: the page title itself is the label — counter and bidi marks go,
+    # the rest stays, so the timeline can say which page was open.
     title = "\u202b(31) بث مباشر - YouTube\u202c"
-    assert context_label("chrome.exe", title) == "YouTube"
+    assert context_label("chrome.exe", title) == "بث مباشر - YouTube"
 
 
 def test_label_carries_no_invisible_controls() -> None:
     title = "\u202aCommits · HR_Project_Ai | GitHub - Google Chrome\u202c"
     label = context_label("chrome.exe", title)
-    assert label == "GitHub"
+    assert label == "Commits · HR_Project_Ai | GitHub"
     assert not any(0x200B <= ord(ch) <= 0x200F or 0x202A <= ord(ch) <= 0x202E for ch in label)
 
 
