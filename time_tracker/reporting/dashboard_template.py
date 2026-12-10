@@ -1349,7 +1349,9 @@ const I18N = {
     "unit.min": "min",
     "unit.sec": "s",
     "unit.hShort": "h",
-    "unit.mShort": "m"
+    "unit.mShort": "m",
+    "time.am": "AM",
+    "time.pm": "PM"
   },
   ar: {
     "app.subtitle": "لوحة خادم TTS الرسمي (معتمدة)",
@@ -1519,7 +1521,9 @@ const I18N = {
     "unit.min": "دقيقة",
     "unit.sec": "ث",
     "unit.hShort": "س",
-    "unit.mShort": "د"
+    "unit.mShort": "د",
+    "time.am": "ص",
+    "time.pm": "م"
   }
 };
 
@@ -1554,6 +1558,47 @@ const WEEKDAYS = {
 };
 
 function pad2(n) { return (n < 10 ? '0' : '') + n; }
+// Clock times the way people read them: "1:05 PM", never "13:05". One place to
+// change and one place to test — the KPI cards, the chart axis, the timeline
+// ruler and the block tooltips all come through here. Arabic gets ص/م, and the
+// run is wrapped in an LTR isolate so "1:05 م" is not reordered by the RTL
+// paragraph it sits in.
+function clockSuffix(hour) { return hour < 12 ? t('time.am') : t('time.pm'); }
+function fmtClock(d, withSeconds) {
+  if (!d || isNaN(d.getTime())) return '';
+  const h = d.getHours();
+  let out = (h % 12 || 12) + ':' + pad2(d.getMinutes());
+  if (withSeconds) out += ':' + pad2(d.getSeconds());
+  out += ' ' + clockSuffix(h);
+  return out;
+}
+function fmtClockHour(hour) {
+  const h = ((Number(hour) % 24) + 24) % 24;
+  const out = (h % 12 || 12) + ' ' + clockSuffix(h);
+  return out;
+}
+// A Server block carries both the epoch second and a pre-rendered label; the
+// epoch wins so the tooltip follows the language toggle.
+function fmtClockTs(ts, fallback) {
+  const n = Number(ts);
+  if (!isFinite(n) || n <= 0) return fallback || '';
+  return fmtClock(new Date(n * 1000));
+}
+// The Server sends a session's start/end already formatted ("13:00", sometimes
+// "13:00:00"). Convert only what is unambiguously a 24-hour clock and leave
+// everything else exactly as it arrived — a value we cannot read is better shown
+// untouched than guessed at.
+function fmtClockText(value) {
+  const s = String(value === null || value === undefined ? '' : value).trim();
+  const m = s.match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?$/);
+  if (!m) return s;
+  const h = Number(m[1]);
+  if (h > 23) return s;
+  let out = (h % 12 || 12) + ':' + m[2];
+  if (m[3]) out += ':' + m[3];
+  out += ' ' + clockSuffix(h);
+  return out;
+}
 
 // Locale-independent date formatting: never leaks the OS AM/PM markers.
 function parseDay(dateStr) {
@@ -1597,7 +1642,7 @@ function fmtDateTime(value) {
   const d = (value instanceof Date) ? value : new Date(value);
   if (!d || isNaN(d.getTime())) return '';
   return d.getDate() + ' ' + MONTHS[LANG][d.getMonth()] + ' ' + d.getFullYear() +
-    ' · ' + pad2(d.getHours()) + ':' + pad2(d.getMinutes());
+    ' · ' + fmtClock(d);
 }
 // Server durations arrive as "2h 09m"; only the units are localised, and the
 // Arabic form is wrapped in a right-to-left isolate. An LTR isolate (U+2066)
@@ -1684,7 +1729,7 @@ function getEmptyDay(dateStr) {
     app_colors: {},
     hourly: Array.from({ length: 24 }, (_, i) => ({
       hour: i,
-      label: pad2(i) + ':00',
+      label: fmtClockHour(i),
       worked_min: 0, meeting_min: 0, overtime_min: 0, break_min: 0, total_active_min: 0
     })),
     status_blocks: [],
@@ -2322,8 +2367,8 @@ function renderSessions() {
     tr.innerHTML =
       '<td><span class="badge badge-' + esc(cat) + '">' + esc(badgeText) + '</span></td>' +
       '<td><strong>' + esc(s.source) + '</strong>' + extraHtml + '</td>' +
-      '<td>' + esc(s.start) + '</td>' +
-      '<td>' + esc(s.end) + '</td>' +
+      '<td>' + esc(fmtClockText(s.start)) + '</td>' +
+      '<td>' + esc(fmtClockText(s.end)) + '</td>' +
       '<td>' + esc(durDisplay) + '</td>' +
       '<td>' + (esc(s.note) || '—') + '</td>' +
       '<td>' + (esc(s.reason) || '—') + '</td>';
@@ -2381,7 +2426,7 @@ function renderTimeline() {
         d.className = 'timeline-ruler-hour';
         d.style.left = Math.min(99, pct) + '%';
         if (pct > 90) d.style.transform = 'translateX(-100%)';
-        d.textContent = pad2(new Date(time).getHours()) + ':00';
+        d.textContent = fmtClockHour(new Date(time).getHours());
         ruler.appendChild(d);
       }
       const last = document.createElement('div');
@@ -2397,7 +2442,7 @@ function renderTimeline() {
         d.className = 'timeline-ruler-hour';
         d.style.left = (i / 24) * 100 + '%';
         if (i === 24) d.style.transform = 'translateX(-100%)';
-        d.textContent = pad2(i) + ':00';
+        d.textContent = fmtClockHour(i);
         ruler.appendChild(d);
       }
     }
@@ -2430,7 +2475,8 @@ function renderTimeline() {
             : '';
           showTooltip(e,
             '<strong>' + esc(inlineName) + '</strong><br>' +
-            esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
+            esc(fmtClockTs(b.start_ts, b.start_time)) + ' → ' +
+            esc(fmtClockTs(b.end_ts, b.end_time)) + '<br>' +
             esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min')) +
             (b.note ? '<br>' + esc(t('tip.note')) + ': ' + esc(b.note) : '') +
             (b.reason ? '<br>' + esc(t('tip.reason')) + ': ' + esc(b.reason) : '') +
@@ -2464,7 +2510,8 @@ function renderTimeline() {
         el.addEventListener('mouseenter', e => {
           showTooltip(e,
             '<strong>' + esc(label) + '</strong><br>' +
-            esc(b.start_time) + ' → ' + esc(b.end_time) + '<br>' +
+            esc(fmtClockTs(b.start_ts, b.start_time)) + ' → ' +
+            esc(fmtClockTs(b.end_ts, b.end_time)) + '<br>' +
             esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min')) +
             (b.context ? '' : '<br><span style="color:var(--text-faint)">' + esc(t('tip.noTabLabel')) + '</span>')
           );

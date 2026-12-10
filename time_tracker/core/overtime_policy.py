@@ -34,6 +34,7 @@ from datetime import datetime, timezone
 from typing import Iterable
 
 from .remote_eligibility import as_utc, plan_active_window, plan_time_zone
+from ..localization.clock import fmt_clock
 
 logger = logging.getLogger(__name__)
 
@@ -79,18 +80,27 @@ def plan_for_project(plans: Iterable[object] | None, project_id: object) -> obje
     return None
 
 
-def window_label(plan: object | None, start_utc: datetime, end_utc: datetime) -> str:
-    """``"13:00-17:00"`` in the project's own zone (the machine's if unknown)."""
+def window_label(
+    plan: object | None,
+    start_utc: datetime,
+    end_utc: datetime,
+    lang: str = "en",
+) -> str:
+    """``"1:00 PM-5:00 PM"`` in the project's own zone (the machine's if unknown)."""
     tz = plan_time_zone(plan)
 
     def clock(value: datetime) -> str:
         local = value.astimezone(tz) if tz is not None else value.astimezone()
-        return local.strftime("%H:%M")
+        return fmt_clock(local, lang)
 
     return f"{clock(start_utc)}-{clock(end_utc)}"
 
 
-def working_window(plan: object | None, now_utc: datetime) -> WorkingWindow | None:
+def working_window(
+    plan: object | None,
+    now_utc: datetime,
+    lang: str = "en",
+) -> WorkingWindow | None:
     """The project's window **when ``now`` is inside it**, else ``None``.
 
     ``None`` means "not working hours now" and covers every reason the window
@@ -107,7 +117,7 @@ def working_window(plan: object | None, now_utc: datetime) -> WorkingWindow | No
     start, end = plan_active_window(plan, now_utc)
     if start is None or end is None:
         return None
-    return WorkingWindow(start, end, window_label(plan, start, end))
+    return WorkingWindow(start, end, window_label(plan, start, end, lang))
 
 
 def evaluate_overtime_request(
@@ -117,6 +127,7 @@ def evaluate_overtime_request(
     clocked_in_project: str | None = None,
     plan: object | None = None,
     project_name: str | None = None,
+    lang: str = "en",
 ) -> OvertimeVerdict:
     """Decide whether an overtime request may be filed for ``project_name``.
 
@@ -131,7 +142,7 @@ def evaluate_overtime_request(
             project_name=project_name,
             clocked_in_project=clocked_in_project,
         )
-    window = working_window(plan, now_utc)
+    window = working_window(plan, now_utc, lang)
     if window is not None:
         return OvertimeVerdict(
             allowed=False,
@@ -146,10 +157,11 @@ def in_hours_projects(
     plans: Iterable[object] | None,
     options: Iterable[object],
     now_utc: datetime,
+    lang: str = "en",
 ) -> tuple[list[object], list[str]]:
     """Split clock-in options into ``(allowed_now, in_working_hours_labels)``.
 
-    The labels are ready for the message: ``"Remote Project (13:00-17:00)"``.
+    The labels are ready for the message: ``"Remote Project (1:00 PM-5:00 PM)"``.
     An option whose plan is unknown stays allowed — the Server remains the
     authority for a project the Desktop has no schedule for.
     """
@@ -157,7 +169,7 @@ def in_hours_projects(
     blocked: list[str] = []
     for option in options:
         plan = plan_for_project(plans, getattr(option, "project_id", None))
-        window = working_window(plan, now_utc)
+        window = working_window(plan, now_utc, lang)
         if window is None:
             allowed.append(option)
             continue

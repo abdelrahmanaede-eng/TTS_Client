@@ -50,6 +50,7 @@ from time_tracker.core.config import (
 )
 from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
 from time_tracker.core.database import Database
+from time_tracker.localization.clock import fmt_clock, fmt_clock_hour
 from time_tracker.system.tts_api import (
     TimelineSegment,
     TrackerApiError,
@@ -112,7 +113,7 @@ def _timeline_window_from_segments(
 
     def _fmt_hm(ts: int) -> str:
         try:
-            return datetime.fromtimestamp(ts).strftime("%H:%M")
+            return fmt_clock(datetime.fromtimestamp(ts))
         except (OSError, OverflowError, ValueError):
             return ""
 
@@ -225,7 +226,7 @@ def _build_blocks_from_timeline(
 
     def _fmt(ts: int) -> str:
         try:
-            return datetime.fromtimestamp(ts).strftime("%H:%M")
+            return fmt_clock(datetime.fromtimestamp(ts))
         except (OSError, OverflowError, ValueError):
             return "--:--"
 
@@ -315,7 +316,7 @@ def _empty_day_payload(target_date: date) -> dict[str, Any]:
         "hourly": [
             {
                 "hour": h,
-                "label": f"{h:02d}:00",
+                "label": fmt_clock_hour(h),
                 "worked_min": 0.0,
                 "meeting_min": 0.0,
                 "overtime_min": 0.0,

@@ -463,7 +463,7 @@ def test_picker_explains_when_every_project_is_inside_its_working_hours(
     assert infos == [
         (
             t("overtime.not_available_title", "en"),
-            t("overtime.working_hours_blocked", "en", projects="Remote Project (09:00-17:00)"),
+            t("overtime.working_hours_blocked", "en", projects="Remote Project (9:00 AM-5:00 PM)"),
         )
     ]
 
@@ -486,7 +486,7 @@ def test_submit_refuses_when_the_working_day_started_meanwhile(
     api.create_overtime_request.assert_not_called()
     api.clock_in_remote_overtime.assert_not_called()
     assert errors == [
-        t("overtime.working_hours_blocked", "en", projects="Remote Project (13:00-17:00)")
+        t("overtime.working_hours_blocked", "en", projects="Remote Project (1:00 PM-5:00 PM)")
     ]
 
 

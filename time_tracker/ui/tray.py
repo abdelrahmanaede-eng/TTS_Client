@@ -69,6 +69,7 @@ from time_tracker.ui.dialogs import (
     win32_message_box,
 )
 from time_tracker.localization.i18n import t
+from time_tracker.localization.clock import fmt_clock
 from time_tracker.system.logging_setup import (
     create_diagnostics_bundle,
     describe_exception,
@@ -602,14 +603,14 @@ class TrayApp:
         return t(f"reason_{reason}", lang)
 
     def _last_sync_text(self) -> str:
-        """``HH:MM`` of the last upload that sent something, in local time."""
+        """``1:05 PM`` of the last upload that sent something, in local time."""
         uploader = getattr(self, "_remote_uploader", None)
         stamp = getattr(uploader, "last_success_utc", None)
         lang = self.config.language
         if stamp is None:
             return t("erp_last_sync_never", lang)
         try:
-            return stamp.astimezone().strftime("%H:%M")
+            return fmt_clock(stamp.astimezone(), lang)
         except (AttributeError, OSError, ValueError):
             return t("erp_last_sync_never", lang)
 
@@ -3428,7 +3429,7 @@ class TrayApp:
         file overtime for an hour the project already pays for.
         """
         plan = plan_for_project(plans, getattr(option, "project_id", None))
-        window = working_window(plan, utc_now())
+        window = working_window(plan, utc_now(), self.config.language)
         if window is None:
             return None
         name = str(getattr(option, "name", "") or "").strip() or str(option.project_id)
@@ -3564,7 +3565,7 @@ class TrayApp:
         # project that is inside its working hours right now is not an overtime
         # project at all — it is where the employee should clock in and work.
         options, in_hours = in_hours_projects(
-            self._overtime_plans(api_client), options, utc_now()
+            self._overtime_plans(api_client), options, utc_now(), self.config.language
         )
         if in_hours:
             logger.info(

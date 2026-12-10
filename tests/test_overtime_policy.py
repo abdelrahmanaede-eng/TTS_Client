@@ -71,7 +71,7 @@ class TestWorkingWindow:
         assert window is not None
         assert window.start_utc == _at(13)
         assert window.end_utc == _at(17)
-        assert window.label == "13:00-17:00"
+        assert window.label == "1:00 PM-5:00 PM"
 
     @pytest.mark.parametrize("hour,minute", [(12, 59), (17, 0), (18, 30), (8, 0)])
     def test_any_moment_outside_the_shift_is_overtime(self, hour: int, minute: int) -> None:
@@ -96,7 +96,7 @@ class TestWorkingWindow:
         assert working_window(plan, _at(23)) is not None
         after_midnight = working_window(plan, datetime(2026, 12, 8, 2, tzinfo=timezone.utc))
         assert after_midnight is not None
-        assert after_midnight.label == "22:00-06:00"
+        assert after_midnight.label == "10:00 PM-6:00 AM"
         # 06:00 is the end of the window, and 15:00 is outside it.
         assert working_window(plan, datetime(2026, 12, 8, 6, tzinfo=timezone.utc)) is None
         assert working_window(plan, _at(15)) is None
@@ -112,7 +112,7 @@ class TestWorkingWindow:
         assert window is not None
         assert window.start_utc == _at(11)
         assert window.end_utc == _at(15)
-        assert window.label == "13:00-17:00"
+        assert window.label == "1:00 PM-5:00 PM"
 
     def test_an_unusable_zone_still_yields_a_window(self) -> None:
         plan = _plan(time_zone_id="Not/AZone")
@@ -162,7 +162,7 @@ class TestEvaluateOvertimeRequest:
         assert verdict.allowed is False
         assert verdict.reason == WORKING_HOURS
         assert verdict.window is not None
-        assert verdict.window.label == "13:00-17:00"
+        assert verdict.window.label == "1:00 PM-5:00 PM"
 
     def test_after_the_shift_the_request_is_allowed(self) -> None:
         verdict = evaluate_overtime_request(
@@ -192,7 +192,7 @@ class TestInHoursProjects:
         allowed, blocked = in_hours_projects(plans, options, _at(15))
 
         assert [option.project_id for option in allowed] == [456]
-        assert blocked == ["Remote Project (13:00-17:00)"]
+        assert blocked == ["Remote Project (1:00 PM-5:00 PM)"]
 
     def test_a_project_without_a_plan_stays_available(self) -> None:
         allowed, blocked = in_hours_projects([], [self._option(123, "Remote Project")], _at(15))
@@ -207,7 +207,7 @@ class TestInHoursProjects:
         allowed, blocked = in_hours_projects(plans, options, _at(15))
 
         assert allowed == []
-        assert blocked == ["Remote Project (09:00-17:00)"]
+        assert blocked == ["Remote Project (9:00 AM-5:00 PM)"]
 
 
 def test_utc_now_is_aware() -> None:

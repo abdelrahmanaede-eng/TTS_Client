@@ -3474,3 +3474,51 @@ product owner did not ask for.
 `tests/test_meeting_detect.py` (stored context),
 `tests/test_privacy_consent_version.py` (the notice names the page title and no
 longer denies it).
+
+## 76. A clock time says four o'clock, not sixteen (2026-12-11)
+
+### Report
+
+> «ينفع موجود الوقت دا يظهر عندي في البرنامج كلو بطريقة 1 AM او 1:00 PM بدل 16
+> و 17 محدش فاهم حاجة و خصوصا في العرض في ال dashboard عندي»
+
+Every user-facing clock string was `%H:%M`. On a timeline that reads as a
+timesheet column, not as a day: `16:00`, `17:30`, and the working-hours label
+`13:00-17:00`. The reader subtracts twelve in their head before recognising the
+hour, and the Arabic notice made it worse by pairing `13:00` with Arabic prose.
+
+### Decision
+
+- One helper, `time_tracker/localization/clock.py`: `fmt_clock(moment, lang)`
+  returns `1:05 PM` (English) or `1:05 م` (Arabic), and `fmt_clock_hour(hour)`
+  returns `2 PM` for axis ticks. Midnight is `12:00 AM`, noon `12:00 PM` —
+  `hour % 12 or 12`, the one case a modulo alone gets wrong.
+- The dashboard has the matching `fmtClock` / `fmtClockHour` / `fmtClockTs` /
+  `fmtClockText` in `dashboard_template.py`. `fmtClockText` converts a Server
+  string only when it is unambiguously a 24-hour clock (`13:00`, `13:00:00`);
+  anything else is shown exactly as it arrived, because guessing is worse than
+  leaving a value alone.
+- Converted: the dashboard refresh/finalised timestamps, the hourly chart axis,
+  the timeline ruler, the block tooltips, the sessions table, the tray's last
+  sync, the banner's "started at", and the working-hours label.
+- **Not** converted: log lines, API payloads (UTC ISO-8601), database stamps and
+  the shift-window logs. A log read at 2 AM must not be ambiguous, and a wire
+  format is not a display.
+- No isolate character is used around the Arabic form. The RTL paragraph already
+  puts the suffix where a reader expects it, and an LTR isolate (`U+2066`) is
+  forbidden by `test_visualizer` — it reorders the Arabic duration units.
+
+### Consequences
+
+- Axis labels get shorter (`2 PM` instead of `14:00`), so fewer ticks collide.
+- `13:00-17:00` in a blocked-project message is now `1:00 PM-5:00 PM`; the
+  Server still receives and stores UTC epochs, so nothing on the wire changed.
+- A Server that sends a session start in some other shape keeps its own
+  formatting rather than being reinterpreted.
+
+### Tests
+
+`tests/test_clock_format.py` (new, 21): midnight and noon, the Arabic suffixes,
+the unknown-language fallback, hour wrapping, the working-hours label, and a
+guard that no display module still calls `%H:%M` itself. `test_overtime_policy`
+and `test_tray_overtime` updated to the new label.

@@ -16,6 +16,7 @@ from typing import Callable
 
 from time_tracker.core.away_clockout import AUTO_CLOCKOUT_GRACE_SECONDS
 from time_tracker.localization.i18n import t
+from time_tracker.localization.clock import fmt_clock
 
 logger = logging.getLogger(__name__)
 
@@ -393,7 +394,7 @@ class MissingClockinBanner:
             started_text = t(
                 "banner_remote_started_at",
                 lang,
-                time=started_at.astimezone().strftime("%H:%M"),
+                time=fmt_clock(started_at.astimezone(), lang),
             )
 
         self._status_label = tk.Label(
