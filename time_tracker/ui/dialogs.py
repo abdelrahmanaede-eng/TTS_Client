@@ -3391,6 +3391,14 @@ def show_remote_overtime_dialog_async(
                 f"{option.name} (#{option.project_id})" for option in options
             ]
             selected = tk.StringVar()
+            # The Combobox keeps only the *name* of the Tcl variable, never the
+            # Python object. A local StringVar is therefore garbage-collected the
+            # moment ``_show`` returns — and Tk unsets the variable with it, so
+            # the field opened empty and Start answered "Select a project before
+            # starting overtime" even with one project offered (bug F9, E2E
+            # 2026-12-11). ``submit`` never read ``selected`` either, so nothing
+            # else kept it alive. Hold it on the window instead.
+            win._project_var = selected
             combo = ttk.Combobox(
                 body,
                 textvariable=selected,
