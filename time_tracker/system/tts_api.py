@@ -664,6 +664,34 @@ class TrackerApiClient:
         )
         return parse_projects(payload)
 
+    def get_employee_display_name(self) -> str | None:
+        """The signed-in employee's own name, or ``None``.
+
+        ``GET /api/employees/{userId}`` with the id from the session, never from
+        a caller-supplied argument. The login reply carries the handle
+        (``e2e.remote``) and the email but no name, so the tray had nothing
+        better to show (E2E finding F2, 2026-12-11). ``displayName`` is the
+        Server's own answer — first + last name, falling back to the handle —
+        and the route answers the employee himself without an HR permission
+        (``IsSelf``), so the tracker token is enough.
+
+        The whole record is HR data; only the name is read, and only this name
+        is kept.
+        """
+        employee_id = _optional_id(self.session.user_id)
+        if employee_id is None:
+            return None
+        payload = self._authorized_request(
+            "GET",
+            f"/api/employees/{urllib.parse.quote(employee_id, safe='')}",
+        )
+        if not isinstance(payload, dict):
+            return None
+        name = payload.get("displayName")
+        if not isinstance(name, str):
+            return None
+        return name.strip() or None
+
     def get_clock_in_options(self) -> list[TrackerProjectOption]:
         """Fetch the projects the employee is allowed to clock in to (FR-01.3).
 

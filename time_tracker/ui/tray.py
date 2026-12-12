@@ -433,6 +433,15 @@ class TrayApp:
         self._attendance_state: TrackerAttendanceState | None = None
         self._attendance_state_status = "loading" if api_client else "not_connected"
         self._attendance_state_received_monotonic: float | None = None
+        #: The employee's real name (``GET /api/employees/{userId}``). The login
+        #: reply has the handle and the email only, so the tray showed
+        #: ``e2e.remote`` instead of the name (E2E finding F2, 2026-12-11). Read
+        #: once per sign-in; ``None`` until it arrives, and it never blocks the
+        #: menu — the handle stays as the fallback.
+        self._employee_display_name: str | None = None
+        #: The employee id that name belongs to, so a sign-in as somebody else
+        #: never shows the previous name.
+        self._employee_name_user_id: str | None = None
         self._clockout_notifications_seen: set[str] = set()
         self._notified_remote_active_ids: set[str] = set()
         #: Remote sessions already reported as "the project's desktop tracker is
@@ -624,12 +633,18 @@ class TrayApp:
         with self._server_state_lock:
             state = self._server_load_state
             snapshot = self._server_snapshot
+            display_name = self._employee_display_name
 
         session = self.api_client.session if self.api_client is not None else self.auth_session
         email = (session.email if session else None) or (session.profile.email if session else "")
         username = session.username if session else None
-        employee = username or email or t("erp_value_unavailable", self.config.language)
-        if username and email and username.casefold() != email.casefold():
+        # The real name first: the handle and the email are what the Server
+        # sends with the login, and they were all the tray had (F2). They stay as
+        # the fallback so an unreachable employee route never empties the row.
+        employee = display_name or username or email or t(
+            "erp_value_unavailable", self.config.language
+        )
+        if display_name is None and username and email and username.casefold() != email.casefold():
             employee = f"{username} ({email})"
 
         if state == "loading":
@@ -2069,6 +2084,42 @@ class TrayApp:
             return None
         return parsed.astimezone(timezone.utc)
 
+    def _refresh_employee_name(self, api_client: Any) -> None:
+        """Cache the employee's real name for the tray; never fails the Hello load.
+
+        The login reply carries the handle and the email, not the name, so the
+        tray showed ``e2e.remote`` (E2E finding F2, 2026-12-11). One read per
+        sign-in is enough — the name does not change while the app runs — and a
+        Server that does not answer it (or an older build without the route)
+        leaves the handle in place, which is exactly what the tray showed before.
+
+        The name is kept with the employee id it belongs to: a sign-in as
+        somebody else on the same device reads it again instead of showing the
+        previous employee's name.
+        """
+        user_id = getattr(getattr(api_client, "session", None), "user_id", None)
+        with self._server_state_lock:
+            if self._employee_display_name and self._employee_name_user_id == user_id:
+                return
+        try:
+            name = api_client.get_employee_display_name()
+        except Exception as exc:
+            log_throttled(
+                logger,
+                logging.INFO,
+                "tts_employee_name",
+                "Could not load the employee name: %s",
+                exc,
+            )
+            return
+        if not name:
+            return
+        with self._server_state_lock:
+            self._employee_display_name = name
+            self._employee_name_user_id = user_id
+        logger.info("Employee name loaded: %s", name)
+        self._on_server_state_change()
+
     def _refresh_remote_plans(self, api_client: Any) -> None:
         """Cache the per-project attendance plans; never fails the Hello load.
 
@@ -3108,6 +3159,7 @@ class TrayApp:
             self._apply_server_settings(snapshot.settings)
             if load_hello:
                 self._refresh_remote_plans(api_client)
+                self._refresh_employee_name(api_client)
             # The same Hello news the hub path announces: with the hub down (or
             # before it reconnects) this HTTP Hello is the only place a closed
             # session or an overtime decision arrives (INT-037).

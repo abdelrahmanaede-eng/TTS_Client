@@ -19,10 +19,12 @@ from time_tracker.core.remote_upload import RemoteUploader
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.localization.i18n import t
 from time_tracker.system.tts_api import (
+    TrackerApiError,
     TrackerHelloData,
     TrackerProjectOption,
     TrackerServerSettings,
 )
+from time_tracker.system.tts_auth import TrackerAuthProfile, TrackerAuthSession
 from time_tracker.ui.tray import TrayApp
 
 OPTION = TrackerProjectOption(
@@ -138,6 +140,70 @@ def test_last_sync_says_never_before_the_first_upload(tmp_path: Path) -> None:
     app._remote_uploader = MagicMock(last_success_utc=None)
 
     assert app._last_sync_text() == t("erp_last_sync_never", "en")
+
+
+# ----------------------------------------------------------------------
+# F2 — the employee row shows the name, not the login handle
+# ----------------------------------------------------------------------
+def _employee_row(app: TrayApp) -> str:
+    def mt(key: str, lang_arg: str | None = None, **kwargs: object) -> str:
+        return t(key, lang_arg or "en", **kwargs)
+
+    labels = [str(getattr(item, "text", "")) for item in app._build_server_submenu(mt).items]
+    return next(label for label in labels if label.startswith("Employee:"))
+
+
+def test_the_employee_row_shows_the_name(tmp_path: Path) -> None:
+    app, _api, _db = _make_tray(tmp_path)
+    app.api_client = None
+    app.auth_session = TrackerAuthSession(
+        TrackerAuthProfile("tenant", "e2e.remote@bussma.com", "device-id", "device-token", "https://x"),
+        "access-token",
+        None,
+        "employee-1",
+        "e2e.remote",
+        "e2e.remote@bussma.com",
+    )
+    app._employee_display_name = "Rana Remote"
+
+    assert _employee_row(app) == "Employee: Rana Remote"
+
+
+def test_the_employee_row_falls_back_to_the_handle(tmp_path: Path) -> None:
+    """Until the name arrives (or on a Server that has none) the row is unchanged."""
+    app, _api, _db = _make_tray(tmp_path)
+    app.api_client = None
+    app.auth_session = TrackerAuthSession(
+        TrackerAuthProfile("tenant", "e2e.remote@bussma.com", "device-id", "device-token", "https://x"),
+        "access-token",
+        None,
+        "employee-1",
+        "e2e.remote",
+        "e2e.remote@bussma.com",
+    )
+
+    assert _employee_row(app) == "Employee: e2e.remote (e2e.remote@bussma.com)"
+
+
+def test_the_name_is_read_once_per_sign_in(tmp_path: Path) -> None:
+    app, api, _db = _make_tray(tmp_path)
+    api.get_employee_display_name.return_value = "Rana Remote"
+
+    app._refresh_employee_name(api)
+    app._refresh_employee_name(api)
+
+    assert app._employee_display_name == "Rana Remote"
+    api.get_employee_display_name.assert_called_once()
+
+
+def test_a_failed_name_read_leaves_the_handle_in_place(tmp_path: Path) -> None:
+    app, api, _db = _make_tray(tmp_path)
+    api.get_employee_display_name.side_effect = TrackerApiError(404, "employee.not_found", "No such employee.")
+
+    app._refresh_employee_name(api)
+
+    assert app._employee_display_name is None
+
 
 
 # ----------------------------------------------------------------------

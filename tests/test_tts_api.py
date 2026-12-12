@@ -1181,3 +1181,49 @@ def test_every_attendance_plan_is_read_across_pages(
 
     assert [plan.project_id for plan in plans] == [str(index) for index in range(1, 13)]
     assert len(requested) == 2
+
+
+def test_employee_display_name_is_read_from_the_signed_in_employee(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """F2: the tray needs the name, and the Server answers it for the employee."""
+    captured: dict[str, object] = {}
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["request"] = request
+        return _Response({"id": "employee-1", "displayName": "  Rana Remote  ", "email": "x@y"})
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+
+    name = tts_api.TrackerApiClient(_session()).get_employee_display_name()
+
+    request = captured["request"]
+    assert request.full_url == "https://apiv2.bussma.com/api/employees/employee-1"
+    assert request.get_method() == "GET"
+    assert request.get_header("Authorization") == "Bearer access-token"
+    assert request.get_header("X-tenant") == "tenant"
+    assert name == "Rana Remote"
+
+
+@pytest.mark.parametrize("payload", [{"displayName": ""}, {"displayName": None}, {"id": "employee-1"}, []])
+def test_employee_display_name_is_none_when_the_server_has_none(
+    monkeypatch: pytest.MonkeyPatch, payload: object
+) -> None:
+    monkeypatch.setattr(tts_api, "urlopen", lambda request, timeout: _Response(payload))
+
+    assert tts_api.TrackerApiClient(_session()).get_employee_display_name() is None
+
+
+def test_employee_display_name_is_not_requested_without_a_user_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session with no employee id cannot be pointed at somebody else's record."""
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:  # pragma: no cover - must not run
+        raise AssertionError("no request is sent without an employee id")
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    session = _session()
+    without_id = TrackerAuthSession(session.profile, "access-token", None, None, "Employee One", session.email)
+
+    assert tts_api.TrackerApiClient(without_id).get_employee_display_name() is None
