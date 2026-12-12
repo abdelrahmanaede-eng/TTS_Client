@@ -65,13 +65,14 @@ logger = logging.getLogger(__name__)
 def get_dashboard_html_path() -> Path:
     """Return path for the local visual dashboard HTML file.
 
-    Checks user Documents first, but falls back gracefully to AppData or Temp
-    if Documents is restricted by enterprise Group Policy, offline network redirection,
-    or insufficient write permissions.
+    The app data folder comes first: ``Documents\\TimeTracker`` is shared by
+    every profile on the machine, so a second profile (or a test run) overwrote
+    the first one's dashboard (bug F4, E2E 2026-12-11). Documents stays as the
+    fallback for an install where AppData is unwritable, and Temp last.
     """
     candidates = [
-        Path.home() / "Documents" / "TimeTracker",
         get_app_dir() / "Dashboard",
+        Path.home() / "Documents" / "TimeTracker",
         Path(tempfile.gettempdir()) / "TimeTracker",
     ]
     fallback = Path(tempfile.gettempdir()) / "TimeTracker"

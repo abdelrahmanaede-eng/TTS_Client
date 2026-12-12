@@ -561,10 +561,16 @@ def _system_report(extra: dict[str, Any] | None) -> str:
 
 
 def get_diagnostics_dir() -> Path:
-    """Where diagnostics bundles are written (Documents, app dir, temp)."""
+    """Where diagnostics bundles are written (app dir, Documents, temp).
+
+    The app data folder comes first: ``Documents\\TimeTracker\\Diagnostics`` is
+    shared by every profile on the machine, so two profiles overwrote each
+    other's bundles (bug F4, E2E 2026-12-11). Documents stays as the fallback
+    for an install where AppData is unwritable, and Temp last.
+    """
     candidates = [
-        Path.home() / "Documents" / "TimeTracker" / "Diagnostics",
         get_app_dir() / "Diagnostics",
+        Path.home() / "Documents" / "TimeTracker" / "Diagnostics",
         Path(tempfile.gettempdir()) / "TimeTracker" / "Diagnostics",
     ]
     return resolve_writable_dir(candidates, candidates[-1])
