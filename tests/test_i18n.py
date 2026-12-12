@@ -1,5 +1,6 @@
 """Unit tests for the internationalization (i18n) module."""
 
+import re
 import unittest
 from time_tracker.localization.i18n import TRANSLATIONS, t
 
@@ -53,6 +54,21 @@ class TestI18n(unittest.TestCase):
         # Non-existent key returns key itself
         self.assertEqual(t("non_existent_key_xyz", "en"), "non_existent_key_xyz")
         self.assertEqual(t("non_existent_key_xyz", "ar"), "non_existent_key_xyz")
+
+    def test_menu_labels_escape_the_ampersand(self):
+        """A single ``&`` in a tray menu label is an accelerator, not a character.
+
+        pystray hands the text to a native Win32 menu, which drops the ``&`` and
+        underlines the next character: "Today & totals" rendered as "Today
+        _totals" (bug F1, E2E 2026-12-11). A literal ampersand must be written
+        ``&&``. Only the tray strings need this — a Tk label keeps a bare ``&``.
+        """
+        menu_prefixes = ("menu_", "action_", "erp_")
+        for key, text in TRANSLATIONS["en"].items():
+            if not key.startswith(menu_prefixes):
+                continue
+            single = re.findall(r"(?<!&)&(?!&)", text)
+            self.assertEqual(single, [], f"{key} has an unescaped &: {text!r}")
 
 
 if __name__ == "__main__":

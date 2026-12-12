@@ -32,7 +32,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
 
         # Tray Menu Labels
         "menu_today_worked": "Today: {worked} worked",
-        "menu_summary_group": "Today & totals",
+        # ``&&``, not ``&``: pystray hands this text to a native Win32 menu, where
+        # a single ``&`` marks the next character as the accelerator and eats it.
+        # "Today & totals" therefore showed as "Today _totals" (bug F1, E2E
+        # 2026-12-11) — the space had become the underlined accelerator. Only the
+        # menu strings need this; a Tk label keeps a bare ``&``.
+        "menu_summary_group": "Today && totals",
         "menu_meetings": "Meetings (included in Worked): {time}",
         "menu_breaks": "Break: {time}",
         "menu_overtime": "Overtime: {time}",
