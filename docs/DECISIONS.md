@@ -3522,3 +3522,59 @@ hour, and the Arabic notice made it worse by pairing `13:00` with Arabic prose.
 the unknown-language fallback, hour wrapping, the working-hours label, and a
 guard that no display module still calls `%H:%M` itself. `test_overtime_policy`
 and `test_tray_overtime` updated to the new label.
+
+## 77. The overtime picker offers only what the Server will accept (2026-12-12)
+
+### Report
+
+The end-to-end run of 2026-12-11 (54 cases, 2 failing) found the two bugs in the
+overtime picker:
+
+- **F9** — the project field opened empty and Start answered "Select a project
+  before starting overtime", even with a single project on offer.
+- **F10** — at night the picker offered a 09:00-17:00 project, the employee wrote
+  a reason, and Start answered "outside the allowed before/after shift window".
+
+### Decision
+
+- F9 is a lifetime bug, not a selection bug. `ttk.Combobox` keeps the *name* of
+  its Tcl variable, never the Python `StringVar`; `selected` was a local of
+  `_show()` and `submit()` read `combo.current()` instead of `selected`, so
+  nothing held the object alive. It was collected as soon as `_show` returned and
+  Tk unset the variable with it. The window now holds it (`win._project_var`).
+- F10 is a rule the Desktop was missing. The Server accepts an overtime request
+  from `BeforeShiftWindowMinutes` before a shift starts up to its start, and from
+  its end up to `AfterShiftWindowMinutes` after it (both 120). The Desktop only
+  refused a project *inside* its hours, so anything further out was offered and
+  then refused on submit.
+- `core/overtime_policy.py` gains `shift_windows_around`, `overtime_window` and
+  `outside_window_projects`, mirroring the Server's own loop over yesterday,
+  today and tomorrow. `OVERTIME_WINDOW_MINUTES = 120` carries the Server default:
+  Hello does not send the value, and the Server stays the authority — a project
+  this hides is one it would have refused.
+- The picker applies the rules in order: inside working hours first (that is the
+  message telling the employee to clock in and work), then the shift window. An
+  unknown plan keeps the project selectable, as before.
+- The submit path is left alone. The picker can sit on screen for hours, but the
+  Server's `overtime.outside_window` is already a clear answer there, and a
+  second client-side clock would only add a way to refuse a valid request.
+
+### Consequences
+
+- The blocked-project message is now one of two, and the new one names the shift
+  it is talking about: `Remote Project (9:00 AM-5:00 PM)`.
+- A project the employee used to see and then lose stays hidden, so the reason
+  box is only filled for a request that can actually be filed.
+- Nothing changed on the wire: the Server still receives the same request and
+  still decides.
+
+### Tests
+
+`tests/test_overtime_policy.py` (+13): the before/after boundaries at exactly 120
+minutes and one minute past them, the shift itself, a night shift's window on
+both sides of midnight, an unknown plan and a day off left to the Server, and
+`outside_window_projects` leaving working hours to the other rule.
+`tests/test_tray_overtime.py` (+2, 1 updated): the picker drops a project far from
+its shift with the new message, keeps one exactly two hours away, and the
+working-hours test now uses a shift inside its own window. Full suite: 1174
+passed.

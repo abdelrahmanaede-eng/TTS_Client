@@ -415,7 +415,11 @@ def test_picker_skips_a_project_that_is_inside_its_working_hours(
     with app._server_state_lock:
         app._remote_plans = (
             _plan("123", "13:00", "17:00"),
-            _plan("456", "20:00", "23:00", name="Evening"),
+            # 16:00-23:00, not 20:00-23:00: at 15:00 the evening shift is one
+            # hour away, so it is inside the Server's before-shift window. A
+            # shift five hours away would be dropped by the window rule below
+            # and this test would be measuring the wrong rule.
+            _plan("456", "16:00", "23:00", name="Evening"),
         )
     app._refresh_capture_authority = lambda: True  # type: ignore[method-assign]
     monkeypatch.setattr(
@@ -466,6 +470,76 @@ def test_picker_explains_when_every_project_is_inside_its_working_hours(
             t("overtime.working_hours_blocked", "en", projects="Remote Project (9:00 AM-5:00 PM)"),
         )
     ]
+
+
+def test_picker_skips_a_project_outside_the_before_after_shift_window(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Bug F10 (E2E 2026-12-11): at night the picker offered a 09:00-17:00
+    project, the employee wrote a reason, and Start then said
+    ``overtime.outside_window``. The Server only accepts a request up to two
+    hours before the shift or after it, so the picker must not offer it."""
+    app, api, _ = _make_tray(tmp_path)
+    _clocked_out(app)
+    api.get_clock_in_options.return_value = [OPTION]
+    with app._server_state_lock:
+        app._remote_plans = (_plan("123", "09:00", "17:00"),)
+    app._refresh_capture_authority = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        tray_module, "utc_now", lambda: datetime(2026, 12, 7, 22, 0, tzinfo=timezone.utc)
+    )
+    infos: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_info_dialog_async",
+        lambda title, message, **kwargs: infos.append((title, message)),
+    )
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_overtime_dialog_async",
+        lambda *args, **kwargs: pytest.fail("the project is outside its overtime window"),
+    )
+
+    app._prepare_remote_overtime_dialog_inner()
+
+    assert infos == [
+        (
+            t("overtime.not_available_title", "en"),
+            t(
+                "overtime.shift_window_blocked",
+                "en",
+                projects="Remote Project (9:00 AM-5:00 PM)",
+                before=2,
+                after=2,
+            ),
+        )
+    ]
+
+
+def test_picker_keeps_a_project_whose_shift_is_two_hours_away(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The boundary is the Server's: 120 minutes before the start is still inside
+    # the window, so it must stay selectable.
+    app, api, _ = _make_tray(tmp_path)
+    _clocked_out(app)
+    api.get_clock_in_options.return_value = [OPTION]
+    with app._server_state_lock:
+        app._remote_plans = (_plan("123", "09:00", "17:00"),)
+    app._refresh_capture_authority = lambda: True  # type: ignore[method-assign]
+    monkeypatch.setattr(
+        tray_module, "utc_now", lambda: datetime(2026, 12, 7, 7, 0, tzinfo=timezone.utc)
+    )
+    offered: list[list[int]] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_overtime_dialog_async",
+        lambda options, *args, **kwargs: offered.append([option.project_id for option in options]),
+    )
+
+    app._prepare_remote_overtime_dialog_inner()
+
+    assert offered == [[123]]
 
 
 def test_submit_refuses_when_the_working_day_started_meanwhile(

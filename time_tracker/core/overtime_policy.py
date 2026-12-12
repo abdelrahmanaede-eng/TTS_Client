@@ -30,10 +30,10 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Iterable
 
-from .remote_eligibility import as_utc, plan_active_window, plan_time_zone
+from .remote_eligibility import as_utc, plan_active_window, plan_shift_window, plan_time_zone
 from ..localization.clock import fmt_clock
 
 logger = logging.getLogger(__name__)
@@ -42,6 +42,13 @@ logger = logging.getLogger(__name__)
 CLOCKED_IN = "clocked_in"
 #: The chosen project is inside its own working hours right now.
 WORKING_HOURS = "working_hours"
+#: Minutes before a shift starts, and after it ends, that the Server still
+#: accepts an overtime request in (``Hr:Attendance:Overtime``
+#: ``BeforeShiftWindowMinutes`` / ``AfterShiftWindowMinutes``). Hello does not
+#: carry the value, so the Desktop reads the default the Server ships with. The
+#: Server stays the authority: a project this hides is one it would have refused
+#: with ``overtime.outside_window``.
+OVERTIME_WINDOW_MINUTES = 120
 
 
 @dataclass(frozen=True)
@@ -177,6 +184,136 @@ def in_hours_projects(
             getattr(option, "project_id", "")
         )
         blocked.append(f"{name} ({window.label})")
+    return allowed, blocked
+
+
+@dataclass(frozen=True)
+class OvertimeWindowState:
+    """Whether the Server's before/after-shift window is open for a project.
+
+    ``open`` is ``None`` when the Desktop cannot tell — no plan, or no usable
+    schedule around now — and the caller must keep the project selectable so the
+    Server can still answer. ``shift`` is the shift the answer is about, so a
+    message can print the hours it means.
+    """
+
+    open: bool | None
+    shift: WorkingWindow | None = None
+
+
+def shift_windows_around(
+    plan: object | None,
+    now_utc: datetime,
+    lang: str = "en",
+) -> list[WorkingWindow]:
+    """The shifts of ``plan`` that could own ``now``: today, yesterday, tomorrow.
+
+    The Server looks at the same three days: a night shift is stored on the day
+    it starts, so a shift still running after midnight belongs to yesterday's
+    date and a shift about to start belongs to tomorrow's.
+    """
+    now = as_utc(now_utc)
+    if plan is None or now is None:
+        return []
+    windows: list[WorkingWindow] = []
+    seen: set[tuple[datetime, datetime]] = set()
+    for anchor in (now, now - timedelta(days=1), now + timedelta(days=1)):
+        start, end = plan_shift_window(plan, anchor)
+        if start is None or end is None or (start, end) in seen:
+            continue
+        seen.add((start, end))
+        windows.append(WorkingWindow(start, end, window_label(plan, start, end, lang)))
+    windows.sort(key=lambda window: window.start_utc)
+    return windows
+
+
+def _minutes_from_shift(window: WorkingWindow, now: datetime) -> float:
+    """How far ``now`` is from ``window``: zero inside it, else the nearest edge."""
+    if window.start_utc <= now < window.end_utc:
+        return 0.0
+    if now < window.start_utc:
+        return (window.start_utc - now).total_seconds() / 60
+    return (now - window.end_utc).total_seconds() / 60
+
+
+def overtime_window(
+    plan: object | None,
+    now_utc: datetime,
+    *,
+    before_minutes: int = OVERTIME_WINDOW_MINUTES,
+    after_minutes: int = OVERTIME_WINDOW_MINUTES,
+    lang: str = "en",
+) -> OvertimeWindowState:
+    """Whether an overtime request for ``plan`` falls inside the Server's window.
+
+    The Server accepts a request from ``before_minutes`` before a shift starts
+    up to its start, and from its end up to ``after_minutes`` after it — not in
+    between (that is working time, see :func:`working_window`) and not further
+    out. This is the same arithmetic, asked before the employee picks a project
+    and writes a reason instead of after.
+    """
+    now = as_utc(now_utc)
+    if plan is None or now is None:
+        return OvertimeWindowState(open=None)
+    windows = shift_windows_around(plan, now_utc, lang)
+    if not windows:
+        return OvertimeWindowState(open=None)
+    nearest = min(windows, key=lambda window: _minutes_from_shift(window, now))
+    for window in windows:
+        if before_minutes > 0:
+            opens_at = window.start_utc - timedelta(minutes=before_minutes)
+            if opens_at <= now < window.start_utc:
+                return OvertimeWindowState(open=True, shift=window)
+        if after_minutes > 0:
+            closes_at = window.end_utc + timedelta(minutes=after_minutes)
+            if window.end_utc <= now <= closes_at:
+                return OvertimeWindowState(open=True, shift=window)
+    return OvertimeWindowState(open=False, shift=nearest)
+
+
+def outside_window_projects(
+    plans: Iterable[object] | None,
+    options: Iterable[object],
+    now_utc: datetime,
+    *,
+    before_minutes: int = OVERTIME_WINDOW_MINUTES,
+    after_minutes: int = OVERTIME_WINDOW_MINUTES,
+    lang: str = "en",
+) -> tuple[list[object], list[str]]:
+    """Split clock-in options into ``(selectable, outside_window_labels)``.
+
+    The Server's second answer, applied before the picker (bug F10, E2E
+    2026-12-11): a project whose shift is further away than the before/after
+    window was offered, the employee wrote a reason, and Start then said
+    ``overtime.outside_window``. At night a 09:00-17:00 project is such a case.
+
+    Run it after :func:`in_hours_projects`: a project inside its working hours
+    now is that rule's business, and this one leaves it alone so the two
+    messages never contradict each other. A project whose plan is unknown stays
+    selectable — the Server remains the authority.
+    """
+    allowed: list[object] = []
+    blocked: list[str] = []
+    for option in options:
+        plan = plan_for_project(plans, getattr(option, "project_id", None))
+        if working_window(plan, now_utc, lang) is not None:
+            allowed.append(option)
+            continue
+        state = overtime_window(
+            plan,
+            now_utc,
+            before_minutes=before_minutes,
+            after_minutes=after_minutes,
+            lang=lang,
+        )
+        if state.open is not False:
+            allowed.append(option)
+            continue
+        name = str(getattr(option, "name", "") or "").strip() or str(
+            getattr(option, "project_id", "")
+        )
+        label = state.shift.label if state.shift is not None else ""
+        blocked.append(f"{name} ({label})" if label else name)
     return allowed, blocked
 
 

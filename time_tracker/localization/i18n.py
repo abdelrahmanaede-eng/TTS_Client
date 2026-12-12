@@ -713,6 +713,11 @@ TRANSLATIONS["en"].update({
         "project's schedule, so clock in normally for the shift instead of "
         "requesting overtime."
     ),
+    "overtime.shift_window_blocked": (
+        "No project is close enough to its shift: {projects}. Overtime can be "
+        "requested from {before} hours before a shift starts until it starts, "
+        "and from its end until {after} hours after it."
+    ),
     "overtime.no_shift": "There is no scheduled shift for today, so overtime cannot be started.",
     "overtime.conflicting_attendance": (
         "Another attendance session is already open. Close it before starting overtime."
@@ -770,6 +775,11 @@ TRANSLATIONS["ar"].update({
     "overtime.working_hours_blocked": (
         "هذا وقت عمل: {projects}. الوقت الإضافي مخصّص للساعات الخارجة عن جدول "
         "المشروع، فسجّل حضورك العادي للشيفت بدل تقديم طلب وقت إضافي."
+    ),
+    "overtime.shift_window_blocked": (
+        "مفيش مشروع قريب من شيفته دلوقتي: {projects}. الوقت الإضافي بيتطلب من "
+        "{before} ساعة قبل بداية الشيفت لحد بدايته، ومن نهاية الشيفت لحد {after} "
+        "ساعة بعده."
     ),
     "overtime.no_shift": "لا يوجد شيفت مجدول اليوم، لذا لا يمكن بدء وقت إضافي.",
     "overtime.conflicting_attendance": "توجد جلسة حضور مفتوحة بالفعل. أغلقها قبل بدء الوقت الإضافي.",

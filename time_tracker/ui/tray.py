@@ -40,8 +40,10 @@ from time_tracker.core.missing_clockin_state import (
     MissingClockinStateMachine,
 )
 from time_tracker.core.overtime_policy import (
+    OVERTIME_WINDOW_MINUTES,
     evaluate_overtime_request,
     in_hours_projects,
+    outside_window_projects,
     plan_for_project,
     utc_now,
     working_window,
@@ -3564,21 +3566,46 @@ class TrayApp:
         # Rule 2: overtime is the work done outside a project's schedule, so a
         # project that is inside its working hours right now is not an overtime
         # project at all — it is where the employee should clock in and work.
-        options, in_hours = in_hours_projects(
-            self._overtime_plans(api_client), options, utc_now(), self.config.language
-        )
+        plans = self._overtime_plans(api_client)
+        now = utc_now()
+        options, in_hours = in_hours_projects(plans, options, now, self.config.language)
         if in_hours:
             logger.info(
                 "Overtime picker: %d project(s) inside their working hours now: %s",
                 len(in_hours),
                 ", ".join(in_hours),
             )
+        # Rule 3: the Server accepts an overtime request only up to two hours
+        # before a shift starts or after it ends. A project outside that window
+        # used to be offered anyway and then refused on Start with
+        # ``overtime.outside_window`` (bug F10, E2E 2026-12-11), so drop it
+        # before the employee writes a reason for a request that cannot be filed.
+        options, outside_window = outside_window_projects(
+            plans, options, now, lang=self.config.language
+        )
+        if outside_window:
+            logger.info(
+                "Overtime picker: %d project(s) outside the before/after shift window: %s",
+                len(outside_window),
+                ", ".join(outside_window),
+            )
         if not options:
+            # Both rules can empty the list at once. The working-hours answer
+            # comes first because it tells the employee to clock in and work —
+            # the action they can actually take right now.
+            if in_hours:
+                message = t("overtime.working_hours_blocked", lang, projects=", ".join(in_hours))
+            else:
+                hours = int(OVERTIME_WINDOW_MINUTES // 60)
+                message = t(
+                    "overtime.shift_window_blocked",
+                    lang,
+                    projects=", ".join(outside_window),
+                    before=hours,
+                    after=hours,
+                )
             show_info_dialog_async(
-                t("overtime.not_available_title", lang),
-                t("overtime.working_hours_blocked", lang, projects=", ".join(in_hours)),
-                lang=lang,
-                is_success=False,
+                t("overtime.not_available_title", lang), message, lang=lang, is_success=False
             )
             return
 

@@ -21,6 +21,8 @@ from time_tracker.core.overtime_policy import (
     WORKING_HOURS,
     evaluate_overtime_request,
     in_hours_projects,
+    outside_window_projects,
+    overtime_window,
     plan_for_project,
     utc_now,
     working_window,
@@ -208,6 +210,94 @@ class TestInHoursProjects:
 
         assert allowed == []
         assert blocked == ["Remote Project (9:00 AM-5:00 PM)"]
+
+
+class TestOvertimeWindow:
+    """The Server's before/after-shift window, applied before the picker (F10)."""
+
+    def test_two_hours_before_the_start_is_inside(self) -> None:
+        state = overtime_window(_plan(), _at(11))
+
+        assert state.open is True
+        assert state.shift is not None
+        assert state.shift.label == "1:00 PM-5:00 PM"
+
+    def test_one_minute_earlier_than_that_is_outside(self) -> None:
+        assert overtime_window(_plan(), _at(10, 59)).open is False
+
+    def test_the_end_of_the_shift_opens_the_after_window(self) -> None:
+        # Half-open like working_window: 17:00 is the first overtime minute.
+        assert overtime_window(_plan(), _at(17)).open is True
+
+    def test_two_hours_after_the_end_is_still_inside(self) -> None:
+        assert overtime_window(_plan(), _at(19)).open is True
+
+    def test_one_minute_later_than_that_is_outside(self) -> None:
+        state = overtime_window(_plan(), _at(19, 1))
+
+        assert state.open is False
+        assert state.shift is not None, "the message still needs the shift it means"
+
+    def test_the_shift_itself_is_not_an_overtime_window(self) -> None:
+        assert overtime_window(_plan(), _at(15)).open is False
+
+    def test_a_night_shift_opens_its_window_before_and_after(self) -> None:
+        plan = _plan(clock_in="22:00", clock_out="06:00")
+
+        assert overtime_window(plan, _at(20)).open is True
+        assert overtime_window(plan, _at(23)).open is False
+        after_midnight = datetime(2026, 12, 8, 8, 0, tzinfo=timezone.utc)
+        assert overtime_window(plan, after_midnight).open is True
+        assert overtime_window(plan, datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc)).open is False
+
+    def test_an_unknown_plan_leaves_the_answer_to_the_server(self) -> None:
+        assert overtime_window(None, _at(22)).open is None
+
+    def test_a_day_off_with_no_shift_around_leaves_it_to_the_server(self) -> None:
+        plan = _plan(working_days=("monday",))
+        # 2026-12-09 is a Wednesday, and Tuesday is not a working day either.
+        wednesday = datetime(2026, 12, 9, 12, 0, tzinfo=timezone.utc)
+
+        assert overtime_window(plan, wednesday).open is None
+
+    def test_a_naive_now_is_refused(self) -> None:
+        assert overtime_window(_plan(), datetime(2026, 12, 7, 22)).open is None
+
+
+class TestOutsideWindowProjects:
+    def _option(self, project_id: int, name: str) -> SimpleNamespace:
+        return SimpleNamespace(project_id=project_id, name=name)
+
+    def test_a_project_far_from_its_shift_is_dropped_with_its_hours(self) -> None:
+        # 22:00 against a 09:00-17:00 project: offered before, refused on Start.
+        allowed, blocked = outside_window_projects(
+            [_plan("123", "09:00", "17:00")], [self._option(123, "Remote Project")], _at(22)
+        )
+
+        assert allowed == []
+        assert blocked == ["Remote Project (9:00 AM-5:00 PM)"]
+
+    def test_a_project_inside_its_window_stays(self) -> None:
+        allowed, blocked = outside_window_projects(
+            [_plan("123", "09:00", "17:00")], [self._option(123, "Remote Project")], _at(18)
+        )
+
+        assert [option.project_id for option in allowed] == [123]
+        assert blocked == []
+
+    def test_a_project_inside_its_working_hours_is_left_to_the_other_rule(self) -> None:
+        allowed, blocked = outside_window_projects(
+            [_plan("123", "13:00", "17:00")], [self._option(123, "Remote Project")], _at(15)
+        )
+
+        assert [option.project_id for option in allowed] == [123]
+        assert blocked == [], "working hours are in_hours_projects's message, not this one"
+
+    def test_a_project_without_a_plan_stays_available(self) -> None:
+        allowed, blocked = outside_window_projects([], [self._option(123, "Remote Project")], _at(22))
+
+        assert [option.project_id for option in allowed] == [123]
+        assert blocked == []
 
 
 def test_utc_now_is_aware() -> None:
