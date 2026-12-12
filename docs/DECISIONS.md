@@ -3649,11 +3649,13 @@ profiles never share a file. `test_i18n` (+1): no menu label has an unescaped
 ### Still open (not this client)
 
 - **F2** — the real employee name. `LoginResponseDto` carries `Username` (the
-  login handle) and `Email`; Hello carries none. The name needs a Server field or
-  the Desktop has to call `GET /api/employees/userId/profile`.
+  login handle) and `Email`; Hello carries none. **Fixed on the Desktop in §81**:
+  `GET /api/employees/{id}` answers it for the employee himself.
 - **F3** — a quit clock-out is stored as `employeeClockOut`/`manual`: the close
-  reasons the contract defines have no `quit`.
+  reasons the contract defines have no `quit`. Still the Server's to add (§81).
 - **F5** — a killed app leaves its device active: nothing runs to log out.
+  **Not a bug** — the Server closes a remote session after ten minutes of
+  desktop silence (§81).
 
 ## 79. The timeline draws its block names when the tab opens (2026-12-12)
 
@@ -3734,3 +3736,58 @@ today", and it could not answer.
 - Timeline tooltips share the new placement logic and gain the same fix.
 - `tests/test_apps_card_rollup.py` pins the data attribute, the two wiring call
   sites and the one-row-per-tab shape.
+
+## 81. The employee's name comes from the Server, and two findings are answered (2026-12-12)
+
+### Report
+
+The Server team answered the three findings §78 left open, against the backend's
+main branch of 2026-12-10:
+
+- **F2** holds: neither the login reply nor Hello carries a name. There is no
+  `GET /api/employees/{userId}/profile`; the read is `GET /api/employees/{id}`,
+  and it returns `DisplayName`.
+- **F3** holds: every clock-out is saved as `manual`, and none of the five close
+  reasons is a quit. A new source such as `desktop_quit` mapping to
+  `employeeClockOut` would keep older clients working.
+- **F5** was wrong: the Server already closes a remote session after the desktop
+  has been silent for ten minutes (a session with no desktop contact since
+  clock-in is skipped, and phone sessions only close at shift end or 23:59).
+
+### Decision
+
+- **F2 is the Desktop's now.** `TrackerApiClient.get_employee_display_name()`
+  reads `GET /api/employees/{userId}` with the id from the stored session and
+  keeps `displayName` — the Server's own answer (first + last name, falling back
+  to the handle). The action is `[Authorize]` with `CanViewEmployees || IsSelf`,
+  so the tracker token is enough and no HR permission is asked for; only the name
+  is read out of the record, and only the name is kept.
+- It is read once per sign-in, in the Hello worker, and never fails the load: an
+  unreachable route (an older Server, a 404) leaves the handle in place, which is
+  what the tray showed before. The name is stored with the employee id it belongs
+  to, so a sign-in as somebody else on the same device reads it again.
+- The tray row is now `Rana Remote` instead of `e2e.remote
+  (e2e.remote@bussma.com)`. The `handle (email)` shape stays as the fallback
+  only — it existed to tell the handle from the email, which is noise once the
+  name is known.
+- **F3 stays open on the Server side.** The Desktop keeps sending the close
+  reason the contract defines; when `desktop_quit` exists, one string in the
+  clock-out body changes and nothing else.
+- **F5 is dropped**, and §78's line is corrected in place rather than left
+  standing.
+
+### Consequences
+
+- One extra read per sign-in. It runs in the worker that already fetches Hello,
+  so the menu never waits for it and a failure costs one log line.
+- Nothing changes on the wire for the tracker routes: same token, same tenant
+  header, same clock-out body.
+
+### Tests
+
+`test_tts_api` (+6): the URL, method and headers of the read, a trimmed
+`displayName`, four shapes that carry no name (blank, null, missing, not an
+object), and no request at all without a user id.
+`test_tray_status_and_guards` (+4): the row shows the name, falls back to
+`handle (email)`, reads once per sign-in, and a failed read leaves the handle.
+Full suite: 1192 passed.
