@@ -867,6 +867,47 @@ def test_clock_out_remote_rejects_an_unknown_departure(monkeypatch: pytest.Monke
 
 
 # ---------------------------------------------------------------------------
+# F3: a quit says so in clockOutSource, beside departure
+# ---------------------------------------------------------------------------
+def test_a_quit_clock_out_carries_its_source(monkeypatch: pytest.MonkeyPatch) -> None:
+    captured = _capture(monkeypatch, {"success": True, "attendanceId": 900})
+
+    tts_api.TrackerApiClient(_session()).clock_out_remote(
+        900,
+        reason="Auto clock-out: TTS Desktop closed",
+        departure="break",
+        clock_out_source=tts_api.DESKTOP_QUIT_CLOCKOUT_SOURCE,
+    )
+
+    body = json.loads(captured["request"].data)
+    assert body["clockOutSource"] == "desktop_quit"
+    # Top level, beside the departure that stays as it is (the Server reads both).
+    assert body["departure"] == "break"
+    assert body["reason"] == "Auto clock-out: TTS Desktop closed"
+
+
+def test_a_clock_out_without_a_source_sends_no_field(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The away guard and the overtime close are not quits and say nothing."""
+    captured = _capture(monkeypatch, {"success": True, "attendanceId": 900})
+
+    tts_api.TrackerApiClient(_session()).clock_out_remote(900, departure="break")
+
+    assert "clockOutSource" not in json.loads(captured["request"].data)
+
+
+def test_an_unknown_clock_out_source_still_goes_out(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """The Server saves `manual` for anything it does not read; it must not fail."""
+    captured = _capture(monkeypatch, {"success": True, "attendanceId": 900})
+
+    tts_api.TrackerApiClient(_session()).clock_out_remote(900, clock_out_source="desktop_crash")
+
+    assert json.loads(captured["request"].data)["clockOutSource"] == "desktop_crash"
+    assert "will save `manual`" in caplog.text
+
+
+# ---------------------------------------------------------------------------
 # INT-003: dashboard calls get a longer timeout than the rest of the API
 # ---------------------------------------------------------------------------
 

@@ -3791,3 +3791,60 @@ object), and no request at all without a user id.
 `test_tray_status_and_guards` (+4): the row shows the name, falls back to
 `handle (email)`, reads once per sign-in, and a failed read leaves the handle.
 Full suite: 1192 passed.
+
+## 82. A quit says `desktop_quit`, and the silence rule is ten minutes (2026-12-12)
+
+### Report
+
+The Server team answered the F3 question with a concrete field, plus two details
+that change what the Desktop may say about its own clock-outs:
+
+- `clockOutSource: "desktop_quit"` goes at the top level of the clock-out body,
+  beside `departure`. The Server does not read it yet — that is a small backend
+  change — but it ignores unknown fields, so the client line can ship first.
+- The Server honours it only from a desktop device token and only with that one
+  value; anything else still saves `manual`, and the close reason stays
+  `employeeClockOut`, so older apps are unaffected. `closeSource` in Hello and
+  `SessionClosed` would then read `desktop_quit`.
+- The no-contact sweep is ten minutes, not five: five from 2026-12-07, ten since
+  2026-12-09 (`TtsServer.cs:797`). The trigger is no request of any kind from the
+  desktop, not a lack of tracked activity, so a desktop that sits idle but keeps
+  polling is never closed. There is no exception for overtime
+  (`TrackerAttendancePort.cs:308-314`), and the first close wins, so the 23:59
+  overtime close still applies while the desktop keeps talking.
+
+### Decision
+
+- `clock_out_remote` gains `clock_out_source`, sent as `clockOutSource` only when
+  a caller passes one. The quit passes
+  `DESKTOP_QUIT_CLOCKOUT_SOURCE = "desktop_quit"`; the away guard and the
+  overtime stop pass nothing, because they are not quits and the Server reads no
+  other value.
+- An unknown value still goes out and logs one warning: the Server saves
+  `manual` and never refuses, so a typo must not fail a clock-out the employee
+  needs.
+- Shipped before the backend change on purpose. The Server ignores the field
+  today, so nothing changes until it reads it; once it does, the same build
+  starts reporting quits correctly. If the Server team drops the field instead,
+  the Desktop sends something ignored — no rollback needed either way.
+- The comments that said the sweep was five minutes now say ten, with the signal
+  spelled out (requests, not activity): `core/remote_eligibility.py`,
+  `system/tts_api.py` (the already-closed path) and `ui/tray.py` (the quit).
+  `docs/REMAINING_WORK.md` marks its INT-016 item answered instead of leaving a
+  request the Server already met.
+
+### Consequences
+
+- A quit and a button press become distinguishable in the attendance record as
+  soon as the Server ships, with no second client release.
+- The client's own ten-minute offline cutoff and the Server's ten-minute sweep
+  now match, which is what the owner asked for on 2026-12-09.
+- Nothing else on the wire changes: same token, same tenant header, same
+  `departure`.
+
+### Tests
+
+`test_tts_api` (+3): the field beside `departure` with the quit's own reason, no
+field when no source is passed, and an unknown value going out with its warning.
+`test_away_clockout` (2 updated): both quit paths assert the source. Full suite:
+1195 passed.

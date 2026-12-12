@@ -97,6 +97,7 @@ from time_tracker.system.tts_auth import (
 )
 from time_tracker.system.tts_api import (
     CLOSED_PROJECT_STATUSES,
+    DESKTOP_QUIT_CLOCKOUT_SOURCE,
     TrackerApiClient,
     TrackerApiError,
     TrackerAttendanceState,
@@ -135,8 +136,11 @@ DEVICE_CLAIM_REFRESHED_SETTING = "device_claim_refreshed_v1"
 HELLO_REFRESH_SECONDS = 600
 SERVER_AUTHORITY_MAX_AGE_SECONDS = 150
 #: What Quit tells the Server when it closes the open session itself. The
-#: Server's own sweep would close it five minutes later anyway (FR-08), so the
-#: Desktop says the true thing instead: the employee stopped the application.
+#: Server's own sweep would close it ten minutes later anyway (FR-08; it was
+#: five minutes until 2026-12-09), so the Desktop says the true thing instead:
+#: the employee stopped the application. The reason is free text and every
+#: Desktop close is stored as ``manual``, so ``clockOutSource`` carries the part
+#: the report needs (F3).
 QUIT_CLOCKOUT_REASON = "Auto clock-out: TTS Desktop closed"
 #: How long Quit may wait for that clock-out before exiting anyway. A quit is
 #: the employee's decision; it may never hang on the network.
@@ -4248,11 +4252,12 @@ class TrayApp:
         """Close the open attendance, then let the process go.
 
         Quitting used to leave the session open and hand it to the Server's
-        FR-08 sweep, which closes a client's session five minutes after its
-        uploads stop. The employee closed the application — that *is* the end of
-        the session — so the Desktop says so now, exactly like the away guard
-        does (``departure="break"``: nothing is charged, and the day is judged
-        at the shift end if they never come back).
+        FR-08 sweep, which closes a client's session after ten minutes without a
+        request from it (five until 2026-12-09). The employee closed the
+        application — that *is* the end of the session — so the Desktop says so
+        now, exactly like the away guard does (``departure="break"``: nothing is
+        charged, and the day is judged at the shift end if they never come
+        back).
 
         Bounded on purpose: a quit may never hang on the network, so the call
         gets ``QUIT_CLOCKOUT_TIMEOUT_SECONDS`` and a failure is only logged. The
@@ -4286,6 +4291,7 @@ class TrayApp:
                 numeric_attendance_id,
                 reason=QUIT_CLOCKOUT_REASON,
                 departure="break",
+                clock_out_source=DESKTOP_QUIT_CLOCKOUT_SOURCE,
                 timeout=QUIT_CLOCKOUT_TIMEOUT_SECONDS,
             )
         except Exception as exc:

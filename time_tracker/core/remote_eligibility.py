@@ -41,9 +41,10 @@ OVERTIME_REASON = "overtime"
 #: when the connection returns.
 #:
 #: This is the client's half of one grace period. The Server's no-contact
-#: sweep is the other half: until the Server also waits ten minutes, it closes
-#: the session five minutes after the Desktop goes quiet, and the minutes
-#: between five and ten reach a session that is already closed.
+#: sweep is the other half: it closes a session ten minutes after the Desktop's
+#: last request (five until 2026-12-09, so the two halves now match). A desktop
+#: that sits idle but keeps polling is never closed — the sweep counts requests,
+#: not tracked activity.
 OFFLINE_CAPTURE_CUTOFF_SECONDS = 600
 
 #: Only these Server states authorize activity inside the requested interval.

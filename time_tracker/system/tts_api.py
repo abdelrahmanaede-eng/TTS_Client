@@ -43,6 +43,13 @@ ATTENDANCE_PLAN_PAGE_SIZE = 100
 #: caller.
 ATTENDANCE_PLAN_MAX_PAGES = 100
 
+#: The one ``clockOutSource`` the Server reads (E2E finding F3). Every Desktop
+#: clock-out used to be stored as ``manual``, so a quit and a button press looked
+#: identical in the attendance record. The Server honours this value only from a
+#: desktop device token and keeps the close reason ``employeeClockOut``, so a
+#: phone and an older Desktop keep working unchanged.
+DESKTOP_QUIT_CLOCKOUT_SOURCE = "desktop_quit"
+
 
 def parse_utc_iso(value: str | None, field_name: str) -> datetime | None:
     """Parse an API UTC timestamp without accepting timezone-ambiguous strings."""
@@ -806,6 +813,7 @@ class TrackerApiClient:
         reason: str = "Stopped overtime from TTS Desktop",
         departure: str | None = None,
         *,
+        clock_out_source: str | None = None,
         timeout: int | None = None,
     ) -> TrackerClockOutResult:
         """Close a Remote Work session; a reason prevents EarlyReasonRequired.
@@ -818,6 +826,16 @@ class TrackerApiClient:
         ``!record.IsOvertime``), so the Desktop's overtime clock-out must not
         claim "leaving early" — that would describe the punch wrongly the
         first time this helper is reused for a regular session.
+
+        ``clock_out_source`` says *who* closed the session when the free-text
+        reason cannot (E2E finding F3, 2026-12-11). Every Desktop clock-out used
+        to be stored as ``manual``, so the Server could not tell a quit from a
+        button the employee pressed. The Server reads one value, ``desktop_quit``,
+        only from a desktop device token, and keeps the close reason
+        ``employeeClockOut`` so older clients are unaffected; Hello and
+        SessionClosed then report it as ``closeSource``. Unknown body fields are
+        ignored by the Server, so sending this before the Server reads it is
+        safe — it simply changes nothing yet.
 
         ``userId`` is mandatory. ``LegacyUnifiedClockOutRequestDto.UserId`` is a
         non-nullable ``string`` in a ``<Nullable>enable</Nullable>`` project, so
@@ -849,6 +867,16 @@ class TrackerApiClient:
                     "departure must be 'break', 'leavingEarly' or 'movingProject'."
                 )
             body["departure"] = normalized
+        if clock_out_source is not None:
+            source = str(clock_out_source).strip()
+            if source:
+                body["clockOutSource"] = source
+                if source != DESKTOP_QUIT_CLOCKOUT_SOURCE:
+                    logger.warning(
+                        "Clock-out source %r is not one the Server reads; it will "
+                        "save `manual`.",
+                        source,
+                    )
         try:
             payload = self._authorized_request(
                 "POST",
@@ -858,8 +886,10 @@ class TrackerApiClient:
             )
         except TrackerApiError as exc:
             # The Server may have closed this attendance *before* us: its
-            # no-contact rule closes a session after five minutes without a
-            # tracked request, and the Desktop's own away guard races it. "There
+            # no-contact rule closes a session after ten minutes without any
+            # request from the desktop (five until 2026-12-09; it is not about
+            # tracked activity — an idle desktop that keeps polling is never
+            # closed), and the Desktop's own away guard races it. "There
             # is nothing open to close" is the outcome we asked for, so it is a
             # success — reporting it as a failure would show the employee a sync
             # error for a clock-out that already happened.

@@ -457,6 +457,9 @@ class TestQuitClockOut:
             137,
             reason=tray_module.QUIT_CLOCKOUT_REASON,
             departure="break",
+            # F3: the quit says so, so the attendance record can tell it from a
+            # button the employee pressed.
+            clock_out_source=tts_api.DESKTOP_QUIT_CLOCKOUT_SOURCE,
             timeout=tray_module.QUIT_CLOCKOUT_TIMEOUT_SECONDS,
         )
         # The close is ours, so the next start explains it instead of looking
@@ -540,6 +543,9 @@ class TestQuitClockOut:
             900,
             reason=tray_module.QUIT_CLOCKOUT_REASON,
             departure="break",
+            # F3: the quit says so, so the attendance record can tell it from a
+            # button the employee pressed.
+            clock_out_source=tts_api.DESKTOP_QUIT_CLOCKOUT_SOURCE,
             timeout=tray_module.QUIT_CLOCKOUT_TIMEOUT_SECONDS,
         )
         assert finished == [True]
