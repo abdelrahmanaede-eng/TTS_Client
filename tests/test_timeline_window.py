@@ -399,6 +399,25 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertNotIn("اجتماعات (ضمن العمل)", template)
         self.assertIn('"kpi.worked.sub.net"', template)
 
+    def test_overtime_is_its_own_line(self) -> None:
+        """Owner rule (2026-12-12): "الوقت الإضافي ملهوش دعوة بالإجمالي".
+
+        A day off makes every tracked minute overtime, but the Server keeps
+        ``overtimeMinutes`` at 0 until the request is approved — so the Summary
+        printed those minutes as Worked Time with the Overtime card at 0h 00m.
+        The sessions the Server typed `overtime` now move out of Worked at once.
+        """
+        template = self._html()
+        self.assertIn("function officialOvertimeSeconds", template)
+        self.assertIn("function overtimeSplit", template)
+        # Read from the Official timeline's own sessions, never from segments'
+        # spans (a span carries the idle grace).
+        self.assertIn("session.activeMinutes", template)
+        self.assertIn("CURRENT_DATA.official_overtime_sec = officialOvertimeSeconds(json)", template)
+        # The Overtime card has a sub-line to say the time is not approved yet.
+        self.assertIn('id="kpi-sub-ot"', template)
+        self.assertIn('"kpi.overtime.sub.pending"', template)
+
     def test_trend_strip_follows_the_language_direction(self) -> None:
         template = self._html()
         # No hard-coded direction on the strip: it is pinned per language.

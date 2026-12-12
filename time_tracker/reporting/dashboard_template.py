@@ -43,8 +43,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     --work-2: #c0dd97;
     --meeting: #d85a30;
     --overtime: #378add;
-    --break: #ba7517;
-    --idle: #9aa1a9;
     --project: #7f77dd;
     --ok: #3b6d11;
     --warn: #854f0b;
@@ -69,8 +67,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     --work-2: #2e5a44;
     --meeting: #e0704a;
     --overtime: #5b9be8;
-    --break: #fbbf24;
-    --idle: #5a6572;
     --project: #9a93e8;
     --ok: #7bc47f;
     --warn: #fbbf24;
@@ -95,8 +91,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     --work-2: #c0dd97;
     --meeting: #b4532a;
     --overtime: #2f6f9e;
-    --break: #a6702a;
-    --idle: #a29786;
     --project: #7a6ba8;
     --ok: #3b6d11;
     --warn: #854f0b;
@@ -323,7 +317,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .kpi-worked .kpi-mark { background: var(--work); }
   .kpi-ot .kpi-mark { background: var(--overtime); }
   .kpi-meeting .kpi-mark { background: var(--meeting); }
-  .kpi-break .kpi-mark { background: var(--break); }
   .kpi-val {
     font-size: 27px; font-weight: 600; letter-spacing: -0.6px;
     margin: 6px 0 2px;
@@ -416,7 +409,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
   /* ---------------- Official server tab ---------------- */
   .official-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  .kpi-idle .kpi-mark { background: var(--idle); }
   .kpi-shift .kpi-mark { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-faint); }
   .kpi-overtime .kpi-mark { background: var(--overtime); }
   .shift-bar {
@@ -433,7 +425,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     transition: width 0.4s ease;
   }
   .shift-seg-active { background: var(--work); }
-  .shift-seg-idle { background: var(--idle); }
   .shift-legend {
     display: flex; flex-wrap: wrap; gap: 8px 20px;
     margin-top: 12px; font-size: 12px; color: var(--text-dim);
@@ -448,13 +439,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
      as clickable instead of looking like a static chart. */
   .official-col { cursor: pointer; }
   .official-col:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .bar-idle {
-    width: 100%; max-width: 44px;
-    flex: none;
-    border-radius: 4px;
-    background: var(--idle);
-    transition: height 0.35s ease;
-  }
   .app-meta { font-size: 12px; color: var(--text-dim); white-space: nowrap; }
   /* The apps that shared a session block with its source app. */
   .block-apps { font-size: 11px; color: var(--text-dim); margin-top: 3px; line-height: 1.4; }
@@ -1009,7 +993,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     <div class="kpi-card kpi-ot" role="group" aria-labelledby="kpi-title-ot">
       <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-ot" data-i18n="kpi.overtime">Overtime</span></div>
       <div class="kpi-val" id="kpi-val-ot">__TT_OVERTIME__</div>
-      <div class="kpi-sub" data-i18n="kpi.overtime.sub">Approved by TTS Server</div>
+      <div class="kpi-sub" id="kpi-sub-ot" data-i18n="kpi.overtime.sub">Approved by TTS Server</div>
     </div>
     <div class="kpi-card kpi-meeting" role="group" aria-labelledby="kpi-title-meeting">
       <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-meeting" data-i18n="kpi.meeting">Meetings</span></div>
@@ -1276,6 +1260,7 @@ const I18N = {
     "kpi.worked.sub.net": "TTS Server total, meetings excluded",
     "kpi.overtime": "Overtime",
     "kpi.overtime.sub": "Approved by TTS Server",
+    "kpi.overtime.sub.pending": "From the timeline, awaiting approval",
     "kpi.meeting": "Meetings",
     "kpi.meeting.sub": "Confirmed meetings, not counted as Worked Time",
     "kpi.meeting.sub.timeline": "From the TTS timeline segments, not counted as Worked Time",
@@ -1455,6 +1440,7 @@ const I18N = {
     "kpi.worked.sub.net": "إجمالي معتمد من خادم TTS بعد استبعاد الاجتماعات",
     "kpi.overtime": "وقت إضافي",
     "kpi.overtime.sub": "معتمد من خادم TTS",
+    "kpi.overtime.sub.pending": "من الجدول الزمني، لسه بانتظار الاعتماد",
     "kpi.meeting": "اجتماعات",
     "kpi.meeting.sub": "اجتماعات مؤكدة، مستبعدة من وقت العمل",
     "kpi.meeting.sub.timeline": "من فترات الجدول الزمني لخادم TTS، مستبعدة من وقت العمل",
@@ -2896,26 +2882,52 @@ function workedNetOfMeetings() {
   return { workedSec: workedSec, excluded: excluded, net: Math.max(0, workedSec - excluded) };
 }
 
+/* Overtime is a line of its own (owner rule, 2026-12-12: "الوقت الإضافي ملهوش
+   دعوة بالإجمالي، دا حاجة لوحدو").
+   The Server types every Segment of a session `overtime` when that session runs
+   on an overtime request (``TrackerSegmentType.Resolve``), and its
+   ``overtimeMinutes`` stays 0 until the request is approved — which is why the
+   minutes used to sit inside Worked with the Overtime card reading 0h 00m on a
+   day off. ``official_overtime_sec`` is what the Official tab's own sessions
+   say (active minutes of the overtime-typed sessions), so the Summary can move
+   exactly that time and leave the approved figure alone. */
+function overtimeSplit() {
+  const approvedSec = durToSec(CURRENT_DATA.overtime_formatted);
+  const trackedSec = Math.max(0, Number(CURRENT_DATA.official_overtime_sec) || 0);
+  return { approvedSec: approvedSec, pendingSec: Math.max(0, trackedSec - approvedSec) };
+}
+
 function updateWorkedKpiSub() {
   const sub = document.getElementById('kpi-sub-worked');
   const bar = document.getElementById('kpi-worked-progress');
   const val = document.getElementById('kpi-val-worked');
   const chip = document.getElementById('date-display-hours');
+  const otVal = document.getElementById('kpi-val-ot');
+  const otSub = document.getElementById('kpi-sub-ot');
   const net = workedNetOfMeetings();
+  const ot = overtimeSplit();
+  // Only what the day actually carries can move: a 20-minute day cannot hand
+  // the Overtime card more than 20 minutes.
+  const movedSec = Math.min(ot.pendingSec, net.net);
+  const workedOut = Math.max(0, net.net - movedSec);
   const targetH = Number(CURRENT_DATA.target_hours || 0);
   const targetSec = targetH * 3600;
 
-  if (val) val.textContent = fmtDur(hmString(net.net));
-  if (chip) chip.textContent = fmtDur(hmString(net.net));
+  if (val) val.textContent = fmtDur(hmString(workedOut));
+  if (chip) chip.textContent = fmtDur(hmString(workedOut));
+  if (otVal) otVal.textContent = fmtDur(hmString(ot.approvedSec + movedSec));
+  if (otSub) {
+    otSub.textContent = movedSec > 0 ? t('kpi.overtime.sub.pending') : t('kpi.overtime.sub');
+  }
 
   let pct = 0;
   if (sub) {
     if (targetSec > 0) {
-      pct = Math.max(0, Math.min(100, Math.round((net.net / targetSec) * 1000) / 10));
+      pct = Math.max(0, Math.min(100, Math.round((workedOut / targetSec) * 1000) / 10));
       sub.textContent = t('kpi.target', {
         target: targetH,
         pct: pct,
-        remaining: fmtDur(hmString(Math.max(0, targetSec - net.net)))
+        remaining: fmtDur(hmString(Math.max(0, targetSec - workedOut)))
       });
     } else {
       sub.textContent = net.excluded > 0 ? t('kpi.worked.sub.net') : t('kpi.worked.sub');
@@ -3545,6 +3557,43 @@ function rowContextLines(row) {
   return lines.length ? lines.sort((a, b) => b.seconds - a.seconds) : null;
 }
 
+/* Active minutes of the day's sessions the Server typed `overtime`.
+
+   The Server resolves a Segment's type per session (``TrackerSegmentType``:
+   `meeting` wins, then `overtime` when the session runs on an overtime request
+   or more than half of it lies inside overtime the client recorded, else
+   `remote`). A session is therefore overtime when every Segment it has says so;
+   a mixed session is left alone — moving half a session is worse than leaving
+   it, and the Server's own ``overtimeMinutes`` already covers what it approved.
+
+   ``sessions[].activeMinutes`` is used, not the Segments' spans: a Segment is
+   the foreground surface (it carries the idle grace), so summing spans would
+   hand the Overtime card minutes the day never counted. */
+function officialOvertimeSeconds(official) {
+  const timeline = (official && official.timeline) || {};
+  const sessions = Array.isArray(timeline.sessions) ? timeline.sessions : [];
+  const segments = Array.isArray(timeline.segments) ? timeline.segments : [];
+  if (!sessions.length || !segments.length) return 0;
+
+  const typesBySession = new Map();
+  segments.forEach(seg => {
+    const id = String((seg && seg.attendanceId) === null || (seg && seg.attendanceId) === undefined ? '' : seg.attendanceId);
+    if (!id) return;
+    const type = String((seg && seg.type) || '').trim().toLowerCase();
+    if (!typesBySession.has(id)) typesBySession.set(id, new Set());
+    typesBySession.get(id).add(type);
+  });
+
+  let sec = 0;
+  sessions.forEach(session => {
+    const id = String((session && session.attendanceId) === null || (session && session.attendanceId) === undefined ? '' : session.attendanceId);
+    const types = typesBySession.get(id);
+    if (!types || types.size !== 1 || !types.has('overtime')) return;
+    sec += Math.round((Number(session.activeMinutes) || 0) * 60);
+  });
+  return sec;
+}
+
 /* The flat `appContexts` list of the same official response, for a Server build
    that has it but not yet `apps[].contexts`: same snapshot, no second request. */
 function officialContexts(dashboard) {
@@ -3710,10 +3759,15 @@ async function fetchOfficialDashboardData(showLoading) {
       CURRENT_DATA.app_blocks = json.app_blocks || [];
       if (json.timeline_window) CURRENT_DATA.timeline_window = json.timeline_window;
       renderTimeline();
-      // The KPI cards read the same segments the timeline draws, so they have
-      // to be refreshed the moment a richer set of segments arrives.
-      applySegmentKpis();
     }
+    // Overtime is the Server's call, not the page's: the day payload only
+    // carries the *approved* figure, so the sessions the Server typed
+    // `overtime` are read from the Official timeline. Refreshing the cards
+    // here covers both a day with segments and one without.
+    CURRENT_DATA.official_overtime_sec = officialOvertimeSeconds(json);
+    // The KPI cards read the same segments the timeline draws, so they have to
+    // be refreshed the moment a richer set of segments arrives.
+    applySegmentKpis();
 
     if (state) state.style.display = 'none';
     showOfficialSkeleton(false);

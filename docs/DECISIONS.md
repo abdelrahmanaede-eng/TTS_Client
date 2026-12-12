@@ -4021,3 +4021,59 @@ the netting helper and the string parser exist, the card is written last from
 `applySegmentKpis`, `unclassified` is read, and neither language still says the
 meetings are inside Worked.
 Full suite: 1211 passed, 4 subtests passed.
+
+## 86. Overtime is its own line, out of Worked at once (2026-12-12)
+
+### Report
+
+After §85 the owner came back on the same card row: *"الوقت الاضافي ملهوش دعوة
+بالإجمالي دا حاجة لوحدو"*. On Saturday 2026-12-12 the Summary read Worked
+`0h 20m` / Overtime `0h 00m` although every tracked minute of that day was
+overtime — the two day-off sessions (162, 164) were filed as `OvertimeDayOff`
+requests #105/#106, still pending. Chosen behaviour: the split happens at once,
+before approval.
+
+### Decision
+
+- `officialOvertimeSeconds()` reads the Official timeline and returns the active
+  minutes of the sessions whose **every** Segment the Server typed `overtime`
+  (`TrackerSegmentType.Resolve` types a session, so a session is overtime or it
+  is not). `activeMinutes` is used, never the Segments' spans: a span carries
+  the idle grace, so summing spans handed the card minutes the day never
+  counted. A session with mixed types is left alone — moving half a session is
+  worse than leaving it, and the Server's own `overtimeMinutes` already covers
+  what it approved.
+- `overtimeSplit()` = approved (`overtime_formatted`) + pending
+  (`official_overtime_sec − approved`). `updateWorkedKpiSub()` moves
+  `min(pending, netWorked)` out of Worked and onto the Overtime card, so the
+  day's own total bounds what can move and an approved day never moves twice.
+- The Overtime card gains `#kpi-sub-ot`: "من الجدول الزمني، لسه بانتظار
+  الاعتماد" / "From the timeline, awaiting approval" while part of it is
+  pending, the old "approved by TTS Server" line otherwise.
+- The value is computed when `/api/official` lands (`applySegmentKpis()` runs
+  unconditionally there now, not only when segments exist). Before that — or if
+  the Official call fails — the card keeps the Server's gross figure, so an
+  offline page still shows something rather than silently zeroing the day.
+
+### Consequences
+
+- A day off now reads Worked `0h 00m` / Overtime `0h 20m` instead of
+  `0h 20m` / `0h 00m`, and the Overtime card says the time is not approved yet.
+- The target line, progress bar and "Remaining" follow the reduced Worked.
+- Only the Summary is affected. The Official tab still shows the Server's
+  `activeMinutes` (0 while unapproved) and `overtimeMinutes` (0), and the admin
+  dashboard is untouched — the two tabs still differ by exactly this pending
+  overtime, by design, until the Server exposes the split in `days[]`.
+- The period comparison has no overtime-typed data, so its Worked tile is only
+  net of meetings (§85).
+
+### Tests
+
+`test_timeline_window.py::TestSegmentDrivenKpis::test_overtime_is_its_own_line`:
+the helper and the split exist, the Official timeline is the source
+(`session.activeMinutes`), the value is stored when the payload lands, and the
+card has a pending sub-line.
+Verified in a real browser: 20 min day-off session → Worked `0h 00m`, Overtime
+`0h 20m` with the pending line; a mixed meeting/overtime session moves 0; an
+approved 1 h overtime day stays `6h 00m` / `1h 00m`.
+Full suite: 1212 passed, 4 subtests passed.
