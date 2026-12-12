@@ -282,6 +282,12 @@ class TestTrackerPresenceCredit(unittest.TestCase):
             is_locked_fn=self.env.is_workstation_locked,
             time_fn=self.env.get_time,
             now_dt_fn=self.env.get_dt,
+            # A real Google Meet tab on the developer's desktop suppresses the
+            # presence popup, which made these two tests fail on a machine that
+            # merely had one open. The fixture needs a deterministic window.
+            get_active_app_fn=lambda: "python.exe",
+            get_foreground_hwnd_fn=lambda: None,
+            get_window_title_fn=lambda _hwnd: "",
         )
         self.tracker.set_server_eligible(True)
         self.tracker.set_clocked_in(True)

@@ -3906,3 +3906,57 @@ and rejection of a non-string project name.
 `test_tracker.py`: the presence-check fixture now injects a neutral foreground
 window so a real meeting on the test machine cannot suppress the prompt.
 Full suite: 1206 passed, 4 subtests passed.
+
+## 84. A blocked project shows no Remote card at all (2026-12-12)
+
+### Report
+
+On a project whose desktop tracker is switched off (`Project.TrackerAllowed`
+false) the employee still got the green "You are now working Remote" card, with
+its clock counting up, plus a notification — although nothing was being
+recorded. The owner asked for the card to be hidden: *"For unallowed TTS project
+selected -> hide the TTS dialog, because a counter and a notification appear
+even though TTS is not allowed on this project."*
+
+### Decision
+
+- `MissingClockinStateMachine._compute_state` no longer answers `REMOTE_ACTIVE`
+  for an open hub session whose `trackerAllowed` is false. It answers
+  `NON_REMOTE_ACTIVE` — the state that already means "an attendance this
+  Desktop does not record" — and drops the `RemoteActiveRecord` so no stale
+  project name or check-in time survives.
+- `NON_REMOTE_ACTIVE` was already wired in the tray to close the banner and
+  refresh the menu, so a live card closes the moment the project blocks the
+  tracker (project switch mid-session included). Its log line now names the
+  reason instead of claiming "not a remote session".
+- The banner's clock is the actual harm: it is `base + elapsed`, so it ticks one
+  second per second over minutes the Server never receives. A card that counts
+  time nothing records is worse than silence — it is a claim.
+- `notif_tracker_off` stays, once per attendance (§63). It is the only thing
+  that tells the employee *why* the tray is quiet, and it says "nothing is being
+  recorded" rather than implying the opposite.
+- Recording itself was already stopped (`capture_allowed` requires
+  `tracker_allowed`); this closes the last surface that still described the
+  session as work being tracked.
+
+### Consequences
+
+- A blocked project looks exactly like an on-site clock-in on the desktop: no
+  card, no prompt, no presence check, one explanatory notice.
+- Switching from an allowed project to a blocked one closes the card instead of
+  leaving it counting.
+- Nothing changes for an allowed project, a day-off overtime session, or a
+  session whose `trackerAllowed` is unknown/absent (still treated as allowed by
+  the state machine's caller, which reads the DTO).
+
+### Tests
+
+`test_missing_clockin_state.py` (+2): a blocked session never reaches
+`REMOTE_ACTIVE` and keeps no remote record; switching to a blocked project drops
+the record.
+`test_missing_clockin_integration.py` (+2): no banner is raised and no toast is
+emitted for a blocked session; an existing card is closed on the switch.
+`test_presence_credit.py`: the fixture injects a neutral foreground window, the
+same fix §83 applied to `test_tracker.py` — the two failures seen while running
+this change were a real Google Meet tab, not the code.
+Full suite: 1210 passed, 4 subtests passed.

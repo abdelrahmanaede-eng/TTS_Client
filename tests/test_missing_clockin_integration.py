@@ -189,6 +189,7 @@ def _remote_session(
     attendance_id: str = "900",
     project_name: str | None = "Project A",
     project_id: str = "25",
+    tracker_allowed: bool = True,
 ) -> tts_api.TrackerWorkSession:
     return tts_api.TrackerWorkSession(
         attendance_id=attendance_id,
@@ -196,7 +197,7 @@ def _remote_session(
         project_name=project_name,
         check_in_utc="2026-12-07T07:49:00Z",
         is_open=True,
-        tracker_allowed=True,
+        tracker_allowed=tracker_allowed,
     )
 
 
@@ -349,6 +350,69 @@ def test_retry_after_an_on_site_clock_in_closes_the_prompt(
 
     assert app._mc_state_machine.state == MCState.NON_REMOTE_ACTIVE
     assert app._close_mc_banner in ui_calls
+
+
+def test_a_blocked_project_shows_no_remote_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``trackerAllowed: false``: the hub session is open, the card is not.
+
+    Field report 2026-12-12: on a project whose desktop tracker is switched
+    off, the green "You are now working Remote" card still appeared with its
+    clock counting — over minutes that are never recorded. The card must not be
+    raised at all; the tray explains the block once with ``notif_tracker_off``.
+    """
+    app, notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+    snapshot = _active_shift_snapshot(session=_remote_session(tracker_allowed=False))
+    ui_calls.clear()
+
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=True, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id="900", clock_out_at_utc=None),
+        remote_session_active=True,
+    )
+
+    assert app._mc_state_machine.state == MCState.NON_REMOTE_ACTIVE
+    assert app._mc_state_machine.remote_active_info is None
+    assert app._show_remote_active_banner not in ui_calls
+    assert app._show_missing_clockin_banner not in ui_calls
+    assert notifications == [], "the block is explained by notif_tracker_off, not here"
+
+
+def test_switching_to_a_blocked_project_closes_the_remote_card(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A card already on screen must close when the project blocks the tracker."""
+    app, _notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=True, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=_active_shift_snapshot(session=_remote_session()),
+        attendance_state=SimpleNamespace(attendance_id="900", clock_out_at_utc=None),
+        remote_session_active=True,
+    )
+    assert app._mc_state_machine.state == MCState.REMOTE_ACTIVE
+    ui_calls.clear()
+
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=True, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=_active_shift_snapshot(
+            session=_remote_session("901", "ERP Project", "26", tracker_allowed=False)
+        ),
+        attendance_state=SimpleNamespace(attendance_id="901", clock_out_at_utc=None),
+        remote_session_active=True,
+    )
+
+    assert app._mc_state_machine.state == MCState.NON_REMOTE_ACTIVE
+    assert app._mc_state_machine.remote_active_info is None
+    assert app._close_mc_banner in ui_calls
+    assert app._show_remote_active_banner not in ui_calls
 
 
 def test_a_hub_session_without_a_project_name_uses_the_cached_name(

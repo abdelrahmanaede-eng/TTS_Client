@@ -125,6 +125,51 @@ class TestBasicTransitions:
             shift_active=True, attendance_active=False, tracker_allowed=False
         ) == MCState.IDLE
 
+    def test_a_blocked_project_never_claims_remote_work(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        """An open session on a project with the tracker off shows no card.
+
+        The session is real and the Server counts it, but this Desktop records
+        none of it. The green card carries a clock that ticks every second, so
+        painting it over a blocked project promised recording that never
+        happened (owner, 2026-12-12: "a counter and a notification appear even
+        though TTS is not allowed on this project").
+        """
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=False,
+            attendance_id="att-139",
+            project_name="ERP Project",
+        ) == MCState.NON_REMOTE_ACTIVE
+        assert sm.remote_active_info is None, "nothing to show as a remote session"
+
+    def test_switching_to_a_blocked_project_drops_the_remote_record(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        """A live card must not survive a switch to a blocked project."""
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=True,
+            attendance_id="att-137",
+            project_name="ai model",
+        ) == MCState.REMOTE_ACTIVE
+        assert sm.remote_active_info is not None
+
+        assert sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=False,
+            attendance_id="att-139",
+            project_name="ERP Project",
+        ) == MCState.NON_REMOTE_ACTIVE
+        assert sm.remote_active_info is None
+
     def test_shift_ended_clears_opt_out(self, sm: MissingClockinStateMachine) -> None:
         sm.evaluate(
             shift_active=True,

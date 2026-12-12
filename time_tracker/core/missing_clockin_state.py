@@ -10,7 +10,9 @@ States:
   REMOTE_ACTIVE                → an open *remote* session, tracking may start
   TRACKING                     → alias of REMOTE_ACTIVE (tracking in progress)
   NON_REMOTE_ACTIVE            → an open attendance the Desktop does not record
-                                 (on-site, mission): no banner, no prompt
+                                 (on-site, mission, or a remote session whose
+                                 project has the tracker switched off):
+                                 no banner, no prompt
   CLOCKED_OUT                  → the attendance of this shift was clocked out today
   SHIFT_ENDED                  → the shift window has finished
 
@@ -42,6 +44,11 @@ Two different facts drive it, and they are not interchangeable:
 An open attendance that is not a remote one lands in ``NON_REMOTE_ACTIVE``:
 nothing is recorded, so nothing is claimed — and the employee is not nagged to
 clock in either, because they did.
+
+The same state covers an open remote session whose **project has the desktop
+tracker switched off** (``Project.TrackerAllowed: false``): the session is real
+and the Server counts it, but this Desktop records none of it, so it must not
+paint the green "You are now working Remote" card over it either.
 """
 
 from __future__ import annotations
@@ -81,10 +88,11 @@ class MCState(str, Enum):
     MISSING_CLOCKIN_RETRY_PENDING = "MISSING_CLOCKIN_RETRY_PENDING"
     REMOTE_ACTIVE = "REMOTE_ACTIVE"
     TRACKING = "TRACKING"
-    #: An attendance is open but it is **not** a remote session (on-site, or a
-    #: mission). The Server counts the time; this Desktop records none of it, so
-    #: it must neither show the green "working Remote" banner nor ask for a
-    #: clock-in — the employee already clocked in.
+    #: An attendance is open but the Desktop records none of it: not a remote
+    #: session at all (on-site, or a mission), or a remote session whose project
+    #: has the tracker switched off. The Server counts that time; this Desktop
+    #: does not, so it must neither show the green "working Remote" banner nor
+    #: ask for a clock-in — the employee already clocked in.
     NON_REMOTE_ACTIVE = "NON_REMOTE_ACTIVE"
     #: The Server reports today's attendance as closed (clocked out). The shift
     #: may still be running, but there is nothing to ask the employee to do:
@@ -485,6 +493,17 @@ class MissingClockinStateMachine:
             # also supersedes the record of an earlier automatic close.
             self.clear_dismissed()
             self.clear_auto_closed()
+            if not tracker_allowed:
+                # The session is open, but the project's desktop tracker is
+                # off (``Project.TrackerAllowed``, snapshotted at session
+                # start): the Server counts the time and this Desktop records
+                # none of it. The green card must not appear for it — its
+                # clock ticks one second per second over minutes that are
+                # never recorded, which is exactly what "it is working" looks
+                # like (owner, 2026-12-12). Nothing to claim, so nothing is
+                # claimed: the same silence an on-site clock-in gets.
+                self._remote_active = None
+                return MCState.NON_REMOTE_ACTIVE
             if attendance_id:
                 # The check-in time is the session's, not the banner's: a
                 # session that has been open for five hours must not read as

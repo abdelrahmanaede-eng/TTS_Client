@@ -1648,16 +1648,20 @@ class TrayApp:
             # _sync_remote_work_snapshot(); emitting it here too would fire on
             # unrelated session-change events and duplicate the notification.
         elif new_state == MCState.NON_REMOTE_ACTIVE:
-            # On-site (or mission) clock-in: the Server counts the time, this
-            # Desktop does not. Nothing to announce and nothing to ask — no
-            # green "working Remote" banner over an on-site session, and no
-            # clock-in prompt either. Closing is explicit because this state is
-            # also reached from the Retry flow, where the warning banner is
-            # already on screen and the guard above does not cover it.
+            # An attendance this Desktop does not record: an on-site or mission
+            # clock-in, or a remote session whose project has the tracker
+            # switched off (``Project.TrackerAllowed``). The Server counts the
+            # time, this Desktop does not. Nothing to announce and nothing to
+            # ask — no green "working Remote" banner (whose clock would tick
+            # over minutes that are never recorded) and no clock-in prompt
+            # either. Closing is explicit because this state is also reached
+            # from the Retry flow, where the warning banner is already on
+            # screen and the guard above does not cover it.
             logger.info(
-                "MC: NON_REMOTE_ACTIVE — open attendance %s is not a remote "
-                "session, so nothing is recorded here.",
+                "MC: NON_REMOTE_ACTIVE — attendance %s is not recorded here "
+                "(tracker_allowed=%s): no banner.",
                 attendance_id or "-",
+                context.get("tracker_allowed"),
             )
             dispatch_to_ui(self._close_mc_banner)
             dispatch_to_ui(self._refresh_server_menu)
