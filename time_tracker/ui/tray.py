@@ -2582,9 +2582,14 @@ class TrayApp:
             and status == "ready"
             and received is not None
             and time.monotonic() - received <= SERVER_AUTHORITY_MAX_AGE_SECONDS
-            and bool(getattr(state, "attendance_active", False))
         ):
-            return True
+            # A fresh answer is the authority in both directions. It used to be
+            # consulted only when it said "open": a fresh "clocked out" then fell
+            # through to the Hello snapshot, which goes stale on its own — a phone
+            # clock-out arrives without a SessionChanged — and Start Overtime was
+            # refused with "You are clocked in on "None"" (bug F8, E2E
+            # 2026-12-11).
+            return bool(getattr(state, "attendance_active", False))
         session = snapshot.session if snapshot is not None else None
         return bool(session is not None and getattr(session, "is_open", False))
 
@@ -3460,19 +3465,13 @@ class TrayApp:
                 is_success=False,
             )
             return
-        # Rule 1: an overtime request starts a new attendance, so a session that
-        # is already open has to be closed first. Say so here, before the
-        # picker and the reason box, instead of letting the Server refuse the
-        # finished request with `overtime.conflicting_attendance`.
-        clocked_in_block = self._overtime_open_session_block()
-        if clocked_in_block is not None:
-            show_info_dialog_async(
-                t("overtime.not_available_title", lang),
-                clocked_in_block,
-                lang=lang,
-                is_success=False,
-            )
-            return
+        # Rule 1 — "a session that is already open has to be closed first" — is
+        # checked in the worker below, *after* it refreshes the attendance state.
+        # It used to be checked here, on the menu click, against a state that
+        # could be up to SERVER_AUTHORITY_MAX_AGE_SECONDS old: right after a
+        # clock-out Start Overtime was refused with "You are clocked in on
+        # "None"" until that cache aged out (bug F8, E2E 2026-12-11). A refresh
+        # costs one request, so it cannot run on the tray thread.
         # A second click while the picker is being prepared would open a second
         # picker (and could file a second request). One flow at a time.
         with self._overtime_flow_lock:

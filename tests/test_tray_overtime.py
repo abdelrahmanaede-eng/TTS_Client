@@ -379,6 +379,8 @@ def test_start_is_refused_while_a_session_is_already_open(
     app, api, _ = _make_tray(tmp_path)
     # Clocked in on the mobile, no overtime: an overtime request would open a
     # second attendance, so it must be refused before the picker is even built.
+    # The check runs in the worker, after it refreshes the attendance state (F8),
+    # so the test drives the worker instead of the menu click.
     _set_server_state(app, request_id=None)
     dialogs: list[object] = []
     infos: list[tuple[str, str]] = []
@@ -392,8 +394,9 @@ def test_start_is_refused_while_a_session_is_already_open(
         "show_info_dialog_async",
         lambda title, message, **kwargs: infos.append((title, message)),
     )
+    app._refresh_capture_authority = lambda: True  # type: ignore[method-assign]
 
-    app._start_remote_overtime()
+    app._prepare_remote_overtime_dialog_inner()
 
     assert dialogs == []
     assert infos == [
@@ -403,6 +406,49 @@ def test_start_is_refused_while_a_session_is_already_open(
         )
     ]
     api.get_clock_in_options.assert_not_called()
+
+
+def test_start_overtime_refreshes_before_refusing(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """F8 (E2E 2026-12-11): right after a clock-out the cached state still said
+    "clocked in", and Start Overtime was refused with 'You are clocked in on
+    "None"' for up to SERVER_AUTHORITY_MAX_AGE_SECONDS. The refusal must come
+    from a fresh read, and the stale Hello snapshot must not override it."""
+    app, api, _ = _make_tray(tmp_path)
+    # The cache and the snapshot both still say "clocked in"…
+    _set_server_state(app)
+    # …but the Server, asked again, says the session is closed.
+    api.get_attendance_state.return_value = TrackerAttendanceState(
+        state="CLOCKED_OUT",
+        attendance_id="900",
+        clock_out_at_utc="2026-12-07T16:00:00Z",
+        can_clock_in_with_overtime=False,
+        overtime_request_id=None,
+        evaluated_at_utc=None,
+    )
+    api.get_clock_in_options.return_value = [OPTION]
+    with app._server_state_lock:
+        app._remote_plans = (_plan("123", "09:00", "17:00"),)
+    monkeypatch.setattr(
+        tray_module, "utc_now", lambda: datetime(2026, 12, 7, 18, 0, tzinfo=timezone.utc)
+    )
+    infos: list[tuple[str, str]] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_info_dialog_async",
+        lambda title, message, **kwargs: infos.append((title, message)),
+    )
+    offered: list[list[int]] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_overtime_dialog_async",
+        lambda options, *args, **kwargs: offered.append([option.project_id for option in options]),
+    )
+
+    app._prepare_remote_overtime_dialog_inner()
+
+    api.get_attendance_state.assert_called_once_with()
+    assert infos == [], "a fresh 'clocked out' must not be refused"
+    assert offered == [[123]]
 
 
 def test_picker_skips_a_project_that_is_inside_its_working_hours(
