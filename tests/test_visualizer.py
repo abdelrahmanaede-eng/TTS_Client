@@ -595,6 +595,22 @@ class TestTimelineBlockStyling(unittest.TestCase):
             )
 
 
+class TestTimelineLabelsOnTabSwitch(unittest.TestCase):
+    """Block labels are measured, so they need a visible panel to be fitted.
+
+    ``renderTimeline()`` runs at boot while ``#view-timeline`` is still
+    ``display:none``; ``fitBlockLabel()`` then compares ``scrollWidth`` with a
+    zero ``clientWidth`` and keeps no text. Opening the tab has to repaint.
+    """
+
+    def test_switching_to_the_timeline_repaints_it(self):
+        from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
+
+        start = DASHBOARD_TEMPLATE.index("function switchView(viewName)")
+        body = DASHBOARD_TEMPLATE[start:start + 1600]
+        self.assertIn("if (viewName === 'timeline') renderTimeline();", body)
+
+
 class TestArabicDurationBidi(unittest.TestCase):
     """Arabic durations must keep the hour on the right of its own unit.
 

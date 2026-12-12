@@ -1973,6 +1973,10 @@ function switchView(viewName) {
     const el = document.getElementById(id);
     if (el) el.style.display = summaryOnly ? '' : 'none';
   });
+  // The timeline is painted while its panel is still `display:none`, so every
+  // block label is fitted against a zero width and comes back empty. Repainting
+  // once the panel is on screen is what puts the names inside the blocks.
+  if (viewName === 'timeline') renderTimeline();
   if (viewName === 'official') fetchOfficialDashboardData(true);
 }
 

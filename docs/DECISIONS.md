@@ -3654,3 +3654,38 @@ profiles never share a file. `test_i18n` (+1): no menu label has an unescaped
 - **F3** — a quit clock-out is stored as `employeeClockOut`/`manual`: the close
   reasons the contract defines have no `quit`.
 - **F5** — a killed app leaves its device active: nothing runs to log out.
+
+## 79. The timeline draws its block names when the tab opens (2026-12-12)
+
+### Observation
+
+Preparing the owner report, the timeline tab was opened on a real day and every
+block was an empty colour: no "Work", no "Break", no application name. The
+summary tab looked correct.
+
+### Root cause
+
+`renderTimeline()` runs from `renderSelectedDay()` at boot, while
+`#view-timeline` is still `display:none`. `fitBlockLabel()` decides between the
+full label (`Work · chrome.exe · YouTube`) and the short one (`Work`) by
+comparing `scrollWidth` with `clientWidth`; inside a hidden panel `clientWidth`
+is 0, so both candidates "did not fit" and the block was left with no text.
+`switchView('timeline')` only toggled `display` — it never repainted, so the
+labels never came back for the rest of the session.
+
+The app-track blocks (`chrome.exe · YouTube`) were affected the same way: the
+name was there, the box it had to fit in was measured as nothing.
+
+### Decision
+
+`switchView()` calls `renderTimeline()` when it switches to the timeline. The
+function already clears both tracks and re-places every block, so it is
+idempotent and costs one repaint of a panel that was just made visible.
+
+### Consequences
+
+- Opening the Timeline tab shows the names, the tooltips keep working, and the
+  ruler is rebuilt against the real width.
+- No data or payload change; nothing new is asked of the Server.
+- `tests/test_visualizer.py::TestTimelineLabelsOnTabSwitch` pins the repaint, so
+  a future `switchView` rewrite cannot silently drop it again.
