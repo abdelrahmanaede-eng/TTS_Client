@@ -96,8 +96,14 @@ def _timeline_window_from_segments(
 ) -> dict[str, Any] | None:
     """Derive a timeline_window dict from the segment bounds.
 
-    Pads 30 minutes before the first and after the last segment so the ruler
-    has breathing room. Falls back to None when there are no segments.
+    The window is exactly the day the Server recorded: first segment start to
+    last segment end. It used to be padded by 30 minutes on each side "for
+    breathing room", which drew an empty half hour before the first block and
+    another after the last one — the axis ended at 17:28 on a day whose last
+    captured minute was 16:58, and the reader counted that half hour as idle.
+    A very short day still gets a 30-minute axis so the ruler has room.
+
+    Falls back to None when there are no segments.
     """
     if not segments:
         return None
@@ -107,9 +113,11 @@ def _timeline_window_from_segments(
     if not all_starts or not all_ends:
         return None
 
-    PAD = 1800  # 30 minutes padding
-    win_start = min(all_starts) - PAD
-    win_end = max(all_ends) + PAD
+    win_start = min(all_starts)
+    win_end = max(all_ends)
+    MIN_SPAN = 1800  # a 5-minute day still needs an axis to sit on
+    if win_end - win_start < MIN_SPAN:
+        win_end = win_start + MIN_SPAN
 
     def _fmt_hm(ts: int) -> str:
         try:

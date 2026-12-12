@@ -646,8 +646,17 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     font-variant-numeric: tabular-nums;
   }
   .timeline-track-title {
+    display: flex; align-items: center; justify-content: space-between;
+    gap: 10px; flex-wrap: wrap;
     font-size: 11.5px; font-weight: 500; color: var(--text-faint);
     margin: 14px 0 7px;
+  }
+  .legend-gap {
+    background: repeating-linear-gradient(
+      135deg,
+      var(--surface-3) 0, var(--surface-3) 3px,
+      var(--border) 3px, var(--border) 6px
+    );
   }
   .timeline-track {
     position: relative;
@@ -668,11 +677,34 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     transition: filter 0.15s;
   }
   .timeline-block:hover { filter: brightness(1.06); }
+  /* One class per *meaning*. The Server spells the same meaning several ways
+     ("worked" / "active" / "remote" for work, "idle" for a gap, "pause" for a
+     break); the aliases below fold every spelling onto the one class, because a
+     class with no rule — "block-worked" — paints nothing at all: white text on a
+     white track, and the whole work day disappears while the meetings stay. */
   .block-work { background: var(--work); }
   .block-meeting { background: var(--meeting); }
   .block-overtime { background: var(--overtime); }
   .block-break { background: var(--break); }
   .block-inactive { background: var(--idle); }
+  .block-worked { background: var(--work); }
+  .block-active { background: var(--work); }
+  .block-remote { background: var(--work); }
+  .block-meetings { background: var(--meeting); }
+  .block-ot { background: var(--overtime); }
+  .block-pause { background: var(--break); }
+  .block-away { background: var(--break); }
+  .block-idle { background: var(--idle); }
+  /* Time inside the span that no Server block covers: nothing was recorded,
+     which is not the same as "worked". Hatched, so it cannot be mistaken for
+     an activity or for a padded edge of the track. */
+  .block-gap {
+    background: repeating-linear-gradient(
+      135deg,
+      var(--surface-3) 0, var(--surface-3) 4px,
+      var(--border) 4px, var(--border) 8px
+    );
+  }
   /* A server type this build does not know must still be visible: without a
      background it would be white text on a white track. */
   .block-unknown { background: var(--work); opacity: 0.55; }
@@ -972,8 +1004,8 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     <div class="card-title">
       <span><span data-i18n="trend.title">14-Day Activity Trend</span> <span class="card-sub" id="trend-range"></span></span>
       <span class="legend">
-        <span><i style="background:#10b981"></i><span data-i18n="legend.worked">Worked</span></span>
-        <span><i style="background:#3b82f6"></i><span data-i18n="legend.overtime">Overtime</span></span>
+        <span><i style="background:var(--work)"></i><span data-i18n="legend.worked">Worked</span></span>
+        <span><i style="background:var(--overtime)"></i><span data-i18n="legend.overtime">Overtime</span></span>
         <span class="card-hint" id="history-scope-sub" data-i18n="trend.sub">Authoritative TTS Server totals</span>
       </span>
     </div>
@@ -1065,7 +1097,21 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <div class="timeline-container">
         <div class="timeline-ruler" id="ruler-container"></div>
 
-        <div class="timeline-track-title" data-i18n="track.status">Activity Status (Worked / Meeting / Overtime / Break)</div>
+        <!-- The colour key sits on the track it describes: the reader has to be
+             able to tell a green work block from a brown meeting without
+             hovering, and the hatched stretches are time with nothing recorded
+             in it, not a gap in the drawing. -->
+        <div class="timeline-track-title">
+          <span data-i18n="track.status">Activity Status (Worked / Meeting / Overtime / Break)</span>
+          <span class="legend">
+            <span><i style="background:var(--work)"></i><span data-i18n="legend.worked">Worked</span></span>
+            <span><i style="background:var(--meeting)"></i><span data-i18n="legend.meeting">Meeting</span></span>
+            <span><i style="background:var(--overtime)"></i><span data-i18n="legend.overtime">Overtime</span></span>
+            <span><i style="background:var(--break)"></i><span data-i18n="legend.break">Break</span></span>
+            <span><i style="background:var(--idle)"></i><span data-i18n="legend.idle">Idle</span></span>
+            <span><i class="legend-gap"></i><span data-i18n="legend.gap">No activity</span></span>
+          </span>
+        </div>
         <div class="timeline-track" id="track-status"></div>
 
         <div class="timeline-track-title" data-i18n="track.apps">Active Applications Stream</div>
@@ -1217,6 +1263,10 @@ const I18N = {
     "trend.unknown": "No data loaded for this day",
     "legend.worked": "Worked",
     "legend.overtime": "Overtime",
+    "legend.meeting": "Meeting",
+    "legend.break": "Break",
+    "legend.idle": "Idle",
+    "legend.gap": "No activity",
     "card.comparison": "Period Comparison",
     "card.apps": "Top Applications",
     "card.apps.count": "{n} apps active",
@@ -1338,6 +1388,7 @@ const I18N = {
     "tip.meeting": "Meeting",
     "tip.break": "Break",
     "tip.inactive": "Idle",
+    "tip.gap": "No activity recorded",
     "empty.marker": "(no data)",
     "tip.duration": "Duration",
     "tip.note": "Note",
@@ -1389,6 +1440,10 @@ const I18N = {
     "trend.unknown": "لا توجد بيانات محمّلة لهذا اليوم",
     "legend.worked": "عمل",
     "legend.overtime": "إضافي",
+    "legend.meeting": "اجتماع",
+    "legend.break": "استراحة",
+    "legend.idle": "خمول",
+    "legend.gap": "لا نشاط",
     "card.comparison": "مقارنة الفترات",
     "card.apps": "أكثر التطبيقات استخدامًا",
     "card.apps.count": "{n} تطبيقات نشطة",
@@ -1510,6 +1565,7 @@ const I18N = {
     "tip.meeting": "اجتماع",
     "tip.break": "استراحة",
     "tip.inactive": "خمول",
+    "tip.gap": "لا نشاط مسجّل",
     "empty.marker": "(لا بيانات)",
     "tip.duration": "المدة",
     "tip.note": "ملاحظة",
@@ -2189,6 +2245,9 @@ function renderHourly() {
     const brk = Number(h.break_min) || 0;
     const totalMin = Math.min(60, worked + ot + meeting + brk);
     const heightPct = Math.round((totalMin / 60) * 100);
+    // The Server labels its own hours ("09:00"); the axis reads the hour from
+    // the number so it matches the ruler and the cards ("9 ص").
+    const hourLabel = fmtClockHour(h.hour);
 
     const seg = (cls, val) => val > 0
       ? '<div class="' + cls + '" style="height:' + Math.round((val / Math.max(1, totalMin)) * 100) + '%"></div>'
@@ -2199,11 +2258,11 @@ function renderHourly() {
         seg('segment-work', worked) + seg('segment-meeting', meeting) +
         seg('segment-ot', ot) + seg('segment-break', brk) +
       '</div>' +
-      '<div class="hour-label">' + (h.hour % 3 === 0 ? esc(h.label) : '') + '</div>';
+      '<div class="hour-label">' + (h.hour % 3 === 0 ? esc(hourLabel) : '') + '</div>';
 
     col.addEventListener('mouseenter', e => {
       showTooltip(e,
-        '<strong>' + esc(t('tip.hour')) + ' ' + esc(h.label) + '</strong><br>' +
+        '<strong>' + esc(t('tip.hour')) + ' ' + esc(hourLabel) + '</strong><br>' +
         esc(t('tip.worked')) + ': ' + worked + ' ' + esc(t('unit.min')) + '<br>' +
         esc(t('tip.meeting')) + ': ' + meeting + ' ' + esc(t('unit.min')) + '<br>' +
         esc(t('tip.overtime')) + ': ' + ot + ' ' + esc(t('unit.min')) + '<br>' +
@@ -2386,26 +2445,116 @@ const BLOCK_LABEL_KEYS = {
   break: 'tip.break', inactive: 'tip.inactive', idle: 'tip.inactive',
   worked: 'tip.worked'
 };
+
+/* The Server names its segment types its own way — ``worked``, ``idle``,
+   ``pause`` — while the stylesheet has one class per *meaning*. Fold the raw
+   type onto that meaning before it reaches the DOM: ``block-worked`` matched no
+   rule, so a work block was drawn with no background and the whole work day
+   disappeared from the status track while the meetings stayed visible. */
+const BLOCK_TYPE_ALIASES = {
+  work: 'work', worked: 'work', working: 'work', active: 'work', remote: 'work',
+  meeting: 'meeting', meetings: 'meeting',
+  overtime: 'overtime', ot: 'overtime',
+  break: 'break', pause: 'break', away: 'break',
+  idle: 'inactive', inactive: 'inactive',
+  unknown: 'unknown'
+};
+function blockTypeOf(b) {
+  const raw = String((b && (b.type || b.kind || b.status)) || '').trim().toLowerCase();
+  // Anything this build does not know becomes "unknown", which has a rule of
+  // its own. Returning the raw type painted "block-xyz" — no rule, no colour.
+  return BLOCK_TYPE_ALIASES[raw] || 'unknown';
+}
 function blockLabel(b) {
-  const key = BLOCK_LABEL_KEYS[String(b.type || '').toLowerCase()];
+  const key = BLOCK_LABEL_KEYS[blockTypeOf(b)];
   if (key) return t(key);
   return b.label || '';
+}
+
+/* The ruler follows the blocks, not the Server's window. The Server pads its
+   window by half an hour at each end, so a day whose last captured minute was
+   16:58 was drawn out to 17:28 — a time that never happened, painted as idle.
+   The blocks are the day; the window is only the fallback for a day that
+   carries none. */
+function timelineSpan(win, blocks) {
+  let start = 0;
+  let end = 0;
+  (blocks || []).forEach(b => {
+    const s = Number(b && b.start_ts) || 0;
+    const e = Number(b && b.end_ts) || 0;
+    if (s > 0 && e > s) {
+      if (!start || s < start) start = s;
+      if (!end || e > end) end = e;
+    }
+  });
+  if (start && end > start) return { start: start, end: end, fromBlocks: true };
+  const ws = Number((win || {}).start_ts) || 0;
+  const we = Number((win || {}).end_ts) || 0;
+  if (ws && we > ws) return { start: ws, end: we, fromBlocks: false };
+  return null;
+}
+
+/* Minutes inside the span that no block covers. Only gaps of a minute or more
+   are drawn: a one-second seam between two adjacent segments is not idle time. */
+function gapBlocks(blocks, span) {
+  if (!span || !span.fromBlocks) return [];
+  const covered = (blocks || [])
+    .map(b => [Number(b.start_ts) || 0, Number(b.end_ts) || 0])
+    .filter(pair => pair[0] > 0 && pair[1] > pair[0])
+    .sort((a, b) => a[0] - b[0]);
+  const out = [];
+  let cursor = span.start;
+  covered.forEach(pair => {
+    if (pair[0] - cursor >= 60) {
+      out.push({ start_ts: cursor, end_ts: pair[0], duration_sec: pair[0] - cursor });
+    }
+    if (pair[1] > cursor) cursor = pair[1];
+  });
+  if (span.end - cursor >= 60) {
+    out.push({ start_ts: cursor, end_ts: span.end, duration_sec: span.end - cursor });
+  }
+  return out;
 }
 
 function renderTimeline() {
   const ruler = document.getElementById('ruler-container');
   const win = CURRENT_DATA.timeline_window || {};
   const title = document.getElementById('timeline-title');
+  const blocks = CURRENT_DATA.status_blocks || [];
+  const appBlocks = CURRENT_DATA.app_blocks || [];
+  // One span for the ruler and both tracks, taken from the blocks themselves.
+  const span = timelineSpan(win, blocks.concat(appBlocks));
+  const gaps = gapBlocks(blocks, span);
+  const startTs = span ? span.start : 0;
+  const endTs = span ? span.end : 0;
+
+  // A label is a clock time, never a Server string: "17:28" beside a "5 م" tick
+  // read as two different times on one axis. The epoch wins; a pre-rendered
+  // label is only converted (never printed raw) when there is no epoch.
+  const startLabel = startTs
+    ? fmtClockTs(startTs, fmtClockText(win.start_label))
+    : fmtClockText(win.start_label);
+  const endLabel = endTs
+    ? fmtClockTs(endTs, fmtClockText(win.end_label))
+    : fmtClockText(win.end_label);
+
   if (title) {
-    title.textContent = win.start_label
-      ? t('timeline.range', { start: win.start_label, end: win.end_label })
+    title.textContent = startLabel
+      ? t('timeline.range', { start: startLabel, end: endLabel })
       : t('timeline.title');
   }
 
+  // Percent of the shared span, so a block and a tick can never disagree.
+  const pctOf = (ts) => (span ? ((ts - startTs) / (endTs - startTs)) * 100 : 0);
+  const place = (el, from, to) => {
+    const left = Math.max(0, Math.min(100, from));
+    const right = Math.max(left, Math.min(100, to));
+    el.style.left = left + '%';
+    el.style.width = Math.max(0.2, right - left) + '%';
+  };
+
   if (ruler) {
     ruler.innerHTML = '';
-    const startTs = Number(win.start_ts || 0);
-    const endTs = Number(win.end_ts || 0);
     if (startTs && endTs && endTs > startTs) {
       const spanH = (endTs - startTs) / 3600000;
       const stepH = spanH <= 8 ? 1 : (spanH <= 14 ? 2 : 3);
@@ -2418,7 +2567,7 @@ function renderTimeline() {
       let lastPct = -100;
       for (; time / 1000 <= endTs; time += stepH * 3600000) {
         const sec = Math.max(startTs, Math.round(time / 1000));
-        const pct = ((sec - startTs) / (endTs - startTs)) * 100;
+        const pct = pctOf(sec);
         // Skip labels that would collide with the previous tick.
         if (pct - lastPct < 5) continue;
         lastPct = pct;
@@ -2433,9 +2582,9 @@ function renderTimeline() {
       last.className = 'timeline-ruler-hour';
       last.style.left = '100%';
       last.style.transform = 'translateX(-100%)';
-      last.textContent = win.end_label || '';
+      last.textContent = endLabel;
       // Only draw the closing label when it will not collide with the last tick.
-      if (win.end_label && 100 - lastPct > 6) ruler.appendChild(last);
+      if (endLabel && 100 - lastPct > 6) ruler.appendChild(last);
     } else {
       for (let i = 0; i <= 24; i += 2) {
         const d = document.createElement('div');
@@ -2451,15 +2600,36 @@ function renderTimeline() {
   const statusTrack = document.getElementById('track-status');
   if (statusTrack) {
     statusTrack.innerHTML = '';
-    const blocks = CURRENT_DATA.status_blocks || [];
     if (!blocks.length) {
       statusTrack.innerHTML = '<div class="empty-note">' + esc(t('empty.timeline')) + '</div>';
     } else {
+      // Gaps first: they are the track's own background made explicit, and a
+      // block must always paint over them.
+      gaps.forEach(g => {
+        const el = document.createElement('div');
+        el.className = 'timeline-block block-gap';
+        place(el, pctOf(g.start_ts), pctOf(g.end_ts));
+        el.addEventListener('mouseenter', e => {
+          showTooltip(e,
+            '<strong>' + esc(t('tip.gap')) + '</strong><br>' +
+            esc(fmtClockTs(g.start_ts)) + ' → ' + esc(fmtClockTs(g.end_ts)) + '<br>' +
+            esc(t('tip.duration')) + ': ' + fmtSecs(g.duration_sec) + ' ' + esc(t('unit.min'))
+          );
+        });
+        el.addEventListener('mouseleave', hideTooltip);
+        statusTrack.appendChild(el);
+      });
       blocks.forEach(b => {
         const el = document.createElement('div');
-        el.className = 'timeline-block block-' + esc(b.type);
-        el.style.left = b.start_pct + '%';
-        el.style.width = b.width_pct + '%';
+        const type = blockTypeOf(b);
+        el.className = 'timeline-block block-' + esc(type);
+        const hasTs = Number(b.start_ts) > 0 && Number(b.end_ts) > 0;
+        if (hasTs && span) {
+          place(el, pctOf(Number(b.start_ts)), pctOf(Number(b.end_ts)));
+        } else {
+          const left = Number(b.start_pct) || 0;
+          place(el, left, left + (Number(b.width_pct) || 0));
+        }
         const blockName = blockLabel(b);
         // Name what the block actually was: the meeting provider, or the tab of
         // the application that was on screen. A bare "Meeting" left the user
@@ -2493,16 +2663,21 @@ function renderTimeline() {
   const appsTrack = document.getElementById('track-apps');
   if (appsTrack) {
     appsTrack.innerHTML = '';
-    const appBlocks = CURRENT_DATA.app_blocks || [];
     if (!appBlocks.length) {
       appsTrack.innerHTML = '<div class="empty-note">' + esc(t('empty.appsTimeline')) + '</div>';
     } else {
       appBlocks.forEach(b => {
         const el = document.createElement('div');
         el.className = 'timeline-block';
-        el.style.left = b.start_pct + '%';
-        el.style.width = b.width_pct + '%';
-        el.style.background = b.color;
+        const hasTs = Number(b.start_ts) > 0 && Number(b.end_ts) > 0;
+        if (hasTs && span) {
+          place(el, pctOf(Number(b.start_ts)), pctOf(Number(b.end_ts)));
+        } else {
+          const left = Number(b.start_pct) || 0;
+          place(el, left, left + (Number(b.width_pct) || 0));
+        }
+        // Never let a block without a colour fall through to transparent.
+        el.style.background = b.color || 'var(--accent)';
         el.style.color = '#0b1424';
         // The tab/site the Server echoed back turns "chrome.exe" into
         // "chrome.exe · YouTube" — the only way to read a browser block.
@@ -2631,15 +2806,26 @@ function updateWorkedKpiSub() {
    fallback for a day that carries no segments at all.
    --------------------------------------------------------------------- */
 function segmentTotals() {
-  const totals = { meeting: 0, idle: 0, break: 0 };
-  (CURRENT_DATA.status_blocks || []).forEach(b => {
-    const sec = Number(b && b.duration_sec) || 0;
+  const totals = { work: 0, meeting: 0, idle: 0, break: 0 };
+  const blocks = CURRENT_DATA.status_blocks || [];
+  blocks.forEach(b => {
+    const sec = Number(b && b.duration_sec)
+      || (Number(b && b.end_ts) - Number(b && b.start_ts))
+      || 0;
     if (sec <= 0) return;
-    const type = String((b && b.type) || '').toLowerCase();
+    // Folded onto the meaning first: the Server calls it "worked", and an
+    // unfolded type counted towards nothing at all.
+    const type = blockTypeOf(b);
     if (type === 'meeting') totals.meeting += sec;
-    else if (type === 'inactive' || type === 'idle') totals.idle += sec;
+    else if (type === 'inactive') totals.idle += sec;
     else if (type === 'break') totals.break += sec;
+    else if (type === 'work') totals.work += sec;
   });
+  // The minutes the track shows as hatched are time with nothing recorded in
+  // it. Leaving them out is what let the card read "Break / Idle 0h 00m"
+  // directly above a track full of empty stretches.
+  const span = timelineSpan(CURRENT_DATA.timeline_window || {}, blocks);
+  gapBlocks(blocks, span).forEach(g => { totals.idle += g.duration_sec; });
   return totals;
 }
 
