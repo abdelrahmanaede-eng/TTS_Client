@@ -176,14 +176,39 @@ def test_saved_profile_is_encrypted_and_round_trips(monkeypatch: pytest.MonkeyPa
     assert tts_auth.load_profile() == profile
 
 
-def test_clear_profile_removes_saved_device_credentials(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+def test_clear_profile_forgets_the_token_but_keeps_the_server(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    """F6 (E2E 2026-12-11): signing out deleted the server address with the
+    token, so the next sign-in pointed at production again and a custom server
+    had to be typed every time."""
     monkeypatch.setattr(tts_auth, "get_app_dir", lambda: tmp_path)
-    path = tmp_path / "tracker_device_auth.bin"
-    path.write_bytes(b"opaque")
+    profile = tts_auth.TrackerAuthProfile(
+        tenant="bussma",
+        email="employee@example.com",
+        device_id="device-id",
+        device_token="device-token",
+        server_url="https://tts.example.com",
+    )
+    tts_auth.save_profile(profile)
 
     assert tts_auth.clear_profile()
-    assert not path.exists()
+
+    kept = tts_auth.load_profile()
+    assert kept is not None
+    assert kept.device_token == "", "the Server revokes the token, not the address"
+    assert kept.server_url == "https://tts.example.com"
+    assert kept.tenant == "bussma"
+    assert kept.email == "employee@example.com"
+    # Nothing left to forget, so a second call says so.
     assert not tts_auth.clear_profile()
+
+
+def test_clear_profile_without_a_saved_profile_is_a_no_op(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    monkeypatch.setattr(tts_auth, "get_app_dir", lambda: tmp_path)
+
+    assert not tts_auth.clear_profile()
+    assert tts_auth.load_profile() is None
 
 
 def test_startup_prompts_again_when_device_refresh_is_revoked(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -9,7 +9,7 @@ import os
 import platform
 import uuid
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
@@ -218,15 +218,25 @@ def load_profile() -> TrackerAuthProfile | None:
 
 
 def clear_profile() -> bool:
-    """Remove the encrypted device profile after a successful server logout."""
-    path = credentials_path()
-    if not path.exists():
+    """Forget the device login but remember where it signed in.
+
+    Signing out used to delete the whole profile, so the server address went with
+    it: the next sign-in pointed at production again and an employee on a custom
+    server had to type the address (and the company) every time (bug F6, E2E
+    2026-12-11).
+
+    The device token is the credential the Server revokes, so it is what gets
+    dropped — an empty token is already what a revoked device leaves behind, and
+    it is what makes the next launch ask for the password. The address, the
+    company and the email stay so the sign-in dialog is pre-filled.
+
+    Returns whether there was a device login to forget.
+    """
+    profile = load_profile()
+    if profile is None or not profile.device_token:
         return False
-    try:
-        path.unlink()
-        return True
-    except OSError as exc:
-        raise TrackerCredentialStoreError("Could not remove the saved TTS device credentials.") from exc
+    save_profile(replace(profile, device_token=""))
+    return True
 
 
 def device_name() -> str:
