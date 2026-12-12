@@ -3578,3 +3578,79 @@ both sides of midnight, an unknown plan and a day off left to the Server, and
 its shift with the new message, keeps one exactly two hours away, and the
 working-hours test now uses a shift inside its own window. Full suite: 1174
 passed.
+
+## 78. The four findings the Desktop could fix itself (2026-12-12)
+
+### Report
+
+The end-to-end run of 2026-12-11 (54 cases) left ten findings. Two were the
+overtime picker (§77). Of the rest, four were in this client:
+
+- **F1** — the tray showed "Today _totals" instead of "Today & totals".
+- **F4** — the Dashboard and the Diagnostics bundle were written to
+  `Documents\TimeTracker`, one folder shared by every profile on the machine, so
+  a second profile (or a test run) overwrote the first one's files.
+- **F6** — signing out deleted the saved server address with the device token, so
+  a custom server had to be typed again and the next sign-in pointed at
+  production.
+- **F8** — right after a clock-out, Start Overtime was refused with "You are
+  clocked in on None" for up to 150 seconds.
+- **F7** was not a bug at all: the checklist claimed one log line, the code writes
+  two.
+
+### Decision
+
+- **F1** is a Win32 mnemonic, not a rendering glitch: pystray passes the text to a
+  native menu, where a single `&` underlines the next character and disappears —
+  the space in "Today & totals" became the accelerator. The string is now
+  `Today && totals`, and `test_i18n` refuses any `menu_`/`action_`/`erp_` label
+  with an unescaped `&`. Tk labels keep their bare `&`.
+- **F4** reverses the candidate order of `get_dashboard_html_path()` and
+  `get_diagnostics_dir()`: the app data folder first, then `Documents`, then
+  Temp. AppData is per profile and always writable (config.json already lives
+  there), so in practice the shared folder is never used; it stays as the
+  fallback for an install where it is not. Backups keep going to Documents —
+  that is where a user looks for them, and they are per database file already.
+- **F6**: `clear_profile()` no longer deletes the profile. It keeps everything and
+  drops the device token, which is what the Server revokes and what its absence
+  asks for the password on the next launch. A revoked device already left exactly
+  this shape behind, so the sign-in dialog now pre-fills the company, the email
+  and the server address after a deliberate sign-out too. The return value still
+  means "there was a device login to forget".
+- **F8** was two bugs in one refusal. The menu click asked "is a session open?"
+  against a cached answer that could be 150 s old, and the Hello snapshot was
+  consulted even when a fresh `GET /api/Attendance/state` had just said "clocked
+  out". The check now runs in the worker, after the refresh it already performs,
+  and a fresh answer is authoritative in both directions — the snapshot is only a
+  fallback while no fresh answer exists.
+- **F7**: the checklist's D.4 now says `REMOTE_ACTIVE -> NON_REMOTE_ACTIVE ->
+  CLOCKED_OUT` (two log lines, one step for the user, no banner in between).
+
+### Consequences
+
+- A clock-out no longer costs the employee two minutes of "clocked in on None".
+- Signing out keeps the company, the email and the address; the password is still
+  required, and the device token is still gone.
+- The dashboard URL changes for existing users
+  (`%LOCALAPPDATA%\TimeTracker\Dashboard\Dashboard.html`); the old file in
+  Documents is left where it is.
+- Diagnostics bundles now travel with the profile, so support gets the right
+  profile's logs.
+
+### Tests
+
+`test_tts_auth` (+1, 1 rewritten): the token goes and the address stays, and a
+missing profile is a no-op. `test_tray_overtime` (+1, 1 moved to the worker): a
+fresh "clocked out" is not refused while the snapshot still says otherwise.
+`test_output_folders` (new, 3): both writers land in the app data folder and two
+profiles never share a file. `test_i18n` (+1): no menu label has an unescaped
+`&`. Full suite: 1180 passed.
+
+### Still open (not this client)
+
+- **F2** — the real employee name. `LoginResponseDto` carries `Username` (the
+  login handle) and `Email`; Hello carries none. The name needs a Server field or
+  the Desktop has to call `GET /api/employees/userId/profile`.
+- **F3** — a quit clock-out is stored as `employeeClockOut`/`manual`: the close
+  reasons the contract defines have no `quit`.
+- **F5** — a killed app leaves its device active: nothing runs to log out.

@@ -13,7 +13,7 @@ python -m compileall -q time_tracker tests scripts
 python -m pytest tests -q
 ```
 
-Latest verified result: **521 passed** (2026-12-01).
+Latest verified result: **1180 passed** (2026-12-12).
 
 ---
 
@@ -117,7 +117,9 @@ Latest verified result: **521 passed** (2026-12-01).
 3. Confirm Pause/Resume are unavailable and no popup appears afterwards.
 4. While the shift window is still open, confirm the green **"You are now working Remote"** banner
    closes at the clock-out (its duration must stop with it), the log shows
-   `MC State: REMOTE_ACTIVE -> CLOCKED_OUT`, and no "you opened TTS without clocking in" banner
+   `MC State: REMOTE_ACTIVE -> NON_REMOTE_ACTIVE -> CLOCKED_OUT` (two lines: the open
+   attendance is first seen as a non-remote one, then as closed — one step for the user,
+   and no banner appears in between), and no "you opened TTS without clocking in" banner
    replaces it.
 5. Clock in again later in the same shift and confirm the banner returns and time is recorded.
 
