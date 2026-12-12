@@ -513,11 +513,35 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   }
   .app-header > span:last-child { flex: none; }
   /* The tab slices of a rolled-up browser, on their own line under the
-     executable: the app keeps one row and one total, the sites stay visible. */
+     executable: the app keeps one row and one total, the sites stay visible.
+     The line is deliberately one ellipsised row (it must not push the bar
+     down), so the complete list travels in the tooltip — hover or focus it. */
   .app-slices {
     font-size: 11px; color: var(--text-faint); margin: -2px 0 6px 15px;
     overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
   }
+  .app-slices[data-slices] { cursor: help; }
+  .app-slices[data-slices]:hover .app-ctx,
+  .app-slices[data-slices]:focus .app-ctx {
+    text-decoration: underline dotted; text-underline-offset: 3px;
+    color: var(--text);
+  }
+  .app-slices[data-slices]:focus { outline: none; }
+  /* One tab per line inside the tooltip: a wrapped paragraph of titles is
+     exactly what the ellipsis was hiding. The name and its duration sit at
+     opposite ends so the column can be read down, not across. */
+  .tip-list { white-space: nowrap; }
+  .tip-list .tip-head { font-weight: 600; color: var(--text); }
+  .tip-list .tip-sub { color: var(--text-faint); font-size: 11px; margin-bottom: 4px; }
+  .tip-list .tip-row {
+    display: flex; align-items: baseline; justify-content: space-between;
+    gap: 16px; padding: 1px 0;
+  }
+  .tip-list .tip-name {
+    min-width: 0; max-width: 250px; overflow: hidden; text-overflow: ellipsis;
+    unicode-bidi: plaintext; text-align: start;
+  }
+  .tip-list .tip-dur { flex: none; color: var(--text-faint); font-variant-numeric: tabular-nums; }
   .app-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; }
   .app-bar-bg {
     height: 6px; border-radius: 999px;
@@ -714,7 +738,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     display: none;
     position: fixed;
     z-index: 999;
-    max-width: 320px;
+    max-width: 360px;
     padding: 9px 12px;
     background: var(--surface);
     border: 1px solid var(--border);
@@ -1394,6 +1418,7 @@ const I18N = {
     "tip.note": "Note",
     "tip.reason": "Reason",
     "tip.appsInBlock": "Apps in this block",
+    "tip.appTabs": "Tabs in this app",
     "tip.noTabLabel": "The Server sent no tab label for this block",
     "unit.h": "h",
     "unit.m": "m",
@@ -1571,6 +1596,7 @@ const I18N = {
     "tip.note": "ملاحظة",
     "tip.reason": "السبب",
     "tip.appsInBlock": "التطبيقات داخل الفترة",
+    "tip.appTabs": "التبويبات داخل هذا التطبيق",
     "tip.noTabLabel": "الخادم لم يرسل اسم التبويب لهذه الفترة",
     "unit.h": "س",
     "unit.m": "د",
@@ -1822,11 +1848,18 @@ function esc(value) {
 }
 
 const tooltip = document.getElementById('timeline-tooltip');
+let tooltipText = null;
 function showTooltip(e, text) {
-  tooltip.innerHTML = text;
+  if (text !== tooltipText) { tooltip.innerHTML = text; tooltipText = text; }
   tooltip.style.display = 'block';
-  const x = Math.min(e.clientX + 14, window.innerWidth - 330);
-  const y = Math.min(e.clientY + 14, window.innerHeight - 120);
+  // Measure before placing: the old clamp assumed a two-line box, so a list of
+  // ten tabs fell off the bottom edge and the last rows could not be read.
+  const w = tooltip.offsetWidth;
+  const h = tooltip.offsetHeight;
+  let x = e.clientX + 14;
+  let y = e.clientY + 14;
+  if (x + w > window.innerWidth - 8) x = Math.max(8, e.clientX - w - 14);
+  if (y + h > window.innerHeight - 8) y = Math.max(8, e.clientY - h - 14);
   tooltip.style.left = x + 'px';
   tooltip.style.top = y + 'px';
 }
@@ -2195,6 +2228,61 @@ function groupAppUsage(appUsage) {
   return rows;
 }
 
+/* The slice line under an executable is one ellipsised row, so three tabs and
+   "+7" is all it can ever show. The complete list is carried on the element and
+   shown as a tooltip on hover/focus: a manager asking "what was open in Chrome
+   today" gets every tab, each on its own line, not a cut-off sentence. */
+function appSlicesData(slices) {
+  return encodeURIComponent(JSON.stringify((slices || []).map(s => ({
+    c: String(s.context || ''),
+    s: Number(s.seconds != null ? s.seconds : s.active_seconds) || 0
+  }))));
+}
+function appSlicesHtml(slices, limit) {
+  const all = slices || [];
+  if (!all.length) return '';
+  const n = limit || 3;
+  const shown = all.slice(0, n).map(s => esc(s.context) + ' ' +
+    esc(fmtSlice(s.seconds != null ? s.seconds : s.active_seconds)));
+  if (all.length > n) shown.push('+' + (all.length - n));
+  return '<div class="app-slices" data-slices="' + appSlicesData(all) + '" tabindex="0">' +
+    '<span class="app-ctx">' + shown.join(' \u00b7 ') + '</span></div>';
+}
+function appSlicesListHtml(el) {
+  let rows = [];
+  try {
+    rows = JSON.parse(decodeURIComponent(el.getAttribute('data-slices') || '')) || [];
+  } catch (e) { rows = []; }
+  if (!rows.length) return '';
+  const item = el.closest ? el.closest('.app-item') : null;
+  const exe = item ? item.querySelector('.app-exe, .app-name') : null;
+  const title = exe ? exe.textContent.trim() : '';
+  const total = rows.reduce((sum, r) => sum + (Number(r.s) || 0), 0);
+  return '<div class="tip-list">' +
+    '<div class="tip-head" dir="auto">' + esc(title) + '</div>' +
+    '<div class="tip-sub">' + esc(t('tip.appTabs')) + ' \u00b7 ' + rows.length +
+      ' \u00b7 ' + esc(fmtSlice(total)) + '</div>' +
+    rows.map(r => '<div class="tip-row"><span class="tip-name">' + esc(r.c) + '</span>' +
+      '<span class="tip-dur">' + esc(fmtSlice(r.s)) + '</span></div>').join('') +
+    '</div>';
+}
+function wireAppSlices(scope) {
+  const root = scope || document;
+  root.querySelectorAll('.app-slices[data-slices]').forEach(el => {
+    if (el.dataset.wired === '1') return;
+    el.dataset.wired = '1';
+    const show = e => showTooltip(e, appSlicesListHtml(el));
+    el.addEventListener('mouseenter', show);
+    el.addEventListener('mousemove', show);
+    el.addEventListener('mouseleave', hideTooltip);
+    el.addEventListener('focus', () => {
+      const box = el.getBoundingClientRect();
+      showTooltip({ clientX: box.left + 24, clientY: box.top + box.height }, appSlicesListHtml(el));
+    });
+    el.addEventListener('blur', hideTooltip);
+  });
+}
+
 function renderApps() {
   const container = document.getElementById('apps-container');
   if (!container) return;
@@ -2210,12 +2298,7 @@ function renderApps() {
   groupAppUsage(appUsage).slice(0, 8).forEach(row => {
     const name = row.app_name;
     const color = appColors[name] || '#38bdf8';
-    const shown = row.slices.slice(0, 3)
-      .map(s => esc(s.context) + ' ' + esc(fmtSlice(s.active_seconds)));
-    if (row.slices.length > 3) shown.push('+' + (row.slices.length - 3));
-    const slicesHtml = shown.length
-      ? '<div class="app-slices"><span class="app-ctx">' + shown.join(' \u00b7 ') + '</span></div>'
-      : '';
+    const slicesHtml = appSlicesHtml(row.slices);
     const div = document.createElement('div');
     div.className = 'app-item';
     div.innerHTML =
@@ -2228,6 +2311,7 @@ function renderApps() {
       '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(row.percentage) || 0) + '%;background:' + esc(color) + '"></div></div>';
     container.appendChild(div);
   });
+  wireAppSlices(container);
 }
 
 function renderHourly() {
@@ -3452,12 +3536,7 @@ function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, c
   container.innerHTML = items.map(item => {
     const share = item.percent === null ? officialPct(item.minutes, total) : item.percent;
     const width = Math.max(2, (item.minutes / max) * 100);
-    const shown = item.slices.slice(0, 3)
-      .map(s => esc(s.context) + ' ' + esc(fmtSlice(s.seconds)));
-    if (item.slices.length > 3) shown.push('+' + (item.slices.length - 3));
-    const slicesHtml = shown.length
-      ? '<div class="app-slices"><span class="app-ctx">' + shown.join(' \u00b7 ') + '</span></div>'
-      : '';
+    const slicesHtml = appSlicesHtml(item.slices);
     return '<div class="app-item">' +
       '<div class="app-header">' +
         '<span class="app-name" title="' + esc(item.name) + '">' + esc(item.name) + '</span>' +
@@ -3469,6 +3548,7 @@ function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, c
         '%;background:' + color + '"></div></div>' +
     '</div>';
   }).join('');
+  wireAppSlices(container);
 }
 
 function renderOfficial(json) {

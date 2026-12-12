@@ -48,7 +48,9 @@ def test_the_join_is_still_skipped_across_days() -> None:
 
 
 def test_official_row_renders_the_slices_it_received() -> None:
-    assert "item.slices.slice(0, 3)" in DASHBOARD_TEMPLATE
+    # The shared builder keeps the three-tab line and the full hover list in one
+    # place, so the official card cannot drift from the day card.
+    assert "const slicesHtml = appSlicesHtml(item.slices);" in DASHBOARD_TEMPLATE
     # The projects card passes no slice map, so it stays untouched.
     assert "'official.projectsEmpty', 'var(--project)', 8\n  );" in DASHBOARD_TEMPLATE
 

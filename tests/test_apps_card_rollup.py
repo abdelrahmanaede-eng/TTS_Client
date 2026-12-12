@@ -35,7 +35,24 @@ def test_rollup_recomputes_the_share_from_the_grouped_total() -> None:
 
 def test_tab_slices_survive_the_rollup() -> None:
     assert ".app-slices" in DASHBOARD_TEMPLATE
-    assert "row.slices.slice(0, 3)" in DASHBOARD_TEMPLATE
+    # Three tabs and a "+N" on the line itself...
+    assert "function appSlicesHtml" in DASHBOARD_TEMPLATE
+    assert "const n = limit || 3;" in DASHBOARD_TEMPLATE
+    # ...and every tab on the hover list, so the ellipsis hides nothing.
+    assert 'data-slices="' in DASHBOARD_TEMPLATE
+    assert "function appSlicesListHtml" in DASHBOARD_TEMPLATE
+    assert DASHBOARD_TEMPLATE.count("wireAppSlices(container);") >= 2
+
+
+def test_the_hover_list_names_every_tab_and_its_time() -> None:
+    """The row is one ellipsised line; the tooltip is the full list."""
+    start = DASHBOARD_TEMPLATE.index("function appSlicesListHtml")
+    body = DASHBOARD_TEMPLATE[start:start + 1200]
+    # One tab per line, name on one side and duration on the other.
+    assert 'class="tip-row"' in body
+    assert 'class="tip-name"' in body
+    assert "fmtSlice(r.s)" in body
+    assert "tip.appTabs" in body
 
 
 def test_rollup_keeps_one_row_per_executable_in_the_rendered_page() -> None:

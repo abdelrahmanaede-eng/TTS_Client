@@ -3689,3 +3689,48 @@ idempotent and costs one repaint of a panel that was just made visible.
 - No data or payload change; nothing new is asked of the Server.
 - `tests/test_visualizer.py::TestTimelineLabelsOnTabSwitch` pins the repaint, so
   a future `switchView` rewrite cannot silently drop it again.
+
+## 80. The tab list under an application is a hover list, not a cut sentence (2026-12-12)
+
+### Report
+
+> «تحت chrome او code.exe في كلام كثير و مش باين … عايز لما اقف علي التبويبات اللي
+> تحتية علشان اعرف اقرأهم كلهم يطلع زي list فيها كل حاجة واضحة بدل ما هي مقصوصة كدا
+> و مكتوب ...»
+
+The Top Applications card rolls a browser up into one row and puts its tabs on a
+sub-line: `overtime_policy.py 85 min · tray.py 58 min · dashboard_template.py 47
+…`. That line is deliberately one ellipsised row — it must not push the bar down
+— but three tabs plus `+N` was all it could ever show, and the `…` cut the third
+name mid-word. The card is the one place a manager asks "what was open in Chrome
+today", and it could not answer.
+
+### Decision
+
+1. **The line stays one row; the full list travels with it.** `appSlicesHtml()`
+   writes every slice into `data-slices` (URI-encoded JSON, so no quoting can
+   break the attribute) and keeps three plus `+N` on screen.
+2. **Hover or keyboard focus opens a list.** `appSlicesListHtml()` renders one
+   row per tab — name on one side, duration on the other, `unicode-bidi:
+   plaintext` so an English repository name and an Arabic page title each read in
+   their own direction. `wireAppSlices()` binds it, and is called by **both**
+   renderers (the day card and the Official card), because both build the same
+   sub-line.
+3. **The line says it can be opened.** `cursor: help` plus a dotted underline on
+   hover, and `tabindex="0"` with `focus`/`blur` so the list is reachable without
+   a mouse.
+4. **`showTooltip()` measures before it places.** The old clamp assumed a
+   two-line box (`innerHeight - 120`), so a ten-row list ran off the bottom edge
+   and its last tabs could not be read. It now flips left/up when the measured
+   box does not fit, and only rewrites `innerHTML` when the text changes (the
+   hover handler fires on `mousemove`).
+
+### Consequences
+
+- Nothing is lost to `…` any more: the row shows the shape, the tooltip shows
+  every tab with its own time and the app's total.
+- The tooltip is wider (360 px, was 320) and stays on screen at the bottom-right
+  of a long card.
+- Timeline tooltips share the new placement logic and gain the same fix.
+- `tests/test_apps_card_rollup.py` pins the data attribute, the two wiring call
+  sites and the one-row-per-tab shape.
