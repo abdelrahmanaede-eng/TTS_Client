@@ -1012,9 +1012,9 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <div class="kpi-sub" data-i18n="kpi.overtime.sub">Approved by TTS Server</div>
     </div>
     <div class="kpi-card kpi-meeting" role="group" aria-labelledby="kpi-title-meeting">
-      <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-meeting" data-i18n="kpi.meeting">Meetings (in Worked)</span></div>
+      <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-meeting" data-i18n="kpi.meeting">Meetings</span></div>
       <div class="kpi-val" id="kpi-val-meeting">__TT_MEETING__</div>
-      <div class="kpi-sub" id="kpi-sub-meeting" data-i18n="kpi.meeting.sub">Confirmed meetings (included in Worked)</div>
+      <div class="kpi-sub" id="kpi-sub-meeting" data-i18n="kpi.meeting.sub">Confirmed meetings, not counted as Worked Time</div>
     </div>
     <div class="kpi-card kpi-break" role="group" aria-labelledby="kpi-title-break">
       <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-break" data-i18n="kpi.break">Break / Idle</span></div>
@@ -1273,11 +1273,12 @@ const I18N = {
     "tab.official": "Official TTS Server",
     "kpi.worked": "Worked Time",
     "kpi.worked.sub": "Authoritative TTS Server total",
+    "kpi.worked.sub.net": "TTS Server total, meetings excluded",
     "kpi.overtime": "Overtime",
     "kpi.overtime.sub": "Approved by TTS Server",
-    "kpi.meeting": "Meetings (in Worked)",
-    "kpi.meeting.sub": "Confirmed meetings (included in Worked)",
-    "kpi.meeting.sub.timeline": "From the TTS timeline segments",
+    "kpi.meeting": "Meetings",
+    "kpi.meeting.sub": "Confirmed meetings, not counted as Worked Time",
+    "kpi.meeting.sub.timeline": "From the TTS timeline segments, not counted as Worked Time",
     "kpi.break": "Break / Idle",
     "kpi.break.sub": "Server-calculated breaks & gaps",
     "kpi.break.sub.timeline": "Idle {idle} · breaks {brk} (from the timeline)",
@@ -1327,7 +1328,7 @@ const I18N = {
     "th.change": "Change",
     "metric.worked": "Worked",
     "metric.overtime": "Overtime",
-    "metric.meeting": "Meetings (in Worked)",
+    "metric.meeting": "Meetings",
     "metric.break": "Break",
     "metric.topApp": "Top app",
     "cmp.range": "{start} → {end}",
@@ -1451,11 +1452,12 @@ const I18N = {
     "tab.official": "خادم TTS الرسمي",
     "kpi.worked": "وقت العمل",
     "kpi.worked.sub": "إجمالي معتمد من خادم TTS",
+    "kpi.worked.sub.net": "إجمالي معتمد من خادم TTS بعد استبعاد الاجتماعات",
     "kpi.overtime": "وقت إضافي",
     "kpi.overtime.sub": "معتمد من خادم TTS",
-    "kpi.meeting": "اجتماعات (ضمن العمل)",
-    "kpi.meeting.sub": "اجتماعات مؤكدة ومحسوبة داخل وقت العمل",
-    "kpi.meeting.sub.timeline": "من فترات الجدول الزمني لخادم TTS",
+    "kpi.meeting": "اجتماعات",
+    "kpi.meeting.sub": "اجتماعات مؤكدة، مستبعدة من وقت العمل",
+    "kpi.meeting.sub.timeline": "من فترات الجدول الزمني لخادم TTS، مستبعدة من وقت العمل",
     "kpi.break": "استراحة / خمول",
     "kpi.break.sub": "الاستراحات والفجوات حسب الخادم",
     "kpi.break.sub.timeline": "خمول {idle} · استراحات {brk} (من الجدول الزمني)",
@@ -1505,7 +1507,7 @@ const I18N = {
     "th.change": "التغيير",
     "metric.worked": "وقت العمل",
     "metric.overtime": "وقت إضافي",
-    "metric.meeting": "اجتماعات (ضمن العمل)",
+    "metric.meeting": "اجتماعات",
     "metric.break": "استراحة",
     "metric.topApp": "أكثر تطبيق",
     "cmp.range": "من {start} إلى {end}",
@@ -2857,28 +2859,69 @@ function updateEmptyDayBanner() {
   }
 }
 
+/* ---------------------------------------------------------------------
+   Worked Time is net of meetings (owner rule, 2026-12-12)
+   ---------------------------------------------------------------------
+   The Server's ``worked_hours`` is the union of activity and meetings
+   (``ClientDashboardCalculator.Calculate``), which is why the meeting card used
+   to announce that the meetings sat inside Worked. A meeting is time in a
+   meeting, not time worked: leaving it inside the Worked card made Worked +
+   Meetings count the same minutes twice, and made the Summary disagree with the
+   Official tab, whose ``activeMinutes`` never contains a meeting session.
+
+   ``unclassified_meeting_hours`` is the meeting time the Server itself left out
+   of worked (a meeting outside the tracked window or inside overtime), so what
+   comes off here is exactly the part that sits inside the total — and never
+   more than the card shows.
+   --------------------------------------------------------------------- */
+/* "5h 05m" -> 18300. The Server's formatted string is whole minutes, so the
+   arithmetic below never drifts by the rounding in ``*_hours`` (5.08 h is
+   4h 19m once it is turned back into seconds). */
+function durToSec(text) {
+  const clean = String(text === null || text === undefined ? '' : text).replace(/,/g, '');
+  const m = clean.match(/(\d+)\s*h\s*(\d+)\s*m/);
+  if (m) return Number(m[1]) * 3600 + Number(m[2]) * 60;
+  const mins = clean.match(/(\d+)\s*min/);
+  return mins ? Number(mins[1]) * 60 : 0;
+}
+
+function workedNetOfMeetings() {
+  const workedSec = durToSec(CURRENT_DATA.worked_formatted)
+    || Math.round((Number(CURRENT_DATA.worked_hours) || 0) * 3600);
+  const meetingSec = durToSec(CURRENT_DATA.meeting_formatted)
+    || Math.round((Number(CURRENT_DATA.meeting_hours) || 0) * 3600);
+  const outsideSec = durToSec(CURRENT_DATA.unclassified_meeting_formatted)
+    || Math.round((Number(CURRENT_DATA.unclassified_meeting_hours) || 0) * 3600);
+  const excluded = Math.max(0, Math.min(meetingSec - outsideSec, workedSec));
+  return { workedSec: workedSec, excluded: excluded, net: Math.max(0, workedSec - excluded) };
+}
+
 function updateWorkedKpiSub() {
   const sub = document.getElementById('kpi-sub-worked');
   const bar = document.getElementById('kpi-worked-progress');
+  const val = document.getElementById('kpi-val-worked');
+  const chip = document.getElementById('date-display-hours');
+  const net = workedNetOfMeetings();
   const targetH = Number(CURRENT_DATA.target_hours || 0);
-  const pct = CURRENT_DATA.progress_pct;
+  const targetSec = targetH * 3600;
+
+  if (val) val.textContent = fmtDur(hmString(net.net));
+  if (chip) chip.textContent = fmtDur(hmString(net.net));
+
+  let pct = 0;
   if (sub) {
-    if (targetH > 0 && pct !== undefined && pct !== null) {
+    if (targetSec > 0) {
+      pct = Math.max(0, Math.min(100, Math.round((net.net / targetSec) * 1000) / 10));
       sub.textContent = t('kpi.target', {
         target: targetH,
         pct: pct,
-        remaining: fmtDur(CURRENT_DATA.remaining_formatted || '0h 00m')
+        remaining: fmtDur(hmString(Math.max(0, targetSec - net.net)))
       });
     } else {
-      sub.textContent = t('kpi.worked.sub');
+      sub.textContent = net.excluded > 0 ? t('kpi.worked.sub.net') : t('kpi.worked.sub');
     }
   }
-  if (bar) {
-    const width = (targetH > 0 && pct !== undefined && pct !== null)
-      ? Math.max(0, Math.min(100, Number(pct) || 0))
-      : 0;
-    bar.style.width = width + '%';
-  }
+  if (bar) bar.style.width = pct + '%';
 }
 
 /* ---------------------------------------------------------------------
@@ -2949,6 +2992,10 @@ function applySegmentKpis() {
         })
       : t('kpi.break.sub');
   }
+
+  // Worked Time is written last: it is the card the meeting figure comes off
+  // (see ``workedNetOfMeetings``), so it must see the day's meeting total.
+  updateWorkedKpiSub();
 }
 
 function renderSelectedDay() {
@@ -3124,6 +3171,20 @@ function updateServerStatusBanner(rootData) {
 /* =====================================================================
    12. Period comparison
    ===================================================================== */
+/* A period's Worked tile follows the same rule as the day card: meetings are
+   not worked time. The period payload carries no ``unclassified`` figure, so
+   the meeting total is taken as it is, clamped to the worked total. */
+function netWorkedText(period) {
+  // `*_sec` when the Server sends it (exact), else the formatted string it
+  // always sends — a missing seconds field must not print 0h 00m.
+  const workedSec = Math.round(Number(period && period.worked_sec) || 0)
+    || durToSec(period && period.worked_formatted);
+  const meetingSec = Math.round(Number(period && period.meeting_sec) || 0)
+    || durToSec(period && period.meeting_formatted);
+  const excluded = Math.max(0, Math.min(meetingSec, workedSec));
+  return fmtDur(hmString(Math.max(0, workedSec - excluded)));
+}
+
 function formatDelta(value) {
   if (value === null || value === undefined) {
     return '<span class="delta-flat">—</span>';
@@ -3165,7 +3226,7 @@ function renderComparison() {
   }
 
   const rows = [
-    [t('metric.worked'), cur.worked_formatted, prev.worked_formatted, delta.worked_pct],
+    [t('metric.worked'), netWorkedText(cur), netWorkedText(prev), delta.worked_pct],
     [t('metric.overtime'), cur.overtime_formatted, prev.overtime_formatted, delta.overtime_pct],
     [t('metric.meeting'), cur.meeting_formatted, prev.meeting_formatted, delta.meeting_pct],
     [t('metric.break'), cur.break_formatted, prev.break_formatted, delta.break_pct]

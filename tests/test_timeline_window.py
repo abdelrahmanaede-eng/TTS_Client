@@ -379,6 +379,26 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertNotIn('id="track-meetings"', template)
         self.assertNotIn("track-meetings-title", template)
 
+    def test_worked_time_is_net_of_meetings(self) -> None:
+        """Owner rule (2026-12-12): a meeting is not worked time.
+
+        The Server's ``worked_hours`` is the union of activity and meetings, so
+        printing it as-is counted the same minutes twice (Worked + Meetings) and
+        disagreed with the Official tab, whose active minutes never hold a
+        meeting session.
+        """
+        template = self._html()
+        self.assertIn("function workedNetOfMeetings", template)
+        self.assertIn("function durToSec", template)
+        # The card is written from the net figure, last, after the day's meeting
+        # total is known — otherwise the subtraction runs on a stale meeting.
+        self.assertIn("updateWorkedKpiSub();\n}", template)
+        self.assertIn("unclassified_meeting_formatted", template)
+        # The meeting card no longer claims to be inside Worked.
+        self.assertNotIn("Meetings (in Worked)", template)
+        self.assertNotIn("اجتماعات (ضمن العمل)", template)
+        self.assertIn('"kpi.worked.sub.net"', template)
+
     def test_trend_strip_follows_the_language_direction(self) -> None:
         template = self._html()
         # No hard-coded direction on the strip: it is pinned per language.

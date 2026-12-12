@@ -3960,3 +3960,64 @@ emitted for a blocked session; an existing card is closed on the switch.
 same fix §83 applied to `test_tracker.py` — the two failures seen while running
 this change were a real Google Meet tab, not the code.
 Full suite: 1210 passed, 4 subtests passed.
+
+## 85. Worked Time is net of meetings (2026-12-12)
+
+### Report
+
+The owner read the Summary cards and stopped at the second one: *"المفروض
+اجتماعات (ضمن العمل) يبقى متشال من وقت العمل"* — meetings marked "in Worked"
+must be taken out of Worked Time. The card said `0h 20m` worked next to
+`0h 00m` meetings, but the label promised the two overlapped, and on a day with
+a meeting the two cards added the same minutes twice.
+
+### Decision
+
+- `dashboard_template.py` subtracts the meeting time that sits inside the
+  Server's worked total: `workedNetOfMeetings()` reads `worked_formatted`,
+  `meeting_formatted` and `unclassified_meeting_formatted`, and takes off
+  `meeting − unclassified`, clamped to the worked total. `unclassified` is the
+  meeting time the Server itself already left out of worked (a meeting outside
+  the tracked window or inside overtime), so nothing is subtracted twice and
+  nothing that was never inside is taken off.
+- The subtraction runs in `updateWorkedKpiSub()`, which now owns the whole
+  card (value, sub-line, progress bar, the chip beside the date) and is called
+  **last** from `applySegmentKpis()` — after the day's meeting total is known.
+  Before, the card was written from `worked_formatted` and never revisited when
+  the Official tab's richer segments arrived.
+- Durations are parsed from the Server's `*_formatted` strings rather than
+  `*_hours`: `5.08 h` turns back into 4h 19m, and a card that drifts a minute
+  against the comparison tile underneath it is the same complaint again.
+- The meeting card stops claiming to be inside Worked: "Meetings" /
+  "اجتماعات", sub-line "not counted as Worked Time" / "مستبعدة من وقت العمل".
+  `metric.meeting` follows, and `kpi.worked.sub.net` names the rule when the day
+  has no target to compare against.
+- The period comparison's Worked tile uses the same rule
+  (`netWorkedText()`), so the week tile and the day card cannot disagree. Its
+  payload carries no `unclassified` figure, so the meeting total is clamped to
+  the worked total instead.
+- Break / Idle, Overtime and the Official tab are untouched: overtime was
+  already removed from worked by the Server, and the Official tab's
+  `activeMinutes` never contained a meeting session — this change is what makes
+  the two tabs agree.
+
+### Consequences
+
+- A 5h 05m day with a 45m meeting now reads Worked `4h 20m` + Meetings `0h 45m`,
+  and the two add up to the Server's total instead of double counting it.
+- The target line, the progress bar and "Remaining" all follow the net figure,
+  so a meeting no longer counts towards the 8h target twice.
+- The number on the card is no longer the Server's `worked_hours` verbatim. The
+  Official tab, the admin dashboard and the payroll reports still use the
+  Server's own totals; if the rule should hold there too, it belongs in
+  `ClientDashboardCalculator`, not here.
+- A day whose only recorded time is a meeting now shows `0h 00m` worked and the
+  meeting minutes beside it.
+
+### Tests
+
+`test_timeline_window.py::TestSegmentDrivenKpis::test_worked_time_is_net_of_meetings`:
+the netting helper and the string parser exist, the card is written last from
+`applySegmentKpis`, `unclassified` is read, and neither language still says the
+meetings are inside Worked.
+Full suite: 1211 passed, 4 subtests passed.
