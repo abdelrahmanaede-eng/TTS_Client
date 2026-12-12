@@ -95,6 +95,13 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_missing_clockin_title": "Missing Clock-in",
         "notif_remote_active": "You are now working Remote on project: {project}.",
         "notif_remote_active_title": "Remote Work Active",
+        # A remote session on a day with no scheduled shift is booked by the
+        # Server as remote overtime, never as an ordinary clock-in. The Desktop
+        # says what the Server will book, and never promises a clock-in prompt.
+        "notif_remote_overtime_active": "You are working Remote Overtime on project: {project}. There is no scheduled shift today, so the Server books this time as overtime.",
+        "notif_remote_overtime_active_title": "Remote Overtime Active",
+        "notif_remote_overtime_clockout": "Your Remote Overtime on {project} was saved and uploaded. There is no scheduled shift today, so the Server books this time as overtime — a normal clock-in does not apply.",
+        "notif_remote_overtime_clockout_title": "Remote Overtime Saved",
         "notif_tracker_off": "Your remote session on {project} is open, but the desktop tracker is switched off on this project, so nothing is being recorded. Ask the project admin to enable it in the ERP.",
         "notif_tracker_off_title": "Desktop tracker disabled on this project",
         "notif_connection_lost": "Connection to TTS Server lost. Activity is saved locally and will sync when reconnected.",
@@ -405,6 +412,10 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_missing_clockin_title": "تنبيه عدم تسجيل الحضور",
         "notif_remote_active": "أنت الآن تعمل Remote على مشروع: {project}.",
         "notif_remote_active_title": "العمل عن بُعد نشط",
+        "notif_remote_overtime_active": "أنت تعمل Remote Overtime على مشروع: {project}. مفيش شيفت مجدول النهاردة، فالسيرفر هيحسب الوقت ده وقت إضافي (overtime).",
+        "notif_remote_overtime_active_title": "الوقت الإضافي عن بُعد نشط",
+        "notif_remote_overtime_clockout": "اتحفظ واترفع الـ Remote Overtime بتاعك على {project}. مفيش شيفت مجدول النهاردة، فالسيرفر هيحسب الوقت ده وقت إضافي (overtime) — والـ Clock-in العادي مش بيطبيق هنا.",
+        "notif_remote_overtime_clockout_title": "اتحفظ الوقت الإضافي عن بُعد",
         "notif_tracker_off": "جلسة العمل عن بُعد على {project} مفتوحة، لكن تسجيل الديسكتوب متوقف على المشروع ده، فمفيش حاجة بتتسجل. اطلب من مدير المشروع يفعّله من الـ ERP.",
         "notif_tracker_off_title": "تسجيل الديسكتوب متوقف على المشروع",
         "notif_connection_lost": "انقطع الاتصال بخادم TTS. يتم حفظ النشاط محلياً وسيتم مزامنته عند عودة الاتصال.",
@@ -843,6 +854,19 @@ TRANSLATIONS["en"].update({
     "banner_retry_network_error": "Could not reach the server. Please try again.",
     "banner_remote_active_title": "You are now working Remote",
     "banner_remote_active_project": "Project: {project}",
+    # A remote session on a no-shift day is overtime by the Server's rules;
+    # never call it an ordinary Remote clock-in and never offer Clock-in here.
+    "banner_remote_overtime_title": "You are working Remote Overtime",
+    "banner_remote_overtime_project": "Overtime project: {project}",
+    "banner_remote_overtime_message": (
+        "No shift is scheduled today, so the Server books this time as remote "
+        "overtime. A normal clock-in does not apply on a day off."
+    ),
+    "banner_remote_overtime_closed_title": "Your Remote Overtime was saved",
+    "banner_remote_overtime_closed_message": (
+        "No shift is scheduled today, so your work on {project} was booked as "
+        "remote overtime and saved. A normal clock-in does not apply on a day off."
+    ),
     "banner_remote_started_at": "Started at: {time}",
     "banner_duration": "Duration: {duration}",
     "banner_today": "Today: {duration}",
@@ -890,6 +914,17 @@ TRANSLATIONS["ar"].update({
     "banner_retry_network_error": "تعذر الاتصال بالسيرفر. حاول تاني.",
     "banner_remote_active_title": "أنت الآن تعمل Remote",
     "banner_remote_active_project": "المشروع: {project}",
+    "banner_remote_overtime_title": "أنت تعمل Remote Overtime",
+    "banner_remote_overtime_project": "مشروع الوقت الإضافي: {project}",
+    "banner_remote_overtime_message": (
+        "مفيش شيفت مجدول النهاردة، فالسيرفر هيحسب الوقت ده وقت إضافي (remote "
+        "overtime). الـ Clock-in العادي مش بيطبيق في يوم عطلة."
+    ),
+    "banner_remote_overtime_closed_title": "اتحفظ الـ Remote Overtime بتاعك",
+    "banner_remote_overtime_closed_message": (
+        "مفيش شيفت مجدول النهاردة، فشغلك على {project} اتحسب وقت إضافي (remote "
+        "overtime) واتحفظ. الـ Clock-in العادي مش بيطبيق في يوم عطلة."
+    ),
     "banner_remote_started_at": "بدأت من: {time}",
     "banner_duration": "المدة: {duration}",
     "banner_today": "اليوم: {duration}",

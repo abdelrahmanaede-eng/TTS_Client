@@ -52,6 +52,7 @@ from time_tracker.core.remote_capture import RemoteSegmentCollector
 from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
+    is_scheduled_day_off,
     resolve_shift_window,
 )
 from time_tracker.core.remote_upload import RemoteUploader
@@ -170,6 +171,20 @@ ICON_COLOR_MAP = {
 #: (FR-08 / FR-17.5). Compared leniently so ``autoClockOut``, ``auto_clock_out``
 #: and ``auto-clock-out`` are all understood.
 _AUTO_CLOCKOUT_REASONS = frozenset({"autoclockout", "missedclockout"})
+
+
+def _clean_project_name(value: Any) -> str | None:
+    """Only a real, non-empty string may be shown as a project name.
+
+    A non-string object (a mock in a preview, or any Server oddity that slips
+    past parsing) must never reach a Tk label through ``str()`` — that renders
+    ``<MagicMock ...>`` or another repr in front of the employee. In that case
+    the caller falls back to the project cache, or omits the line entirely.
+    """
+    if not isinstance(value, str):
+        return None
+    cleaned = value.strip()
+    return cleaned or None
 
 
 def _is_auto_clockout(close_reason: str | None) -> bool:
@@ -448,6 +463,12 @@ class TrayApp:
         self._employee_name_user_id: str | None = None
         self._clockout_notifications_seen: set[str] = set()
         self._notified_remote_active_ids: set[str] = set()
+        #: Remote sessions announced as *remote overtime* (a session opened on
+        #: a day the Server says has no shift). The Server books such time as
+        #: overtime, never as an ordinary clock-in, so the toast and the banner
+        #: must not speak the normal "working Remote / clock in again" wording.
+        self._notified_remote_overtime_ids: set[str] = set()
+        self._remote_overtime_banner_attendance_id: str | None = None
         #: Remote sessions already reported as "the project's desktop tracker is
         #: off", so the employee hears it once per session instead of every poll.
         self._notified_tracker_off_ids: set[str] = set()
@@ -1333,16 +1354,34 @@ class TrayApp:
                     )
             else:
                 att_id = str(session.attendance_id)
+                day_off = self._scheduled_day_off()
                 with self._server_state_lock:
                     already_notified = att_id in self._notified_remote_active_ids
                     if not already_notified:
                         self._notified_remote_active_ids.add(att_id)
+                        if day_off:
+                            self._notified_remote_overtime_ids.add(att_id)
                 if not already_notified:
-                    project_label = session.project_name or t("menu_project_none", self.config.language)
-                    self._on_notification(
-                        t("notif_remote_active", self.config.language, project=project_label),
-                        t("notif_remote_active_title", self.config.language),
-                    )
+                    project_label = self._hub_session_project_name(session)
+                    if day_off:
+                        # No shift today: the Server books this session as
+                        # remote overtime. Saying "working Remote" and later
+                        # asking for a clock-in would both be wrong (D3/FR-12).
+                        message, title = self._remote_overtime_notification(project_label)
+                        self._on_notification(message, title)
+                        dispatch_to_ui(
+                            lambda: self._show_remote_overtime_banner(
+                                self.config.language,
+                                project_label,
+                                att_id,
+                                getattr(session, "check_in_utc", None),
+                            )
+                        )
+                    else:
+                        self._on_notification(
+                            t("notif_remote_active", self.config.language, project=project_label),
+                            t("notif_remote_active_title", self.config.language),
+                        )
             self._evaluate_capture_eligibility()
             return
 
@@ -1659,7 +1698,12 @@ class TrayApp:
                 logger.exception("Could not show Missing Clock-in Banner: %s", exc)
 
     def _show_remote_active_banner(
-        self, lang: str, project_name: str | None, attendance_id: str | None
+        self,
+        lang: str,
+        project_name: str | None,
+        attendance_id: str | None,
+        *,
+        overtime: bool = False,
     ) -> None:
         """Switch the banner to success mode (or create it). UI thread only."""
         with self._mc_banner_lock:
@@ -1679,7 +1723,11 @@ class TrayApp:
                     # A banner created in warning mode had no Hide callback.
                     self._mc_banner.set_on_hide(self._handle_mc_hide)
                     self._mc_banner.switch_to_remote_active(
-                        project_name, started_at, lang, day_total_provider=day_total_provider
+                        project_name,
+                        started_at,
+                        lang,
+                        day_total_provider=day_total_provider,
+                        overtime=overtime,
                     )
                     return
                 root = get_ui_root()
@@ -1692,11 +1740,70 @@ class TrayApp:
                     on_hide=self._handle_mc_hide,
                 )
                 banner.switch_to_remote_active(
-                    project_name, started_at, lang, day_total_provider=day_total_provider
+                    project_name,
+                    started_at,
+                    lang,
+                    day_total_provider=day_total_provider,
+                    overtime=overtime,
                 )
                 self._mc_banner = banner
             except Exception as exc:
                 logger.exception("Could not show Remote Active Banner: %s", exc)
+
+    def _show_remote_overtime_banner(
+        self,
+        lang: str,
+        project_name: str | None,
+        attendance_id: str,
+        started_at_utc: str | None = None,
+    ) -> None:
+        """Show the live overtime banner on a day with no scheduled shift.
+
+        The missing-clock-in state machine stays IDLE/SHIFT_ENDED on such a day
+        (no window to be "inside" of), so its REMOTE_ACTIVE path never paints a
+        banner. Without this call the employee would see a toast that vanishes
+        and no persistent proof that the time is being counted as overtime.
+        """
+        self._remote_overtime_banner_attendance_id = attendance_id
+        self._show_remote_active_banner(
+            lang, project_name, attendance_id, overtime=True
+        )
+        # Keep the banner's own start time from the session when the state
+        # machine did not record it (no REMOTE_ACTIVE transition on a day off).
+        if started_at_utc:
+            with self._mc_banner_lock:
+                info = self._mc_state_machine.remote_active_info
+                if info is None or info.attendance_id != attendance_id:
+                    self._mc_state_machine.set_remote_active(
+                        attendance_id, project_name, started_at_utc
+                    )
+
+    def _show_remote_overtime_closed_banner(
+        self, lang: str, project_name: str | None
+    ) -> None:
+        """Leave the overtime result on screen until the employee returns.
+
+        A toast is gone before they come back from a ten-minute absence; a
+        persistent, read-only banner is how the "on return" surface is met
+        without asking for an ordinary clock-in that does not apply.
+        """
+        with self._mc_banner_lock:
+            try:
+                root = get_ui_root()
+                if root is None:
+                    return
+                banner = self._mc_banner
+                if banner is None:
+                    banner = MissingClockinBanner(
+                        root,
+                        lang=lang,
+                        project_name=project_name,
+                        on_hide=self._handle_mc_hide,
+                    )
+                    self._mc_banner = banner
+                banner.switch_to_remote_overtime_closed(project_name, lang)
+            except Exception as exc:
+                logger.exception("Could not show Remote Overtime result banner: %s", exc)
 
     def _close_mc_banner(self) -> None:
         """Close the banner. Runs on the UI thread."""
@@ -1949,10 +2056,13 @@ class TrayApp:
         rendered as "Project: None". ``projectId`` is always present, and the
         projects cache already maps it to a name.
         """
-        name = str(getattr(session, "project_name", None) or "").strip()
+        name = _clean_project_name(getattr(session, "project_name", None))
         if name:
             return name
-        project_id = str(getattr(session, "project_id", None) or "").strip()
+        project_id = getattr(session, "project_id", None)
+        if not isinstance(project_id, (str, int)) or isinstance(project_id, bool):
+            return None
+        project_id = str(project_id).strip()
         if not project_id:
             return None
         try:
@@ -1962,8 +2072,42 @@ class TrayApp:
                 "Could not resolve project %s from the cache.", project_id, exc_info=True
             )
             return None
-        cached = str((row or {}).get("name") or "").strip()
+        cached = _clean_project_name((row or {}).get("name"))
         return cached or None
+
+    def _scheduled_day_off(self) -> bool:
+        """True when the Server has confirmed today has no scheduled shift.
+
+        A remote session on such a day is booked as remote overtime, not as an
+        ordinary clock-in (D3 / FR-12). Both the open-session and the clock-out
+        wording depend on this, so the answer is read from the same authoritative
+        values the eligibility poll uses — never from local weekday guesses.
+        """
+        with self._server_state_lock:
+            snapshot = getattr(self, "_server_snapshot", None)
+            plans = getattr(self, "_remote_plans", ()) or ()
+        if snapshot is None:
+            return False
+        return is_scheduled_day_off(snapshot.shift, plans, datetime.now(timezone.utc))
+
+    def _remote_overtime_notification(
+        self,
+        project_name: str | None,
+        *,
+        closed: bool = False,
+    ) -> tuple[str, str]:
+        """Wording for a no-shift remote session (open or just closed)."""
+        lang = self.config.language
+        project_label = str(project_name or "").strip() or t("menu_project_none", lang)
+        if closed:
+            return (
+                t("notif_remote_overtime_clockout", lang, project=project_label),
+                t("notif_remote_overtime_clockout_title", lang),
+            )
+        return (
+            t("notif_remote_overtime_active", lang, project=project_label),
+            t("notif_remote_overtime_active_title", lang),
+        )
 
     def _refresh_capture_authority(self) -> bool:
         api_client = self.api_client
@@ -2734,6 +2878,16 @@ class TrayApp:
         """Flush -> clock out -> upload -> refresh. Same order as overtime."""
         lang = self.config.language
         api_client = self.api_client
+        # Read the day-off answer while the open session and the plans are
+        # still authoritative. After the clock-out the session is gone from
+        # the hub, so this is the last reliable moment to know that the time
+        # just worked is booked by the Server as remote overtime.
+        overtime_close = self._scheduled_day_off()
+        with self._server_state_lock:
+            _ot_snapshot = self._server_snapshot
+        overtime_project = self._hub_session_project_name(
+            getattr(_ot_snapshot, "session", None)
+        )
         try:
             if api_client is None:
                 return
@@ -2800,10 +2954,19 @@ class TrayApp:
             logger.info(
                 "AwayClockOut: attendance %s closed after %ss away.", attendance_id, away_seconds
             )
-            self._on_notification(
-                t("notif_auto_clockout_away", lang, minutes=max(1, away_seconds // 60)),
-                t("notif_auto_clockout_title", lang),
-            )
+            if overtime_close:
+                message, title = self._remote_overtime_notification(
+                    overtime_project, closed=True
+                )
+                self._on_notification(message, title)
+                dispatch_to_ui(
+                    lambda: self._show_remote_overtime_closed_banner(lang, overtime_project)
+                )
+            else:
+                self._on_notification(
+                    t("notif_auto_clockout_away", lang, minutes=max(1, away_seconds // 60)),
+                    t("notif_auto_clockout_title", lang),
+                )
 
             try:
                 if self._remote_uploader is not None:

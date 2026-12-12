@@ -92,6 +92,12 @@ class TestTrackerActiveCheck(unittest.TestCase):
             is_locked_fn=self.env.is_workstation_locked,
             time_fn=self.env.get_time,
             now_dt_fn=self.env.get_dt,
+            # A real Google Meet tab on the developer's desktop must not
+            # suppress these prompts: meeting detection suppresses the popup,
+            # so the fixture needs a deterministic foreground window.
+            get_active_app_fn=lambda: "python.exe",
+            get_foreground_hwnd_fn=lambda: None,
+            get_window_title_fn=lambda _hwnd: "",
         )
         self.tracker.set_server_eligible(True)
         # A presence check requires an authoritative clock-in, not just Server

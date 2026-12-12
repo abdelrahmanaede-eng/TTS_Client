@@ -3848,3 +3848,61 @@ that change what the Desktop may say about its own clock-outs:
 field when no source is passed, and an unknown value going out with its warning.
 `test_away_clockout` (2 updated): both quit paths assert the source. Full suite:
 1195 passed.
+
+## 83. A no-shift session is overtime on every surface (2026-12-12)
+
+### Report
+
+The employee was away for ten minutes and came back to a closed remote session
+with no message and no way to clock in again. The log showed the Desktop's own
+away guard closed attendance 162 after 601 s; the Server then reported the close
+as `employeeClockOut` / `manual`. The missing-clock-in prompt never appeared
+because there was no shift window on that Saturday.
+
+The first proposed fix — restore the ordinary clock-in prompt — was wrong. D3
+and FR-12 say activity on a non-work day is booked by the Server as **remote
+overtime**, never as an ordinary clock-in. The employee must be told they are
+working overtime **on that project**, from the first session, at clock-out, in
+the summary, and on return to the machine. A preview then showed the project
+line as `<MagicMock ...>`, proving a non-string name could reach a Tk label.
+
+### Decision
+
+- `is_scheduled_day_off()` classifies a day as off only from authoritative
+  evidence: `Hello.shift.is_day_off`, or a loaded remote plan whose status is
+  off / weekend / dayoff / holiday / day_off. An empty plan cache, an
+  unavailable Server, a bad timezone or an unreadable clock stays **unknown**,
+  never "overtime".
+- An open session on a confirmed day off uses the overtime toast and a
+  persistent green overtime banner. The words "working Remote" and any
+  instruction to clock in are replaced by "You are working Remote Overtime" and
+  "no shift is scheduled today, so the Server books this time as overtime".
+- The automatic close sends an overtime-saved notification and leaves a
+  read-only result banner on screen until the employee returns and clicks Hide.
+  It has no Retry / Opt-out buttons: there is no ordinary clock-in to ask for.
+- Project names are resolved through `_clean_project_name()`. Only a real,
+  non-empty string is accepted; a non-string is discarded, the project cache is
+  tried via `projectId`, and if neither yields a name the line is omitted.
+  Neither `<MagicMock ...>` nor `Project: None` may ever be rendered.
+- The summary already shows the Server's overtime fields, so no report change
+  was needed. `TestTrackerActiveCheck` now injects a neutral foreground window;
+  a real Google Meet tab on the test machine can no longer suppress its popups.
+
+### Consequences
+
+- A Saturday / day-off session is consistently described as overtime on the
+  toast, the live banner, the clock-out message and the return banner, in both
+  languages, with no hint of an ordinary clock-in.
+- EN and AR banners were rendered with `ai model`: both show
+  `Overtime project: ai model` / `مشروع الوقت الإضافي: ai model`, with no Python
+  repr, no clipped text and no overlapping buttons.
+- A nameless session simply omits the project line instead of showing a repr.
+
+### Tests
+
+`test_remote_overtime.py` (new, 11): day-off classification (including the
+unknown case), start / clock-out wording, both banner modes, cached fallback,
+and rejection of a non-string project name.
+`test_tracker.py`: the presence-check fixture now injects a neutral foreground
+window so a real meeting on the test machine cannot suppress the prompt.
+Full suite: 1206 passed, 4 subtests passed.

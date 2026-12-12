@@ -228,6 +228,46 @@ def shift_window(shift: object | None) -> tuple[datetime | None, datetime | None
     return start, end
 
 
+def is_scheduled_day_off(
+    shift: object | None,
+    plans: Iterable[object] | None,
+    now_utc: datetime,
+) -> bool:
+    """True when the Server has told us today has **no scheduled shift**.
+
+    This is the day-off case in which the Server books a remote session as
+    remote overtime rather than an ordinary clock-in (D3, FR-12). It is
+    deliberately stricter than "no shift window": an empty plan cache, an
+    unreadable time zone or an unavailable Server are all *unknown*, not a
+    confirmed day off, and must not be reported as overtime.
+
+    Only two authoritative answers count:
+
+    * ``Hello.shift.is_day_off`` — the Server's employee-wide answer;
+    * a loaded plan whose weekly grid marks today as not a working day, or a
+      plan with usable clock times whose shift window for today is empty.
+    """
+    if bool(getattr(shift, "is_day_off", False)):
+        return True
+    plan = select_remote_plan(plans, now_utc)
+    if plan is None:
+        return False
+    # A weekly grid is the strongest per-project answer. A day explicitly
+    # marked off (or a status of weekend/off) is a day off even when the plan
+    # still carries clock times.
+    status = plan_today_status(plan, now_utc)
+    if status in {"off", "weekend", "dayoff", "day_off", "holiday"}:
+        return True
+    start, end = plan_shift_window(plan, now_utc)
+    # No window from a *loaded, usable* plan is a day off. Distinguish it from
+    # a plan whose clock times or time zone could not be read at all.
+    zone = _zone(getattr(plan, "time_zone_id", None))
+    clock_in = _parse_clock(getattr(plan, "clock_in", None))
+    if zone is None or clock_in is None:
+        return False
+    return start is None or end is None
+
+
 def evaluate_capture_eligibility(
     now_utc: datetime,
     *,

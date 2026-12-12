@@ -336,6 +336,7 @@ class MissingClockinBanner:
         lang: str,
         *,
         day_total_provider: Callable[[], int] | None = None,
+        overtime: bool = False,
     ) -> None:
         if self._window is None:
             return
@@ -361,11 +362,25 @@ class MissingClockinBanner:
         ).pack(side=side)
         tk.Label(
             header,
-            text=t("banner_remote_active_title", lang),
+            text=t(
+                "banner_remote_overtime_title" if overtime else "banner_remote_active_title",
+                lang,
+            ),
             font=("Segoe UI", 13, "bold"),
             bg=BANNER_SUCCESS_BG,
             fg=BANNER_SUCCESS_FG,
         ).pack(side=side, padx=(8, 0))
+
+        if overtime:
+            tk.Label(
+                inner,
+                text=t("banner_remote_overtime_message", lang),
+                font=("Segoe UI", 10),
+                bg=BANNER_SUCCESS_BG,
+                fg=BANNER_SUCCESS_FG,
+                wraplength=BANNER_WIDTH - 40,
+                justify=align,
+            ).pack(fill="x", pady=(6, 2))
 
         started_at: datetime | None = None
         if started_at_utc:
@@ -382,7 +397,11 @@ class MissingClockinBanner:
         if project_label:
             tk.Label(
                 inner,
-                text=t("banner_remote_active_project", lang, project=project_label),
+                text=t(
+                    "banner_remote_overtime_project" if overtime else "banner_remote_active_project",
+                    lang,
+                    project=project_label,
+                ),
                 font=("Segoe UI", 10, "bold"),
                 bg=BANNER_SUCCESS_BG,
                 fg=BANNER_SUCCESS_FG,
@@ -423,6 +442,70 @@ class MissingClockinBanner:
             except Exception:
                 self._day_base_seconds = 0
         self._tick_duration(inner, lang)
+        ttk.Button(
+            inner,
+            text=t("banner_btn_hide", lang),
+            command=self._handle_hide,
+        ).pack(pady=(10, 0))
+        self._position_window()
+
+    def switch_to_remote_overtime_closed(
+        self,
+        project_name: str | None,
+        lang: str,
+    ) -> None:
+        """Show the overtime result after the session was clocked out.
+
+        No Retry / Opt-out buttons: on a day with no shift there is no ordinary
+        clock-in to ask for, so the only action is Hide. This banner stays on
+        top until the employee returns and dismisses it, which is how the
+        result is seen on return to the machine.
+        """
+        if self._window is None:
+            return
+        for child in list(self._window.winfo_children()):
+            child.destroy()
+        self._live_timer_id = None
+        self._start_utc = None
+        self._lang = lang
+        self._window.configure(bg=BANNER_SUCCESS_BG)
+        frame = tk.Frame(self._window, bg=BANNER_SUCCESS_BORDER, bd=2)
+        frame.pack(fill="both", expand=True)
+        inner = tk.Frame(frame, bg=BANNER_SUCCESS_BG, padx=16, pady=12)
+        inner.pack(fill="both", expand=True)
+        align = "right" if lang == "ar" else "left"
+        side = "right" if lang == "ar" else "left"
+
+        header = tk.Frame(inner, bg=BANNER_SUCCESS_BG)
+        header.pack(fill="x")
+        tk.Label(header, text="✅", font=("Segoe UI Emoji", 18), bg=BANNER_SUCCESS_BG).pack(side=side)
+        tk.Label(
+            header,
+            text=t("banner_remote_overtime_closed_title", lang),
+            font=("Segoe UI", 13, "bold"),
+            bg=BANNER_SUCCESS_BG,
+            fg=BANNER_SUCCESS_FG,
+        ).pack(side=side, padx=(8, 0))
+        project_label = str(project_name or "").strip()
+        if project_label:
+            tk.Label(
+                inner,
+                text=t("banner_remote_overtime_project", lang, project=project_label),
+                font=("Segoe UI", 10, "bold"),
+                bg=BANNER_SUCCESS_BG,
+                fg=BANNER_SUCCESS_FG,
+                justify=align,
+            ).pack(fill="x", pady=(6, 2))
+        tk.Label(
+            inner,
+            text=t("banner_remote_overtime_closed_message", lang, project=project_label),
+            font=("Segoe UI", 10),
+            bg=BANNER_SUCCESS_BG,
+            fg=BANNER_SUCCESS_FG,
+            wraplength=BANNER_WIDTH - 40,
+            justify=align,
+        ).pack(fill="x", pady=(6, 2))
+        self._status_label = None
         ttk.Button(
             inner,
             text=t("banner_btn_hide", lang),
