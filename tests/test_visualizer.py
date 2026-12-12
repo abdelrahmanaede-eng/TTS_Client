@@ -544,13 +544,24 @@ class TestTimelineBlockStyling(unittest.TestCase):
         self.assertEqual(len(blocks), 1)
         self.assertEqual(blocks[0]["type"], "xyz")
 
-    def test_inactive_blocks_are_excluded_from_app_blocks(self):
+    def test_idle_and_break_blocks_are_dropped_entirely(self):
+        """Idle/break are not part of the product any more.
+
+        This build records and uploads active work only, so an idle or break
+        Segment must not reach either track: the time it covered is drawn as a
+        hatched "No activity" gap instead of a colour the product no longer
+        reports.
+        """
         from time_tracker.reporting.visualizer import _build_blocks_from_timeline
 
         status, apps = _build_blocks_from_timeline(
-            (self._segment("inactive", application="LockScreen"),), None
+            (
+                self._segment("inactive", application="LockScreen"),
+                self._segment("break", application="chrome.exe"),
+            ),
+            None,
         )
-        self.assertEqual(status[0]["type"], "inactive")
+        self.assertEqual(status, [])
         self.assertEqual(apps, [])
 
     def test_context_label_travels_with_the_block(self):
@@ -580,14 +591,14 @@ class TestTimelineBlockStyling(unittest.TestCase):
         """Guard: a future type must not render invisible or unlabelled."""
         from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
 
-        emitted = ("work", "inactive", "meeting", "overtime", "break", "unknown")
+        emitted = ("work", "meeting", "overtime", "unknown")
         for segment_type in emitted:
             self.assertIn(
                 f".block-{segment_type} ",
                 DASHBOARD_TEMPLATE,
                 f"missing CSS rule for block-{segment_type}",
             )
-        for segment_type in ("work", "inactive", "meeting", "overtime", "break"):
+        for segment_type in ("work", "meeting", "overtime"):
             self.assertIn(
                 f"{segment_type}: 'tip.",
                 DASHBOARD_TEMPLATE,

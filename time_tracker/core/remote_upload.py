@@ -76,7 +76,7 @@ RATE_LIMIT_CALLS_PER_FLUSH = 3
 
 #: Server contract cap for POST client-sessions (`MaxClientSessionsPerBatch`).
 CLIENT_SESSION_BATCH_LIMIT = 200
-#: How many closed breaks the enqueue scan may queue per cycle (history
+#: How many closed sessions the enqueue scan may queue per cycle (history
 #: backfill is drained a batch at a time by the normal upload cycle).
 CLIENT_SESSION_SCAN_LIMIT = 500
 
@@ -585,12 +585,15 @@ class RemoteUploader:
             logger.warning("Could not record an event upload failure: %s", exc)
 
     # ------------------------------------------------------------------
-    # Client sessions (INT-002): closed breaks -> POST client-sessions
+    # Client sessions (INT-002): closed meetings/overtime -> POST client-sessions
     # ------------------------------------------------------------------
     def send_client_sessions(self, *, force: bool = False) -> int:
-        """Upload closed break sessions; information-only for the Server.
+        """Upload closed meeting and overtime sessions; information-only.
 
-        The enqueue scan first queues every closed break the Server has not
+        Breaks are not reported: the product tracks active work only, so a
+        break/pause session stays local (``Database._LOCAL_ONLY_CLIENT_SESSION_TYPES``).
+
+        The enqueue scan first queues every closed session the Server has not
         accepted yet (new sessions, plus terminal rows whose stored payload no
         longer matches an edited session). The drain then sends the stored
         payload bytes — a retry after a timeout sends identical data, which the
@@ -602,9 +605,9 @@ class RemoteUploader:
         try:
             queued = self.db.sync_client_session_outbox(limit=CLIENT_SESSION_SCAN_LIMIT)
             if queued:
-                logger.info("Queued %d closed break session(s) for the client-sessions upload.", queued)
+                logger.info("Queued %d closed client session(s) for the client-sessions upload.", queued)
         except Exception as exc:  # pragma: no cover - defensive
-            logger.warning("Could not queue closed breaks for upload: %s", exc)
+            logger.warning("Could not queue closed sessions for upload: %s", exc)
             self._last_client_sessions_failed = True
             return 0
 

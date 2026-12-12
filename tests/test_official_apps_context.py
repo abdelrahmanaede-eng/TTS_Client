@@ -81,3 +81,13 @@ def test_generated_page_ships_the_tab_context_to_the_official_card() -> None:
     html = generate_dashboard_html(payload, theme="light")
     assert "contextSlicesByApp(CURRENT_DATA.app_usage)" in html
     assert '"context": "Bussma"' in html
+
+
+def test_official_projects_empty_note_mentions_pending_overtime() -> None:
+    assert '"official.projectsPendingNamed"' in DASHBOARD_TEMPLATE
+    assert '"official.projectsPending"' in DASHBOARD_TEMPLATE
+    assert "function pendingOfficialProjectsNote(json, sameDay)" in DASHBOARD_TEMPLATE
+    assert DASHBOARD_TEMPLATE.index("OFFICIAL_OVERTIME_REQUESTS =") < DASHBOARD_TEMPLATE.index(
+        "renderOfficial(json);"
+    )
+

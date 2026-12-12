@@ -4077,3 +4077,146 @@ Verified in a real browser: 20 min day-off session → Worked `0h 00m`, Overtime
 `0h 20m` with the pending line; a mixed meeting/overtime session moves 0; an
 approved 1 h overtime day stays `6h 00m` / `1h 00m`.
 Full suite: 1212 passed, 4 subtests passed.
+
+## 87. Break / Idle is gone from the product (2026-12-12)
+
+### Report
+
+The owner, working remotely, closed the loop on the fourth Summary card:
+*"استراحة وخمول أو الـ idle break دلوقتي ملهاش لازمة، لأن أنا شغال على
+الريموت فالـ active بس اللي بيتسجل ويتبعت للسيرفر — عايز أشيل الجزء بتاع
+الـ idle, break"*. The card was a permanent `0h 00m` on every remote day, and
+the moment it did print a number it was printing minutes the Desktop never
+reported: a remote session sends **active** Segments only.
+
+### Decision
+
+Removed, not hidden — one rule, applied to every surface that showed it:
+
+- **Summary** — the `Break / Idle` KPI card is deleted (markup, `__TT_BREAK__`,
+  `kpi.break*`, the `.kpi-break` rules). `applySegmentKpis()` keeps only the
+  Meetings figure (`segmentMeetingSeconds()`), which is what `§85`/`§86` already
+  depend on. The Period Comparison loses its Break tile (`metric.break`).
+- **Timeline** — `renderTimeline()` drops every block whose type folds to
+  `inactive`/`break` (`HIDDEN_BLOCK_TYPES` + `isHiddenBlock()`), *before* the
+  span and the gap fill are measured, so the time those blocks covered is drawn
+  as the hatched `No activity` gap the track already had. The legend loses Break
+  and Idle; the log filters lose "Breaks" and "Inactive", and
+  `renderSessions()` drops such rows from the Server's `activity_log`.
+  `visualizer._build_blocks_from_timeline()` also skips those Segments
+  (`_UNPAINTED_SEGMENT_TYPES`), so an older Server cannot paint them back.
+- **Hourly chart** — no `segment-break` slice and no break line in the tooltip.
+- **Official tab** — the Idle card, the idle slice of the shift bar, the
+  `Active | Idle` trend (bars, tooltip, legend) and the `Breaks` half of the
+  composition note are gone. The Active sub-line used to read "…% of tracked
+  time", which only meant something while idle was the other half: it now reads
+  "…% of the shift" (`official.ofShift`).
+- **Upload** — `Database._UPLOADED_CLIENT_SESSION_TYPES` no longer contains
+  `break`: a closed break/pause session stays on this PC. The scan also
+  **deletes** any break row an older build already queued
+  (`_LOCAL_ONLY_CLIENT_SESSION_TYPES`), so a pending break cannot leak out on
+  the next cycle. Meetings and overtime still upload (INT-019).
+- **i18n** — the dead `menu_breaks`, `action_start_break/end_break` and
+  `notif_break_started/ended` keys are dropped in both languages.
+
+### What deliberately stayed
+
+- **Pause** is untouched. It is a local privacy control (stop capturing), and it
+  is what writes a `break` session locally; only its upload was removed.
+- **Idle detection** is untouched. The Windows idle timer still drives the
+  presence prompt and the away guard — without it the Desktop cannot tell a
+  lunch break from a closed laptop. Idle is *measured*, never reported.
+- **`departure: "break"`** on the away guard's and the quit's clock-out is a
+  *reason code* (it is what stops the Server demanding an early-leave reason
+  from someone who is not at the desk), not break time. It stays, and the Server
+  message says so explicitly.
+- `break_sec` stays in the local `daily_summary` and in `calculator`, so a local
+  day still knows how much of it was pause — nothing reads it for display.
+
+### Consequences
+
+- The Summary shows three cards (Worked / Overtime / Meetings) and the Official
+  tab three (Active / Shift / Overtime). No surface prints a break or idle
+  figure, and no surface can print one if the Server still sends it.
+- The Server's own `break_formatted`, `idleMinutes` and `breakMinutes` are now
+  read by nobody. `SERVER_TEAM_MESSAGE_REMOVE_BREAK_IDLE.md` asks the Server team
+  to stop computing them; until they do, the client simply ignores them.
+- A day whose time was entirely idle now reads as a day with gaps rather than a
+  day with a `Break / Idle` total — which is the truth: nothing was recorded.
+
+### Tests
+
+`test_visualizer.py`: `test_idle_and_break_blocks_are_dropped_entirely`
+(replaces `test_inactive_blocks_are_excluded_from_app_blocks`) and the emitted-
+type guard trimmed to work/meeting/overtime.
+`test_timeline_window.py::TestSegmentDrivenKpis`: `test_break_and_idle_are_gone_from_every_surface`
+pins every removed key and the two JS guards.
+`test_database.py`: the Outbox suite now drives `meeting` sessions, plus
+`test_a_closed_break_is_never_queued` and
+`test_a_break_queued_by_an_older_build_is_dropped`.
+`test_remote_upload.py`: `_closed_meeting()` replaces `_closed_break()`, and
+`test_a_break_is_never_uploaded` asserts no row and no wire call, open or closed.
+Verified in a real browser (AR + EN, three themes): 3 Summary cards, timeline
+legend `عمل / اجتماع / إضافي / لا نشاط` with the idle stretch hatched, Official
+tab with no Idle card and a single-colour trend.
+Full suite: 1219 passed, 4 subtests passed.
+
+## 87. The dashboard names what is waiting for approval (2026-12-12)
+
+### Report
+
+*"في ال dashboard الحاجات اللي لسة في انتظار الاعتماد حط البيانات بتاعتها واكتب
+جنبها في انتظار الاعتماد، لأن أنا حاليا مش عارف إيه اللي لسة مستني الاعتماد منه
+وإيه اللي تم الموافقة عليه."* A day whose time waits on an overtime decision reads
+0h 00m on every surface and the page never says why, so the employee cannot tell
+"nothing was recorded" from "recorded, not approved yet".
+
+### Decision
+
+- `GET /api/Attendance/overtime-requests/me?from=&to=` (a week back from the
+  shown day) is read beside the three Official calls and travels in the same
+  payload as `overtime_requests`. `_fetch_my_overtime_requests` swallows every
+  error: the tab is the day's figures first, and this extra read must never be
+  the reason it fails to open.
+- `TrackerApiClient.list_my_overtime_requests` returns the rows the Server sent
+  and drops anything unreadable, so a contract change degrades the card instead
+  of breaking it. A wrapped reply (`items`/`data`/`results`) is unwrapped.
+- The Approvals card (Summary, under the KPI cards) prints one row per request:
+  category, project, work date, when it was filed, and a badge —
+  **في انتظار الاعتماد** / **تمت الموافقة** / **مرفوض**. A pending request is
+  listed whatever day is open (it is still holding time back); a decision is
+  listed on its own day only.
+- Remote sessions the project lead has not reviewed (`remoteApproval: pending`,
+  D56) are listed the same way, with their tracked minutes — those are the other
+  reason a session counts 0.
+- A request filed the evening before its work date prints the filing date too,
+  so it cannot read as if it were filed on the day.
+
+### Consequences
+
+- The card is the only place the dashboard says "this time exists, it is waiting
+  on a decision" — and it stays out of the way (hidden) on a day with nothing
+  pending and nothing decided.
+- Nothing here changes a figure: it is the explanation layer for the 0h 00m that
+  §86 and the Server's approval gate produce.
+- **The 24-hour auto-approval the owner expected is not a rule for overtime
+  requests.** The Server's 24-hour windows are `AttendanceCorrectionAutoApproval`
+  (corrections), the meeting-log confirmation window and day finality; a pending
+  `OvertimeDayOff` request waits for a human. The card therefore shows the filing
+  time, never a countdown that would promise an approval that never comes.
+
+### Tests
+
+`test_tts_api.py` (+2): the read hits
+`/api/Attendance/overtime-requests/me?from=&to=`, drops a non-object row, and
+unwraps a wrapped reply.
+`test_timeline_window.py::TestSegmentDrivenKpis::test_the_day_says_what_is_awaiting_approval`:
+the card, the renderer, the status keys, the day scoping and the remote-review
+rows are all present.
+Verified in a real browser (Arabic): two pending day-off requests read
+"وقت إضافي في يوم راحة · ai model · السبت، 12 ديسمبر 2026 · اتقدّم 5:03 م ·
+في انتظار الاعتماد", the approved one of the same day reads "تمت الموافقة", and
+decisions from other days stay off the card.
+Full suite: 1222 passed, 4 subtests passed — the tree also holds another
+session's uncommitted break/idle removal, which is why this entry is committed
+on its own.

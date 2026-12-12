@@ -936,6 +936,42 @@ class TrackerApiClient:
         )
         return parse_tracker_timeline(payload)
 
+    def list_my_overtime_requests(
+        self, from_date: date, to_date: date
+    ) -> list[dict[str, Any]]:
+        """The signed-in employee's own overtime requests in a date range.
+
+        Read-only and display-only: the dashboard shows each request with its
+        status so a day that counts 0 minutes can say *why* ("awaiting
+        approval"). The Server answers a bare array; a build that wraps it in
+        ``items``/``data`` is unwrapped so a contract change cannot empty the
+        card. Anything unreadable is dropped, never raised: this call must
+        never be the reason the dashboard fails to open.
+        """
+        if not isinstance(from_date, date) or isinstance(from_date, datetime):
+            raise TypeError("from_date must be a date.")
+        if not isinstance(to_date, date) or isinstance(to_date, datetime):
+            raise TypeError("to_date must be a date.")
+        payload = self._authorized_request(
+            "GET",
+            (
+                "/api/Attendance/overtime-requests/me"
+                f"?from={from_date.isoformat()}&to={to_date.isoformat()}"
+            ),
+            timeout=TRACKER_DASHBOARD_TIMEOUT_SECONDS,
+        )
+        if isinstance(payload, dict):
+            for key in ("items", "data", "results"):
+                if isinstance(payload.get(key), list):
+                    payload = payload[key]
+                    break
+            else:
+                return []
+        if not isinstance(payload, list):
+            return []
+        return [row for row in payload if isinstance(row, dict)]
+
+
     def get_tracker_employee_dashboard(
         self,
         from_date: date,

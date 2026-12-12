@@ -90,6 +90,13 @@ _APP_COLOURS = [
     "#06b6d4", "#84cc16", "#f59e0b", "#ef4444", "#10b981",
 ]
 
+#: Segment types the dashboard no longer paints. The product records and uploads
+#: active work only, so a break or idle Segment is time the Server has nothing
+#: for: drawing it would claim the Desktop reported something it never sends.
+#: The time stays visible as the hatched "No activity" gap the track already
+#: draws for uncovered minutes.
+_UNPAINTED_SEGMENT_TYPES = frozenset({"inactive", "break"})
+
 
 def _timeline_window_from_segments(
     segments: tuple[TimelineSegment, ...],
@@ -204,8 +211,9 @@ def _build_blocks_from_timeline(
     the JS ``renderTimeline()`` function already knows how to render:
 
     ``status_blocks``  — one entry per segment, type drives CSS class
-        ``block-work | block-inactive | block-meeting | block-overtime | block-break``
-        (plus ``block-unknown`` as a last-resort fallback styled like work)
+        ``block-work | block-meeting | block-overtime`` (plus ``block-unknown``
+        as a last-resort fallback styled like work). Idle and break Segments are
+        skipped: see :data:`_UNPAINTED_SEGMENT_TYPES`.
 
     ``app_blocks``     — one entry per segment that carries an application
         name, coloured by application so the same app always gets the same
@@ -244,6 +252,13 @@ def _build_blocks_from_timeline(
     app_colour_index: dict[str, str] = {}
 
     for seg in sorted(segments, key=lambda s: s.started_ts):
+        # Idle and break are not part of the product any more: this build
+        # records and uploads active work only. Their Segments are dropped here
+        # (not just hidden in CSS) so they cannot colour the status track or the
+        # app stream; the time they covered is drawn as a hatched gap instead,
+        # which is what "nothing was recorded then" actually means.
+        if seg.segment_type in _UNPAINTED_SEGMENT_TYPES:
+            continue
         start_pct = _pct(seg.started_ts)
         end_pct = _pct(seg.ended_ts)
         width_pct = max(0.2, end_pct - start_pct)   # min 0.2 % so the block is visible
@@ -693,9 +708,28 @@ def generate_dashboard_html(
     html = html.replace("__TT_WORKED__", _txt("worked_formatted", "0h 00m"))
     html = html.replace("__TT_OVERTIME__", _txt("overtime_formatted", "0h 00m"))
     html = html.replace("__TT_MEETING__", _txt("meeting_formatted", "0h 00m"))
-    html = html.replace("__TT_BREAK__", _txt("break_formatted", "0h 00m"))
     html = html.replace("__TT_DATA_JSON__", data_json)
     return html
+
+
+def _fetch_my_overtime_requests(api_client: Any, target_date: date) -> list[dict[str, Any]]:
+    """The employee's own overtime requests around the shown day, best effort.
+
+    The dashboard needs them for one reason: a day whose time the Server counts
+    as 0 (an unapproved overtime session) has to be able to say *why*, and the
+    request behind it is the only thing that knows. A week back covers a request
+    still waiting from an earlier day; anything older is not this day's problem.
+
+    Never raises: the Official tab is the day's figures first, and a failed
+    extra read must not take the whole tab down with it.
+    """
+    try:
+        return api_client.list_my_overtime_requests(
+            target_date - timedelta(days=7), target_date
+        )
+    except Exception as exc:  # noqa: BLE001 - display data, never fatal
+        logger.debug("Overtime requests unavailable for the dashboard: %s", exc)
+        return []
 
 
 def _fetch_official_sources(
@@ -872,6 +906,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     "app_blocks": _app_blocks,
                     "timeline_window": _win,
                     "trend": trend,
+                    "overtime_requests": _fetch_my_overtime_requests(api_client, target_d),
                 }
                 self._send_official(official)
             except Exception as exc:

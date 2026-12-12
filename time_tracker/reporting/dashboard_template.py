@@ -557,7 +557,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .segment-work { background: var(--work); }
   .segment-meeting { background: var(--meeting); }
   .segment-ot { background: var(--overtime); }
-  .segment-break { background: var(--break); }
   .hour-label { font-size: 9.5px; color: var(--text-faint); height: 11px; }
 
   /* ---------------- Tables ---------------- */
@@ -612,9 +611,24 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   }
   .badge-work { background: rgba(78, 154, 115, 0.14); color: var(--work); }
   .badge-meeting { background: rgba(216, 90, 48, 0.13); color: var(--meeting); }
-  .badge-break { background: rgba(186, 117, 23, 0.14); color: var(--break); }
   .badge-overtime { background: rgba(55, 138, 221, 0.14); color: var(--overtime); }
-  .badge-inactive { background: var(--track); color: var(--text-faint); }
+
+  /* Approvals: what the day is still waiting for, and what the Server decided */
+  .badge-pending { background: rgba(186, 117, 23, 0.15); color: var(--break); }
+  .badge-approved { background: rgba(78, 154, 115, 0.14); color: var(--work); }
+  .badge-rejected { background: rgba(163, 45, 45, 0.12); color: var(--danger); }
+  .pending-row {
+    display: flex; align-items: center; gap: 12px;
+    padding: 9px 2px;
+    border-bottom: 1px solid var(--border-soft);
+  }
+  .pending-row:last-child { border-bottom: 0; }
+  .pending-main { flex: 1; min-width: 0; }
+  .pending-name {
+    display: block; font-size: 13px; font-weight: 500; color: var(--text);
+    overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  }
+  .pending-meta { display: block; font-size: 11.5px; color: var(--text-dim); margin-top: 2px; }
 
   .empty-note {
     padding: 22px 10px;
@@ -686,23 +700,19 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   }
   .timeline-block:hover { filter: brightness(1.06); }
   /* One class per *meaning*. The Server spells the same meaning several ways
-     ("worked" / "active" / "remote" for work, "idle" for a gap, "pause" for a
-     break); the aliases below fold every spelling onto the one class, because a
-     class with no rule — "block-worked" — paints nothing at all: white text on a
-     white track, and the whole work day disappears while the meetings stay. */
+     ("worked" / "active" / "remote" for work); the aliases below fold every
+     spelling onto the one class, because a class with no rule — "block-worked" —
+     paints nothing at all: white text on a white track, and the whole work day
+     disappears while the meetings stay. Idle and break are no longer painted at
+     all: the track leaves that time as a hatched gap (see ``isHiddenBlock``). */
   .block-work { background: var(--work); }
   .block-meeting { background: var(--meeting); }
   .block-overtime { background: var(--overtime); }
-  .block-break { background: var(--break); }
-  .block-inactive { background: var(--idle); }
   .block-worked { background: var(--work); }
   .block-active { background: var(--work); }
   .block-remote { background: var(--work); }
   .block-meetings { background: var(--meeting); }
   .block-ot { background: var(--overtime); }
-  .block-pause { background: var(--break); }
-  .block-away { background: var(--break); }
-  .block-idle { background: var(--idle); }
   /* Time inside the span that no Server block covers: nothing was recorded,
      which is not the same as "worked". Hatched, so it cannot be mistaken for
      an activity or for a padded edge of the track. */
@@ -1000,11 +1010,15 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <div class="kpi-val" id="kpi-val-meeting">__TT_MEETING__</div>
       <div class="kpi-sub" id="kpi-sub-meeting" data-i18n="kpi.meeting.sub">Confirmed meetings, not counted as Worked Time</div>
     </div>
-    <div class="kpi-card kpi-break" role="group" aria-labelledby="kpi-title-break">
-      <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-break" data-i18n="kpi.break">Break / Idle</span></div>
-      <div class="kpi-val" id="kpi-val-break">__TT_BREAK__</div>
-      <div class="kpi-sub" id="kpi-sub-break" data-i18n="kpi.break.sub">Server-calculated breaks &amp; gaps</div>
+  </div>
+
+  <!-- Approvals: a day the Server counts as 0 has to be able to say why -->
+  <div class="card" id="pending-card" style="display:none;">
+    <div class="card-title">
+      <span data-i18n="card.pending">Approvals</span>
+      <span class="card-sub" id="pending-count"></span>
     </div>
+    <div id="pending-list"></div>
   </div>
 
   <!-- 14-Day History Volume Bar -->
@@ -1071,9 +1085,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
           <button class="log-filter-btn active" type="button" data-filter="all" data-i18n="filter.all">All</button>
           <button class="log-filter-btn" type="button" data-filter="work" data-i18n="filter.work">💻 Work</button>
           <button class="log-filter-btn" type="button" data-filter="meeting" data-i18n="filter.meeting">👥 Meetings</button>
-          <button class="log-filter-btn" type="button" data-filter="break" data-i18n="filter.break">☕ Breaks</button>
           <button class="log-filter-btn" type="button" data-filter="overtime" data-i18n="filter.overtime">⚡ Overtime</button>
-          <button class="log-filter-btn" type="button" data-filter="inactive" data-i18n="filter.inactive">💤 Inactive</button>
         </div>
       </div>
       <div class="table-wrap" id="log-body" style="display:none;">
@@ -1110,13 +1122,11 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
              hovering, and the hatched stretches are time with nothing recorded
              in it, not a gap in the drawing. -->
         <div class="timeline-track-title">
-          <span data-i18n="track.status">Activity Status (Worked / Meeting / Overtime / Break)</span>
+          <span data-i18n="track.status">Activity Status (Worked / Meeting / Overtime)</span>
           <span class="legend">
             <span><i style="background:var(--work)"></i><span data-i18n="legend.worked">Worked</span></span>
             <span><i style="background:var(--meeting)"></i><span data-i18n="legend.meeting">Meeting</span></span>
             <span><i style="background:var(--overtime)"></i><span data-i18n="legend.overtime">Overtime</span></span>
-            <span><i style="background:var(--break)"></i><span data-i18n="legend.break">Break</span></span>
-            <span><i style="background:var(--idle)"></i><span data-i18n="legend.idle">Idle</span></span>
             <span><i class="legend-gap"></i><span data-i18n="legend.gap">No activity</span></span>
           </span>
         </div>
@@ -1168,11 +1178,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
           <div class="kpi-val" id="official-active">-</div>
           <div class="kpi-sub" id="official-active-sub"></div>
         </div>
-        <div class="kpi-card kpi-idle" role="group" aria-labelledby="official-title-idle">
-          <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-idle" data-i18n="official.idle">Idle</span></div>
-          <div class="kpi-val" id="official-idle">-</div>
-          <div class="kpi-sub" id="official-idle-sub"></div>
-        </div>
         <div class="kpi-card kpi-shift" role="group" aria-labelledby="official-title-shift">
           <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-shift" data-i18n="official.shift">Shift</span></div>
           <div class="kpi-val" id="official-shift">-</div>
@@ -1202,7 +1207,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
         <div class="history-bars official-bars" id="official-trend"></div>
         <div class="legend" style="margin-top:10px;">
           <span><i style="background:var(--work)"></i><span data-i18n="official.legendActive">Active</span></span>
-          <span><i style="background:var(--idle)"></i><span data-i18n="official.legendIdle">Idle</span></span>
         </div>
       </div>
 
@@ -1261,12 +1265,22 @@ const I18N = {
     "kpi.overtime": "Overtime",
     "kpi.overtime.sub": "Approved by TTS Server",
     "kpi.overtime.sub.pending": "From the timeline, awaiting approval",
+    "card.pending": "Approvals",
+    "card.pending.sub": "{n} awaiting approval",
+    "pending.overtime": "Overtime",
+    "pending.cat.before": "Overtime before shift",
+    "pending.cat.after": "Overtime after shift",
+    "pending.cat.dayoff": "Overtime on a day off",
+    "pending.cat.holiday": "Overtime on a holiday",
+    "pending.remote": "Remote session review",
+    "pending.filed": "Filed {when}",
+    "pending.status.pending": "Awaiting approval",
+    "pending.status.approved": "Approved",
+    "pending.status.rejected": "Rejected",
+    "pending.status.cancelled": "Cancelled",
     "kpi.meeting": "Meetings",
     "kpi.meeting.sub": "Confirmed meetings, not counted as Worked Time",
     "kpi.meeting.sub.timeline": "From the TTS timeline segments, not counted as Worked Time",
-    "kpi.break": "Break / Idle",
-    "kpi.break.sub": "Server-calculated breaks & gaps",
-    "kpi.break.sub.timeline": "Idle {idle} · breaks {brk} (from the timeline)",
     "kpi.target": "Target: {target}h • {pct}% • Remaining: {remaining}",
     "trend.title": "14-Day Activity Trend",
     "trend.sub": "Authoritative TTS Server totals",
@@ -1274,8 +1288,6 @@ const I18N = {
     "legend.worked": "Worked",
     "legend.overtime": "Overtime",
     "legend.meeting": "Meeting",
-    "legend.break": "Break",
-    "legend.idle": "Idle",
     "legend.gap": "No activity",
     "card.comparison": "Period Comparison",
     "card.apps": "Top Applications",
@@ -1292,9 +1304,7 @@ const I18N = {
     "filter.all": "All",
     "filter.work": "💻 Work",
     "filter.meeting": "👥 Meetings",
-    "filter.break": "☕ Breaks",
     "filter.overtime": "⚡ Overtime",
-    "filter.inactive": "💤 Inactive",
     "th.type": "Type",
     "th.source": "Source / App",
     "th.start": "Start",
@@ -1304,9 +1314,7 @@ const I18N = {
     "th.category": "Category / Status",
     "badge.work": "Work",
     "badge.meeting": "Meeting",
-    "badge.break": "Break",
     "badge.overtime": "Overtime",
-    "badge.inactive": "Inactive",
     "th.metric": "Metric",
     "th.current": "Current",
     "th.previous": "Previous",
@@ -1314,13 +1322,12 @@ const I18N = {
     "metric.worked": "Worked",
     "metric.overtime": "Overtime",
     "metric.meeting": "Meetings",
-    "metric.break": "Break",
     "metric.topApp": "Top app",
     "cmp.range": "{start} → {end}",
     "timeline.title": "Interactive Activity Timeline",
     "timeline.range": "Interactive Activity Timeline — {start} to {end}",
     "timeline.hint": "Hover any segment to inspect it",
-    "track.status": "Activity Status (Worked / Meeting / Overtime / Break)",
+    "track.status": "Activity Status (Worked / Meeting / Overtime)",
     "track.apps": "Active Applications Stream",
     "official.title": "Official TTS Server Dashboard",
     "official.sub": "Server-authoritative figures",
@@ -1328,12 +1335,10 @@ const I18N = {
     "official.refresh": "Refresh from Server",
     "official.refreshing": "Refreshing…",
     "official.active": "Active",
-    "official.idle": "Idle",
     "official.shift": "Shift",
     "official.overtime": "Overtime",
     "official.days": "Official daily results",
     "official.finality": "Finality",
-    "official.row": "Active {active} | Idle {idle}",
     "official.lastRefresh": "Server-authoritative data • Last refresh: {when}",
     "official.finalizedAt": "Finalized at {when}",
     "official.finalized": "Finalized",
@@ -1344,20 +1349,21 @@ const I18N = {
     "official.noRows": "No official daily rows returned.",
     "official.composition": "Shift composition",
     "official.covered": "Covered {pct} of the shift",
-    "official.ofTracked": "{pct} of tracked time",
+    "official.ofShift": "{pct} of the shift",
     "official.overtimeSub": "Approved by the TTS Server",
     "official.uncovered": "Uncovered",
-    "official.meetingBreak": "Meetings {meeting} · Breaks {brk}",
+    "official.meetingNote": "Meetings {meeting}",
     "official.noComposition": "The Server returned no shift composition figures.",
     "official.trend": "Official daily activity",
-    "official.trendSub": "Active and idle per day, from the TTS Server",
+    "official.trendSub": "Active per day, from the TTS Server",
     "official.legendActive": "Active",
-    "official.legendIdle": "Idle",
     "official.noTrend": "The Server returned no daily series.",
     "official.apps": "Applications",
     "official.projects": "Projects",
     "official.appsEmpty": "No application breakdown for this day.",
     "official.projectsEmpty": "No project breakdown for this day.",
+    "official.projectsPendingNamed": "No approved project time for this day (pending approval: {projects}).",
+    "official.projectsPending": "No approved project time for this day (overtime pending approval).",
     "official.unknownItem": "Unnamed",
     "official.itemsCount": "{n} entries",
     "official.failed": "Official server dashboard unavailable: {msg}",
@@ -1396,8 +1402,6 @@ const I18N = {
     "tip.overtime": "Overtime",
     "tip.hour": "Hour",
     "tip.meeting": "Meeting",
-    "tip.break": "Break",
-    "tip.inactive": "Idle",
     "tip.gap": "No activity recorded",
     "empty.marker": "(no data)",
     "tip.duration": "Duration",
@@ -1441,12 +1445,22 @@ const I18N = {
     "kpi.overtime": "وقت إضافي",
     "kpi.overtime.sub": "معتمد من خادم TTS",
     "kpi.overtime.sub.pending": "من الجدول الزمني، لسه بانتظار الاعتماد",
+    "card.pending": "الاعتمادات",
+    "card.pending.sub": "{n} في انتظار الاعتماد",
+    "pending.overtime": "وقت إضافي",
+    "pending.cat.before": "وقت إضافي قبل الشيفت",
+    "pending.cat.after": "وقت إضافي بعد الشيفت",
+    "pending.cat.dayoff": "وقت إضافي في يوم راحة",
+    "pending.cat.holiday": "وقت إضافي في عطلة",
+    "pending.remote": "مراجعة جلسة عن بُعد",
+    "pending.filed": "اتقدّم {when}",
+    "pending.status.pending": "في انتظار الاعتماد",
+    "pending.status.approved": "تمت الموافقة",
+    "pending.status.rejected": "مرفوض",
+    "pending.status.cancelled": "ملغي",
     "kpi.meeting": "اجتماعات",
     "kpi.meeting.sub": "اجتماعات مؤكدة، مستبعدة من وقت العمل",
     "kpi.meeting.sub.timeline": "من فترات الجدول الزمني لخادم TTS، مستبعدة من وقت العمل",
-    "kpi.break": "استراحة / خمول",
-    "kpi.break.sub": "الاستراحات والفجوات حسب الخادم",
-    "kpi.break.sub.timeline": "خمول {idle} · استراحات {brk} (من الجدول الزمني)",
     "kpi.target": "المستهدف: {target} س • {pct}% • المتبقي: {remaining}",
     "trend.title": "نشاط آخر 14 يومًا",
     "trend.sub": "إجماليات معتمدة من خادم TTS",
@@ -1454,8 +1468,6 @@ const I18N = {
     "legend.worked": "عمل",
     "legend.overtime": "إضافي",
     "legend.meeting": "اجتماع",
-    "legend.break": "استراحة",
-    "legend.idle": "خمول",
     "legend.gap": "لا نشاط",
     "card.comparison": "مقارنة الفترات",
     "card.apps": "أكثر التطبيقات استخدامًا",
@@ -1472,9 +1484,7 @@ const I18N = {
     "filter.all": "الكل",
     "filter.work": "💻 عمل",
     "filter.meeting": "👥 اجتماعات",
-    "filter.break": "☕ استراحات",
     "filter.overtime": "⚡ إضافي",
-    "filter.inactive": "💤 خمول",
     "th.type": "النوع",
     "th.source": "المصدر / التطبيق",
     "th.start": "البداية",
@@ -1484,9 +1494,7 @@ const I18N = {
     "th.category": "الحالة",
     "badge.work": "عمل",
     "badge.meeting": "اجتماع",
-    "badge.break": "استراحة",
     "badge.overtime": "إضافي",
-    "badge.inactive": "خمول",
     "th.metric": "المؤشر",
     "th.current": "الحالي",
     "th.previous": "السابق",
@@ -1494,13 +1502,12 @@ const I18N = {
     "metric.worked": "وقت العمل",
     "metric.overtime": "وقت إضافي",
     "metric.meeting": "اجتماعات",
-    "metric.break": "استراحة",
     "metric.topApp": "أكثر تطبيق",
     "cmp.range": "من {start} إلى {end}",
     "timeline.title": "الجدول الزمني للأنشطة",
     "timeline.range": "الجدول الزمني — من {start} إلى {end}",
     "timeline.hint": "مرّر المؤشر على أي جزء لعرض تفاصيله",
-    "track.status": "حالة النشاط (عمل / اجتماع / إضافي / استراحة)",
+    "track.status": "حالة النشاط (عمل / اجتماع / إضافي)",
     "track.apps": "سلسلة التطبيقات النشطة",
     "official.title": "لوحة خادم TTS الرسمية",
     "official.sub": "أرقام معتمدة من الخادم",
@@ -1508,12 +1515,10 @@ const I18N = {
     "official.refresh": "تحديث من الخادم",
     "official.refreshing": "جارٍ التحديث…",
     "official.active": "نشط",
-    "official.idle": "خمول",
     "official.shift": "الوردية",
     "official.overtime": "إضافي",
     "official.days": "النتائج اليومية الرسمية",
     "official.finality": "الاعتماد النهائي",
-    "official.row": "نشط {active} | خمول {idle}",
     "official.lastRefresh": "بيانات معتمدة من الخادم • آخر تحديث: {when}",
     "official.finalizedAt": "تم الاعتماد في {when}",
     "official.finalized": "معتمد نهائيًا",
@@ -1524,20 +1529,21 @@ const I18N = {
     "official.noRows": "لا توجد نتائج يومية من الخادم.",
     "official.composition": "تكوين الوردية",
     "official.covered": "مغطى {pct} من الوردية",
-    "official.ofTracked": "{pct} من الوقت المتتبع",
+    "official.ofShift": "{pct} من الوردية",
     "official.overtimeSub": "معتمد من خادم TTS",
     "official.uncovered": "غير مغطى",
-    "official.meetingBreak": "اجتماعات {meeting} · استراحات {brk}",
+    "official.meetingNote": "اجتماعات {meeting}",
     "official.noComposition": "الخادم لم يرسل أرقام تكوين الوردية.",
     "official.trend": "النشاط اليومي الرسمي",
-    "official.trendSub": "النشط والخمول لكل يوم من خادم TTS",
+    "official.trendSub": "النشط لكل يوم من خادم TTS",
     "official.legendActive": "نشط",
-    "official.legendIdle": "خمول",
     "official.noTrend": "الخادم لم يرسل سلسلة يومية.",
     "official.apps": "التطبيقات",
     "official.projects": "المشاريع",
     "official.appsEmpty": "لا يوجد تفصيل تطبيقات لهذا اليوم.",
     "official.projectsEmpty": "لا يوجد تفصيل مشاريع لهذا اليوم.",
+    "official.projectsPendingNamed": "لا يوجد وقت مشروع معتمد لهذا اليوم (في انتظار الاعتماد: {projects}).",
+    "official.projectsPending": "لا يوجد وقت مشروع معتمد لهذا اليوم (يوجد وقت إضافي في انتظار الاعتماد).",
     "official.unknownItem": "بدون اسم",
     "official.itemsCount": "{n} عنصر",
     "official.failed": "لوحة الخادم الرسمية غير متاحة: {msg}",
@@ -1576,8 +1582,6 @@ const I18N = {
     "tip.overtime": "إضافي",
     "tip.hour": "الساعة",
     "tip.meeting": "اجتماع",
-    "tip.break": "استراحة",
-    "tip.inactive": "خمول",
     "tip.gap": "لا نشاط مسجّل",
     "empty.marker": "(لا بيانات)",
     "tip.duration": "المدة",
@@ -1771,6 +1775,10 @@ let currentLogFilter = 'all';
 let OFFICIAL_LAST = null;
 let OFFICIAL_DATE = null;
 let OFFICIAL_ERROR = null;
+// The employee's own overtime requests (a week back), from /api/official. They
+// are what lets the Approvals card say a day's 0 minutes are waiting on a
+// decision instead of looking like nothing was recorded.
+let OFFICIAL_OVERTIME_REQUESTS = null;
 // Monotonic request id: a slow response for an older date must never overwrite
 // the figures of the date the user is looking at now.
 let OFFICIAL_FETCH_SEQ = 0;
@@ -1790,8 +1798,6 @@ function getEmptyDay(dateStr) {
     overtime_formatted: '0h 00m',
     meeting_hours: 0.0,
     meeting_formatted: '0h 00m',
-    break_hours: 0.0,
-    break_formatted: '0h 00m',
     first_activity: '—',
     last_activity: '—',
     total_events: 0,
@@ -1800,7 +1806,7 @@ function getEmptyDay(dateStr) {
     hourly: Array.from({ length: 24 }, (_, i) => ({
       hour: i,
       label: fmtClockHour(i),
-      worked_min: 0, meeting_min: 0, overtime_min: 0, break_min: 0, total_active_min: 0
+      worked_min: 0, meeting_min: 0, overtime_min: 0, total_active_min: 0
     })),
     status_blocks: [],
     app_blocks: [],
@@ -2318,8 +2324,7 @@ function renderHourly() {
     const worked = Number(h.worked_min) || 0;
     const meeting = Number(h.meeting_min) || 0;
     const ot = Number(h.overtime_min) || 0;
-    const brk = Number(h.break_min) || 0;
-    const totalMin = Math.min(60, worked + ot + meeting + brk);
+    const totalMin = Math.min(60, worked + ot + meeting);
     const heightPct = Math.round((totalMin / 60) * 100);
     // The Server labels its own hours ("09:00"); the axis reads the hour from
     // the number so it matches the ruler and the cards ("9 ص").
@@ -2332,7 +2337,7 @@ function renderHourly() {
     col.innerHTML =
       '<div class="hour-stack" style="height:' + Math.max(2, heightPct) + '%">' +
         seg('segment-work', worked) + seg('segment-meeting', meeting) +
-        seg('segment-ot', ot) + seg('segment-break', brk) +
+        seg('segment-ot', ot) +
       '</div>' +
       '<div class="hour-label">' + (h.hour % 3 === 0 ? esc(hourLabel) : '') + '</div>';
 
@@ -2341,8 +2346,7 @@ function renderHourly() {
         '<strong>' + esc(t('tip.hour')) + ' ' + esc(hourLabel) + '</strong><br>' +
         esc(t('tip.worked')) + ': ' + worked + ' ' + esc(t('unit.min')) + '<br>' +
         esc(t('tip.meeting')) + ': ' + meeting + ' ' + esc(t('unit.min')) + '<br>' +
-        esc(t('tip.overtime')) + ': ' + ot + ' ' + esc(t('unit.min')) + '<br>' +
-        esc(t('tip.break')) + ': ' + brk + ' ' + esc(t('unit.min'))
+        esc(t('tip.overtime')) + ': ' + ot + ' ' + esc(t('unit.min'))
       );
     });
     col.addEventListener('mouseleave', hideTooltip);
@@ -2455,14 +2459,25 @@ function fitBlockLabel(el, candidates) {
   return '';
 }
 
+/* Break and idle rows are not part of this build's product any more: it records
+   and uploads active work only. The log drops them so the table says the same
+   thing as the cards above it and the track beside it. */
+const HIDDEN_LOG_CATEGORIES = {
+  break: true, pause: true, away: true, idle: true, inactive: true
+};
+function isHiddenLogRow(row) {
+  const cat = String((row && (row.category || row.type)) || '').trim().toLowerCase();
+  return HIDDEN_LOG_CATEGORIES[cat] === true;
+}
+
 function renderSessions() {
   const tbody = document.getElementById('sessions-tbody');
   if (!tbody) return;
   tbody.innerHTML = '';
 
-  const fullList = (CURRENT_DATA.activity_log && CURRENT_DATA.activity_log.length > 0)
+  const fullList = ((CURRENT_DATA.activity_log && CURRENT_DATA.activity_log.length > 0)
     ? CURRENT_DATA.activity_log
-    : (CURRENT_DATA.sessions || []);
+    : (CURRENT_DATA.sessions || [])).filter(row => !isHiddenLogRow(row));
 
   let filtered = fullList;
   if (currentLogFilter !== 'all') {
@@ -2514,11 +2529,10 @@ function renderSessions() {
 /* =====================================================================
    9. Timeline
    ===================================================================== */
-// Server block labels are English ("Work", "Break"); translate by type.
+// Server block labels are English ("Work", "Meeting"); translate by type.
 // Keys match the normalised types emitted by tts_api._SEGMENT_TYPE_MAP.
 const BLOCK_LABEL_KEYS = {
   work: 'tip.worked', meeting: 'tip.meeting', overtime: 'tip.overtime',
-  break: 'tip.break', inactive: 'tip.inactive', idle: 'tip.inactive',
   worked: 'tip.worked'
 };
 
@@ -2535,11 +2549,21 @@ const BLOCK_TYPE_ALIASES = {
   idle: 'inactive', inactive: 'inactive',
   unknown: 'unknown'
 };
+/* Idle and break are not drawn at all any more. This build records and uploads
+   only active work, so a break or idle stretch is time the Server has nothing
+   for — the track leaves it as a hatched gap ("No activity") instead of
+   painting a colour the product no longer reports. Dropping the type here (and
+   not in the payload) also means an older Server that still sends the blocks
+   cannot paint them back. */
+const HIDDEN_BLOCK_TYPES = { break: true, inactive: true };
 function blockTypeOf(b) {
   const raw = String((b && (b.type || b.kind || b.status)) || '').trim().toLowerCase();
   // Anything this build does not know becomes "unknown", which has a rule of
   // its own. Returning the raw type painted "block-xyz" — no rule, no colour.
   return BLOCK_TYPE_ALIASES[raw] || 'unknown';
+}
+function isHiddenBlock(b) {
+  return HIDDEN_BLOCK_TYPES[blockTypeOf(b)] === true;
 }
 function blockLabel(b) {
   const key = BLOCK_LABEL_KEYS[blockTypeOf(b)];
@@ -2596,7 +2620,10 @@ function renderTimeline() {
   const ruler = document.getElementById('ruler-container');
   const win = CURRENT_DATA.timeline_window || {};
   const title = document.getElementById('timeline-title');
-  const blocks = CURRENT_DATA.status_blocks || [];
+  // Idle/break blocks are dropped before anything is measured: the span, the
+  // gap fill and both tracks must agree on what the day contains, otherwise the
+  // gaps would be computed around blocks nobody can see.
+  const blocks = (CURRENT_DATA.status_blocks || []).filter(b => !isHiddenBlock(b));
   const appBlocks = CURRENT_DATA.app_blocks || [];
   // One span for the ruler and both tracks, taken from the blocks themselves.
   const span = timelineSpan(win, blocks.concat(appBlocks));
@@ -2937,77 +2964,173 @@ function updateWorkedKpiSub() {
 }
 
 /* ---------------------------------------------------------------------
-   Meetings / Break-Idle: one source for the number and the picture
+   Meetings: one source for the number and the picture
    ---------------------------------------------------------------------
-   These two cards used to print the Server's *day totals*
-   (``meeting_formatted`` / ``break_formatted``) while the timeline below them
-   was drawn from the Server's *segments*. A day whose meetings only existed as
-   segments therefore read "Meetings 0h 00m" directly above a track full of
-   meeting blocks, and a day with visible idle gaps read "Break / Idle 0h 00m".
-   The cards now take their figure from the very segments the timeline draws,
-   so the number can never contradict the picture; the Server totals remain the
+   The Meetings card used to print the Server's *day total*
+   (``meeting_formatted``) while the timeline below it was drawn from the
+   Server's *segments*. A day whose meetings only existed as segments therefore
+   read "Meetings 0h 00m" directly above a track full of meeting blocks. The
+   card now takes its figure from the very segments the timeline draws, so the
+   number can never contradict the picture; the Server total remains the
    fallback for a day that carries no segments at all.
+
+   Break / Idle used to live beside it and is gone: this build records and
+   uploads active work only, so there is no break or idle figure to print.
    --------------------------------------------------------------------- */
-function segmentTotals() {
-  const totals = { work: 0, meeting: 0, idle: 0, break: 0 };
-  const blocks = CURRENT_DATA.status_blocks || [];
-  blocks.forEach(b => {
+function segmentMeetingSeconds() {
+  let meeting = 0;
+  (CURRENT_DATA.status_blocks || []).forEach(b => {
     const sec = Number(b && b.duration_sec)
       || (Number(b && b.end_ts) - Number(b && b.start_ts))
       || 0;
     if (sec <= 0) return;
     // Folded onto the meaning first: the Server calls it "worked", and an
     // unfolded type counted towards nothing at all.
-    const type = blockTypeOf(b);
-    if (type === 'meeting') totals.meeting += sec;
-    else if (type === 'inactive') totals.idle += sec;
-    else if (type === 'break') totals.break += sec;
-    else if (type === 'work') totals.work += sec;
+    if (blockTypeOf(b) === 'meeting') meeting += sec;
   });
-  // The minutes the track shows as hatched are time with nothing recorded in
-  // it. Leaving them out is what let the card read "Break / Idle 0h 00m"
-  // directly above a track full of empty stretches.
-  const span = timelineSpan(CURRENT_DATA.timeline_window || {}, blocks);
-  gapBlocks(blocks, span).forEach(g => { totals.idle += g.duration_sec; });
-  return totals;
+  return meeting;
 }
 
 function applySegmentKpis() {
-  const totals = segmentTotals();
+  const meetingFromSegmentsSec = segmentMeetingSeconds();
   const meetingVal = document.getElementById('kpi-val-meeting');
   const meetingSub = document.getElementById('kpi-sub-meeting');
-  const breakVal = document.getElementById('kpi-val-break');
-  const breakSub = document.getElementById('kpi-sub-break');
 
   // A day can carry segments without any meeting in them; the Server's own
   // total still wins then, so a meeting held outside the tracked window is not
   // dropped from the card just because the timeline has no block for it.
   const serverMeetingSec = Math.round((Number(CURRENT_DATA.meeting_hours) || 0) * 3600);
-  const serverBreakSec = Math.round((Number(CURRENT_DATA.break_hours) || 0) * 3600);
-  const meetingFromSegments = totals.meeting > 0;
-  const meetingSec = meetingFromSegments ? totals.meeting : serverMeetingSec;
-
-  const gapFromSegments = (totals.idle + totals.break) > 0;
-  const gapSec = gapFromSegments ? (totals.idle + totals.break) : serverBreakSec;
+  const meetingFromSegments = meetingFromSegmentsSec > 0;
+  const meetingSec = meetingFromSegments ? meetingFromSegmentsSec : serverMeetingSec;
 
   if (meetingVal) meetingVal.textContent = fmtDur(hmString(meetingSec));
   if (meetingSub) {
     meetingSub.textContent = meetingFromSegments ? t('kpi.meeting.sub.timeline') : t('kpi.meeting.sub');
   }
 
-  if (breakVal) breakVal.textContent = fmtDur(hmString(gapSec));
-  if (breakSub) {
-    breakSub.textContent = gapFromSegments
-      ? t('kpi.break.sub.timeline', {
-          idle: fmtDur(hmString(totals.idle)),
-          brk: fmtDur(hmString(totals.break))
-        })
-      : t('kpi.break.sub');
-  }
-
   // Worked Time is written last: it is the card the meeting figure comes off
   // (see ``workedNetOfMeetings``), so it must see the day's meeting total.
   updateWorkedKpiSub();
+}
+
+/* =====================================================================
+   Approvals: what the day is still waiting for, and what was decided
+   =====================================================================
+   The owner could not tell which day was pending and which was approved: a
+   day off whose sessions wait for an overtime decision reads 0h 00m
+   everywhere, with nothing on the page naming the request behind it. This
+   card prints each request with its own data and its status, and the remote
+   sessions the project lead has not reviewed yet (D56).
+   ===================================================================== */
+const OVERTIME_CATEGORY_KEYS = {
+  overtimebeforeshift: 'pending.cat.before',
+  overtimeaftershift: 'pending.cat.after',
+  overtimedayoff: 'pending.cat.dayoff',
+  overtimeholiday: 'pending.cat.holiday'
+};
+const APPROVAL_STATUS_KEYS = {
+  pending: 'pending.status.pending',
+  approved: 'pending.status.approved',
+  rejected: 'pending.status.rejected',
+  cancelled: 'pending.status.cancelled',
+  withdrawn: 'pending.status.cancelled'
+};
+
+function projectNameById(projectId) {
+  const id = Number(projectId);
+  if (!isFinite(id)) return '';
+  const official = (OFFICIAL_LAST && OFFICIAL_LAST.dashboard && OFFICIAL_LAST.dashboard.projects) || [];
+  const hit = official.find(p => Number(p.projectId) === id);
+  if (hit) return hit.projectName || '';
+  const local = (CURRENT_DATA && CURRENT_DATA.projects) || [];
+  const mine = local.find(p => Number(p.project_id) === id);
+  return mine ? (mine.name || '') : '';
+}
+
+function approvalBadge(status) {
+  const key = String(status || '').trim().toLowerCase();
+  const cls = key === 'approved' ? 'badge-approved'
+    : (key === 'rejected' ? 'badge-rejected' : 'badge-pending');
+  const label = APPROVAL_STATUS_KEYS[key] ? t(APPROVAL_STATUS_KEYS[key]) : String(status || '');
+  return '<span class="badge ' + cls + '">' + esc(label) + '</span>';
+}
+
+function approvalRows() {
+  const rows = [];
+  const requests = Array.isArray(OFFICIAL_OVERTIME_REQUESTS) ? OFFICIAL_OVERTIME_REQUESTS : [];
+  requests.forEach(req => {
+    const status = String((req && req.status) || '').trim();
+    const pending = status.toLowerCase() === 'pending';
+    const workDate = String((req && req.workDate) || '').slice(0, 10);
+    // A decision belongs to its day; a pending one is shown whatever day is
+    // open, because it is still holding time back.
+    if (!pending && workDate !== ACTIVE_DATE) return;
+    const category = OVERTIME_CATEGORY_KEYS[String((req && req.category) || '').toLowerCase()];
+    const project = projectNameById(req && req.projectId);
+    const filedAt = req && req.createdAtUtc ? new Date(req.createdAtUtc) : null;
+    const filed = filedAt && !isNaN(filedAt.getTime()) ? fmtClock(filedAt) : '';
+    const filedDay = filedAt && !isNaN(filedAt.getTime())
+      ? filedAt.getFullYear() + '-' + pad2(filedAt.getMonth() + 1) + '-' + pad2(filedAt.getDate())
+      : '';
+    const meta = [];
+    if (workDate) meta.push(fmtDateLong(workDate));
+    // A request filed the evening before its work date would otherwise read as
+    // if it had been filed on the day itself.
+    if (filed) {
+      const when = filedDay && filedDay !== workDate ? filed + ' · ' + fmtDateShort(filedDay) : filed;
+      meta.push(t('pending.filed', { when: when }));
+    }
+    rows.push({
+      pending: pending,
+      at: Date.parse((req && req.createdAtUtc) || '') || 0,
+      name: [category ? t(category) : t('pending.overtime'), project].filter(Boolean).join(' · '),
+      meta: meta.join(' · '),
+      status: status
+    });
+  });
+
+  // Remote sessions the project lead has not reviewed: they count 0 until then.
+  const sessions = (OFFICIAL_LAST && OFFICIAL_LAST.timeline && OFFICIAL_LAST.timeline.sessions) || [];
+  sessions.forEach(session => {
+    if (String((session && session.remoteApproval) || '').toLowerCase() !== 'pending') return;
+    const minutes = (Number(session.activeMinutes) || 0) + (Number(session.idleMinutes) || 0);
+    const project = projectNameById(session.projectId) || session.projectName || '';
+    rows.push({
+      pending: true,
+      at: Date.parse((session && session.checkOutUtc) || '') || 0,
+      name: [t('pending.remote'), project].filter(Boolean).join(' · '),
+      meta: [fmtDur(hmString(minutes * 60)), fmtDateLong(ACTIVE_DATE)].filter(Boolean).join(' · '),
+      status: 'pending'
+    });
+  });
+
+  rows.sort((a, b) => (a.pending === b.pending ? b.at - a.at : (a.pending ? -1 : 1)));
+  return rows;
+}
+
+function renderPendingApprovals() {
+  const card = document.getElementById('pending-card');
+  const list = document.getElementById('pending-list');
+  const count = document.getElementById('pending-count');
+  if (!card || !list) return;
+  const rows = approvalRows();
+  if (!rows.length) {
+    card.style.display = 'none';
+    list.innerHTML = '';
+    return;
+  }
+  const waiting = rows.filter(row => row.pending).length;
+  card.style.display = '';
+  if (count) count.textContent = waiting ? t('card.pending.sub', { n: waiting }) : '';
+  list.innerHTML = rows.map(row =>
+    '<div class="pending-row">' +
+      '<div class="pending-main">' +
+        '<span class="pending-name" title="' + esc(row.name) + '">' + esc(row.name) + '</span>' +
+        '<span class="pending-meta">' + esc(row.meta) + '</span>' +
+      '</div>' +
+      approvalBadge(row.status) +
+    '</div>'
+  ).join('');
 }
 
 function renderSelectedDay() {
@@ -3038,10 +3161,9 @@ function renderSelectedDay() {
   setText('kpi-val-worked', fmtDur(CURRENT_DATA.worked_formatted));
   setText('kpi-val-ot', fmtDur(CURRENT_DATA.overtime_formatted));
   setText('kpi-val-meeting', fmtDur(CURRENT_DATA.meeting_formatted));
-  setText('kpi-val-break', fmtDur(CURRENT_DATA.break_formatted));
   updateWorkedKpiSub();
-  // Meetings and Break/Idle are re-derived from the day's segments so they
-  // always agree with the timeline printed right below them.
+  // Meetings are re-derived from the day's segments so the card always agrees
+  // with the timeline printed right below it.
   applySegmentKpis();
 
   const appsCount = document.getElementById('apps-active-count');
@@ -3053,6 +3175,7 @@ function renderSelectedDay() {
   renderSessions();
   renderTimeline();
   renderProjects();
+  renderPendingApprovals();
   updateEmptyDayBanner();
 }
 
@@ -3240,8 +3363,7 @@ function renderComparison() {
   const rows = [
     [t('metric.worked'), netWorkedText(cur), netWorkedText(prev), delta.worked_pct],
     [t('metric.overtime'), cur.overtime_formatted, prev.overtime_formatted, delta.overtime_pct],
-    [t('metric.meeting'), cur.meeting_formatted, prev.meeting_formatted, delta.meeting_pct],
-    [t('metric.break'), cur.break_formatted, prev.break_formatted, delta.break_pct]
+    [t('metric.meeting'), cur.meeting_formatted, prev.meeting_formatted, delta.meeting_pct]
   ];
 
   container.innerHTML =
@@ -3321,26 +3443,19 @@ function setText(id, value) {
 
 function renderOfficialKpis(kpis) {
   const active = officialNum(kpis.activeMinutes);
-  const idle = officialNum(kpis.idleMinutes);
   const shift = officialNum(kpis.shiftMinutes);
   const overtime = officialNum(kpis.overtimeMinutes);
 
   setText('official-active', formatOfficialMinutes(active));
-  setText('official-idle', formatOfficialMinutes(idle));
   setText('official-shift', formatOfficialMinutes(shift));
   setText('official-overtime', formatOfficialMinutes(overtime));
 
-  const tracked = active + idle;
-  const activeRatio = pickNumber(kpis, ['activeRatioPercent']);
+  // The Active sub-line used to read "…% of tracked time", which only made
+  // sense while idle was the other half of tracked time. Idle is gone, so the
+  // card states the same fact against the shift instead.
   const covered = pickNumber(kpis, ['shiftCoveredPercent']);
-
-  setText('official-active-sub', tracked > 0
-    ? t('official.ofTracked', {
-        pct: fmtPctValue(activeRatio === null ? officialPct(active, tracked) : activeRatio)
-      })
-    : '');
-  setText('official-idle-sub', tracked > 0
-    ? t('official.ofTracked', { pct: fmtPctValue(officialPct(idle, tracked)) })
+  setText('official-active-sub', shift > 0
+    ? t('official.ofShift', { pct: fmtPctValue(officialPct(active, shift)) })
     : '');
   setText('official-shift-sub', covered === null
     ? ''
@@ -3354,11 +3469,9 @@ function renderOfficialComposition(kpis) {
   if (!bar || !legend) return;
 
   const active = officialNum(kpis.activeMinutes);
-  const idle = officialNum(kpis.idleMinutes);
   const shift = officialNum(kpis.shiftMinutes);
   const meeting = officialNum(kpis.meetingMinutes);
-  const brk = officialNum(kpis.breakMinutes);
-  const base = Math.max(shift, active + idle);
+  const base = Math.max(shift, active);
 
   if (base <= 0) {
     bar.innerHTML = '';
@@ -3369,23 +3482,17 @@ function renderOfficialComposition(kpis) {
   bar.style.display = '';
 
   const activePct = (active / base) * 100;
-  const idlePct = (idle / base) * 100;
-  const uncovered = Math.max(0, base - active - idle);
+  const uncovered = Math.max(0, base - active);
 
   let html = '';
   if (activePct > 0.2) {
     html += '<span class="shift-seg-active" style="width:' + activePct.toFixed(2) + '%"></span>';
-  }
-  if (idlePct > 0.2) {
-    html += '<span class="shift-seg-idle" style="width:' + idlePct.toFixed(2) + '%"></span>';
   }
   bar.innerHTML = html;
 
   const parts = [
     '<span><i style="background:var(--work)"></i>' + esc(t('official.active')) +
       ' <b>' + esc(formatOfficialMinutes(active)) + '</b> \u00b7 <span dir="ltr">' + esc(fmtPctValue(activePct)) + '</span></span>',
-    '<span><i style="background:var(--idle)"></i>' + esc(t('official.idle')) +
-      ' <b>' + esc(formatOfficialMinutes(idle)) + '</b> \u00b7 <span dir="ltr">' + esc(fmtPctValue(idlePct)) + '</span></span>',
     '<span><i style="background:var(--border)"></i>' + esc(t('official.shift')) +
       ' <b>' + esc(formatOfficialMinutes(base)) + '</b></span>'
   ];
@@ -3393,10 +3500,9 @@ function renderOfficialComposition(kpis) {
     parts.push('<span><i style="background:transparent;box-shadow:inset 0 0 0 1px var(--text-faint)"></i>' + esc(t('official.uncovered')) +
       ' <b>' + esc(formatOfficialMinutes(uncovered)) + '</b></span>');
   }
-  if (meeting > 0 || brk > 0) {
-    parts.push('<span>' + esc(t('official.meetingBreak', {
-      meeting: formatOfficialMinutes(meeting),
-      brk: formatOfficialMinutes(brk)
+  if (meeting > 0) {
+    parts.push('<span>' + esc(t('official.meetingNote', {
+      meeting: formatOfficialMinutes(meeting)
     })) + '</span>');
   }
   legend.innerHTML = parts.join('');
@@ -3448,12 +3554,11 @@ function renderOfficialTrend(rows) {
   container.classList.remove('is-empty-state');
   if (sub) sub.textContent = fmtDateShort(list[0].date) + ' \u2013 ' + fmtDateShort(list[list.length - 1].date);
 
-  const max = Math.max(1, ...list.map(r => officialNum(r.active_minutes) + officialNum(r.idle_minutes)));
+  const max = Math.max(1, ...list.map(r => officialNum(r.active_minutes)));
 
   list.forEach(row => {
     const active = officialNum(row.active_minutes);
-    const idle = officialNum(row.idle_minutes);
-    const total = active + idle;
+    const total = active;
     const isSelected = row.date === ACTIVE_DATE;
 
     const col = document.createElement('div');
@@ -3475,13 +3580,6 @@ function renderOfficialTrend(rows) {
     activeBar.style.height = (total <= 0 ? 6 : Math.max(3, (active / max) * 100)) + '%';
     track.appendChild(activeBar);
 
-    if (idle > 0) {
-      const idleBar = document.createElement('div');
-      idleBar.className = 'bar-idle';
-      idleBar.style.height = Math.max(2, (idle / max) * 100) + '%';
-      track.appendChild(idleBar);
-    }
-
     const dt = parseDay(row.date);
     const label = document.createElement('div');
     label.className = 'day-label';
@@ -3497,8 +3595,7 @@ function renderOfficialTrend(rows) {
     col.addEventListener('mouseenter', e => {
       showTooltip(e,
         '<strong>' + esc(fmtDateLong(row.date)) + '</strong><br>' +
-        esc(t('official.active')) + ': ' + esc(formatOfficialMinutes(active)) + '<br>' +
-        esc(t('official.idle')) + ': ' + esc(formatOfficialMinutes(idle))
+        esc(t('official.active')) + ': ' + esc(formatOfficialMinutes(active))
       );
     });
     col.addEventListener('mouseleave', hideTooltip);
@@ -3661,6 +3758,37 @@ function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, c
   wireAppSlices(container);
 }
 
+function pendingOfficialProjectsNote(json, sameDay) {
+  const targetDate = String((json && json.date) || ACTIVE_DATE || '').slice(0, 10);
+  const requests = Array.isArray(OFFICIAL_OVERTIME_REQUESTS) ? OFFICIAL_OVERTIME_REQUESTS : [];
+  const pendingForDay = requests.filter(req => {
+    const status = String((req && req.status) || '').trim().toLowerCase();
+    const workDate = String((req && req.workDate) || '').slice(0, 10);
+    return status === 'pending' && (!targetDate || workDate === targetDate);
+  });
+  if (!pendingForDay.length) return null;
+
+  const seen = new Set();
+  const names = [];
+  const pushName = name => {
+    const clean = String(name || '').trim();
+    if (!clean) return;
+    const key = clean.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    names.push(clean);
+  };
+  pendingForDay.forEach(req => pushName(projectNameById(req && req.projectId)));
+  if (!names.length && sameDay) {
+    ((CURRENT_DATA && CURRENT_DATA.projects) || []).forEach(p => pushName(p && (p.name || p.projectName)));
+  }
+  if (names.length) {
+    const sep = LANG === 'ar' ? '، ' : ', ';
+    return t('official.projectsPendingNamed', { projects: names.join(sep) });
+  }
+  return t('official.projectsPending');
+}
+
 function renderOfficial(json) {
   const sourceLabel = document.getElementById('official-source-label');
   const dashboard = json.dashboard || {};
@@ -3687,6 +3815,14 @@ function renderOfficial(json) {
     'official-projects', 'official-projects-sub', dashboard.projects,
     ['project', 'projectName', 'name', 'title'], 'official.projectsEmpty', 'var(--project)', 8
   );
+  const officialProjectsEl = document.getElementById('official-projects');
+  if (officialProjectsEl) {
+    const emptyNote = officialProjectsEl.querySelector('.empty-note');
+    if (emptyNote) {
+      const pendingNote = pendingOfficialProjectsNote(json, sameDay);
+      if (pendingNote) emptyNote.textContent = pendingNote;
+    }
+  }
 
   if (sourceLabel) {
     sourceLabel.textContent = t('official.lastRefresh', { when: fmtDateTime(json.refreshedAtUtc) });
@@ -3752,6 +3888,7 @@ async function fetchOfficialDashboardData(showLoading) {
     OFFICIAL_DATE = requestedDate;
     OFFICIAL_ERROR = null;
     OFFICIAL_RESULT_VERSION = json.resultVersion;
+    OFFICIAL_OVERTIME_REQUESTS = Array.isArray(json.overtime_requests) ? json.overtime_requests : [];
     renderOfficial(json);
 
     if (Array.isArray(json.status_blocks) && json.status_blocks.length > 0) {
@@ -3768,6 +3905,7 @@ async function fetchOfficialDashboardData(showLoading) {
     // The KPI cards read the same segments the timeline draws, so they have to
     // be refreshed the moment a richer set of segments arrives.
     applySegmentKpis();
+    renderPendingApprovals();
 
     if (state) state.style.display = 'none';
     showOfficialSkeleton(false);

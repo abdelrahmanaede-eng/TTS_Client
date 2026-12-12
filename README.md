@@ -109,7 +109,7 @@ Both features derive from the foreground window that the tracker already reads. 
 - The session closes after `meeting_end_grace_seconds` (default 120 s) without the signal, at the last moment the meeting was actually visible, so alt-tabbing to answer a message does not split one meeting in two. A second provider while a meeting is open never starts a second session.
 - The note carries the label the request asked for: `Meeting · Google Meet on chrome.exe`, `Meeting · Zoom on zoom.exe`, `Meeting · Zoom on chrome.exe`. While it is open the tray status reads **In Meeting**, and the presence prompt is suppressed as it was for a manual meeting.
 - Detection is only active while capture is authorised (Server session, not paused, workstation unlocked, no open break). With app tracking off — or the Server withholding it — no title is read at all.
-- Sessions are `source='auto'` and are never uploaded: the `client-sessions` endpoint still receives closed **breaks** only. A meeting reaches the Server as Segment time with `isMeeting: true`, never as a session.
+- Sessions are `source='auto'` and are never uploaded: the `client-sessions` endpoint receives closed **meeting** and **overtime** sessions only (break/pause is local-only since 2026-12-12). A meeting reaches the Server as Segment time with `isMeeting: true`, never as a session.
 
 ### Sending the label to the Server
 

@@ -3563,3 +3563,234 @@ def show_opt_out_confirm_dialog_async(
     # When Tk is unavailable dispatch_to_ui runs _show on a worker thread,
     # so both callbacks still fire exactly once.
     dispatch_to_ui(_show)
+
+
+_status_summary_win: tk.Toplevel | None = None
+
+
+def show_status_summary_dialog_async(
+    summary: dict[str, Any],
+    lang: str = "en",
+    on_open_dashboard: Callable[[], None] | None = None,
+    on_retry: Callable[[], None] | None = None,
+) -> None:
+    """Show a centered summary dialog of tracker and BUSSMA ERP status."""
+
+    def _show() -> None:
+        global _status_summary_win
+        try:
+            master = ensure_ui_thread()
+            if not _tk_available or master is None:
+                raise RuntimeError("Tkinter unavailable")
+
+            if _status_summary_win is not None:
+                try:
+                    if _status_summary_win.winfo_exists():
+                        _status_summary_win.destroy()
+                except Exception:
+                    pass
+                _status_summary_win = None
+
+            root = tk.Toplevel(master)
+            _status_summary_win = root
+            root.title(t("status_summary_title", lang))
+            root.resizable(False, False)
+            root.attributes("-topmost", True)
+
+            fit_dialog(root, 490, 560)
+            root.configure(bg=UI.bg)
+
+            def _close() -> None:
+                global _status_summary_win
+                if _status_summary_win is root:
+                    _status_summary_win = None
+                try:
+                    if root.winfo_exists():
+                        root.destroy()
+                except Exception:
+                    pass
+
+            # Brand header
+            header = tk.Frame(root, bg=UI.navy, padx=20, pady=14)
+            header.pack(fill="x")
+
+            title_lbl = tk.Label(
+                header,
+                text=t("status_summary_title", lang),
+                font=("Segoe UI", 13, "bold"),
+                bg=UI.navy,
+                fg=UI.on_navy,
+            )
+            title_lbl.pack(anchor="w")
+
+            sub_lbl = tk.Label(
+                header,
+                text=t("status_summary_subtitle", lang),
+                font=("Segoe UI", 9),
+                bg=UI.navy,
+                fg=UI.on_navy_muted,
+            )
+            sub_lbl.pack(anchor="w", pady=(2, 0))
+
+            # Quick status pill inside header
+            conn_ok = bool(summary.get("connection_ok", False))
+            rec_ok = bool(summary.get("recording_ok", False))
+            pill_bg = UI.primary if (conn_ok and rec_ok) else (UI.danger if not conn_ok else UI.navy_soft)
+            pill_text = f"{summary.get('tracker_status', '')}  •  {summary.get('connection_status', '')}"
+            pill = tk.Label(
+                header,
+                text=pill_text,
+                font=("Segoe UI", 8, "bold"),
+                bg=pill_bg,
+                fg="#ffffff",
+                padx=10,
+                pady=4,
+                wraplength=430,
+                justify="right" if lang == "ar" else "left",
+            )
+            pill.pack(anchor="w", pady=(10, 0))
+
+            # Scrollable body so high-DPI screens never clip rows
+            inner, outer = make_scrollable(root, bg=UI.bg)
+            outer.pack(fill="both", expand=True, padx=16, pady=(12, 8))
+
+            align = "right" if lang == "ar" else "left"
+            val_anchor = "e" if lang == "ar" else "w"
+
+            def _add_section(heading: str, rows: list[tuple[str, str]]) -> None:
+                sec_lbl = tk.Label(
+                    inner,
+                    text=heading,
+                    font=("Segoe UI", 10, "bold"),
+                    bg=UI.bg,
+                    fg=UI.text,
+                    anchor=val_anchor,
+                )
+                sec_lbl.pack(fill="x", pady=(6, 4))
+
+                card = tk.Frame(
+                    inner,
+                    bg=UI.card,
+                    highlightthickness=1,
+                    highlightbackground=UI.border,
+                    padx=14,
+                    pady=8,
+                )
+                card.pack(fill="x", pady=(0, 8))
+
+                for idx, (label_text, value_text) in enumerate(rows):
+                    row = tk.Frame(card, bg=UI.card)
+                    row.pack(fill="x", pady=4)
+
+                    lbl = tk.Label(
+                        row,
+                        text=label_text,
+                        font=("Segoe UI", 9),
+                        bg=UI.card,
+                        fg=UI.muted,
+                        width=16,
+                        anchor=val_anchor,
+                    )
+                    lbl.pack(side="left")
+
+                    val = tk.Label(
+                        row,
+                        text=value_text,
+                        font=("Segoe UI", 9, "bold"),
+                        bg=UI.card,
+                        fg=UI.text,
+                        justify=align,
+                        anchor=val_anchor,
+                        wraplength=250,
+                    )
+                    val.pack(side="left", fill="x", expand=True, padx=(8, 0))
+
+                    if idx < len(rows) - 1:
+                        sep = tk.Frame(card, bg=UI.border, height=1)
+                        sep.pack(fill="x")
+
+            tracker_rows = [
+                (t("status_summary_lbl_tracker_state", lang), str(summary.get("tracker_status", ""))),
+                (t("status_summary_lbl_today_worked", lang), str(summary.get("today_worked", ""))),
+                (t("status_summary_lbl_current_app", lang), str(summary.get("current_app", ""))),
+                (t("status_summary_lbl_top_app", lang), str(summary.get("top_app", ""))),
+            ]
+            _add_section(t("status_summary_tracker_section", lang), tracker_rows)
+
+            erp_rows = [
+                (t("status_summary_lbl_employee", lang), str(summary.get("employee", ""))),
+                (t("status_summary_lbl_connection", lang), str(summary.get("connection_status", ""))),
+                (t("status_summary_lbl_session", lang), str(summary.get("session_status", ""))),
+                (t("status_summary_lbl_project", lang), str(summary.get("project", ""))),
+                (t("status_summary_lbl_tracking_access", lang), str(summary.get("tracking_allowed", ""))),
+                (t("status_summary_lbl_recording", lang), str(summary.get("recording", ""))),
+                (t("status_summary_lbl_last_sync", lang), str(summary.get("last_sync", ""))),
+            ]
+            _add_section(t("status_summary_erp_section", lang), erp_rows)
+
+            # Footer buttons
+            btn_frame = tk.Frame(root, bg=UI.field, padx=16, pady=10)
+            btn_frame.pack(fill="x")
+
+            close_btn = tk.Button(
+                btn_frame,
+                text=t("about_btn_close", lang),
+                font=("Segoe UI", 9, "bold"),
+                bg=UI.navy,
+                fg=UI.on_navy,
+                relief="flat",
+                padx=18,
+                pady=5,
+                cursor="hand2",
+                command=_close,
+            )
+            close_btn.pack(side="right")
+
+            if on_open_dashboard is not None:
+                def _open_dash() -> None:
+                    _close()
+                    on_open_dashboard()
+
+                dash_btn = tk.Button(
+                    btn_frame,
+                    text=t("status_summary_btn_dashboard", lang),
+                    font=("Segoe UI", 9),
+                    bg=UI.surface_3,
+                    fg=UI.text,
+                    relief="flat",
+                    padx=12,
+                    pady=5,
+                    cursor="hand2",
+                    command=_open_dash,
+                )
+                dash_btn.pack(side="right", padx=(0, 8))
+
+            if on_retry is not None and (not conn_ok or bool(summary.get("sync_failed", False))):
+                def _do_retry() -> None:
+                    _close()
+                    on_retry()
+
+                retry_btn = tk.Button(
+                    btn_frame,
+                    text=t("status_summary_btn_retry", lang),
+                    font=("Segoe UI", 9),
+                    bg=UI.surface_3,
+                    fg=UI.text,
+                    relief="flat",
+                    padx=12,
+                    pady=5,
+                    cursor="hand2",
+                    command=_do_retry,
+                )
+                retry_btn.pack(side="left")
+
+            root.protocol("WM_DELETE_WINDOW", _close)
+            root.bind("<Escape>", lambda _event: _close())
+            apply_rtl(root, lang)
+            root.lift()
+            root.focus_force()
+
+        except Exception as exc:
+            logger.error("Error showing status summary dialog: %s", exc)
+
+    dispatch_to_ui(_show)

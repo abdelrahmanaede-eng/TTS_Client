@@ -67,6 +67,7 @@ from time_tracker.ui.dialogs import (
     show_pause_dialog_async,
     show_remote_overtime_dialog_async,
     show_settings_dialog_async,
+    show_status_summary_dialog_async,
     show_tracker_login_dialog_async,
     show_update_dialog_async,
     win32_message_box,
@@ -654,11 +655,19 @@ class TrayApp:
         with self._server_state_lock:
             return self.api_client is not None and not self._server_request_in_progress
 
-    def _build_server_submenu(self, mt: Callable[..., str]) -> Menu:
+    def _collect_erp_status(
+        self,
+        lang: str,
+        fmt: Callable[[str], str] | None = None,
+    ) -> dict[str, Any]:
+        """Collect localized BUSSMA ERP status fields shared by the tray menu and summary dialog."""
+        tr = fmt if fmt is not None else (lambda key, **kw: t(key, lang, **kw))
+
         with self._server_state_lock:
             state = self._server_load_state
             snapshot = self._server_snapshot
             display_name = self._employee_display_name
+            sync_failed = self._remote_sync_failed
 
         session = self.api_client.session if self.api_client is not None else self.auth_session
         email = (session.email if session else None) or (session.profile.email if session else "")
@@ -666,68 +675,80 @@ class TrayApp:
         # The real name first: the handle and the email are what the Server
         # sends with the login, and they were all the tray had (F2). They stay as
         # the fallback so an unreachable employee route never empties the row.
-        employee = display_name or username or email or t(
-            "erp_value_unavailable", self.config.language
-        )
+        employee = display_name or username or email or t("erp_value_unavailable", lang)
         if display_name is None and username and email and username.casefold() != email.casefold():
             employee = f"{username} ({email})"
 
+        connection_ok = False
         if state == "loading":
-            status_text = mt("erp_status_loading")
+            status_text = tr("erp_status_loading")
         elif state == "reauth_required" or self._signalr_status == "reauth_required":
-            status_text = mt("erp_status_relogin")
+            status_text = tr("erp_status_relogin")
         elif state == "offline":
-            status_text = mt("erp_status_offline")
+            status_text = tr("erp_status_offline")
         elif self._signalr_status == "connecting":
-            status_text = mt("erp_status_connecting")
+            status_text = tr("erp_status_connecting")
         elif self._signalr_status == "connected":
-            status_text = mt("erp_status_connected")
+            status_text = tr("erp_status_connected")
+            connection_ok = True
         elif state == "ready" and self.signalr_client is None:
-            status_text = mt("erp_status_connected")
+            status_text = tr("erp_status_connected")
+            connection_ok = True
         elif state == "ready":
-            status_text = mt("erp_status_disconnected")
-        elif state == "error":
-            status_text = mt("erp_status_error")
+            status_text = tr("erp_status_disconnected")
         else:
-            status_text = mt("erp_status_error")
+            status_text = tr("erp_status_error")
 
         active_session = snapshot.session if snapshot else None
         if active_session and active_session.is_open:
-            session_text = mt("erp_status_active_session")
-            project = active_session.project_name or mt("menu_project_none")
-            allowed = mt("erp_allowed_yes") if active_session.tracker_allowed else mt("erp_allowed_no")
+            session_text = tr("erp_status_active_session")
+            project = active_session.project_name or tr("menu_project_none")
+            allowed = tr("erp_allowed_yes") if active_session.tracker_allowed else tr("erp_allowed_no")
         elif state == "ready" and self._signalr_status == "connected":
-            session_text = mt("erp_status_no_session")
-            project = mt("menu_project_none")
-            allowed = mt("erp_value_unavailable")
+            session_text = tr("erp_status_no_session")
+            project = tr("menu_project_none")
+            allowed = tr("erp_value_unavailable")
         elif snapshot and active_session is None:
-            session_text = mt("erp_status_no_session")
-            project = mt("menu_project_none")
-            allowed = mt("erp_value_unavailable")
+            session_text = tr("erp_status_no_session")
+            project = tr("menu_project_none")
+            allowed = tr("erp_value_unavailable")
         else:
             session_text = status_text
-            project = mt("erp_value_unavailable")
-            allowed = mt("erp_value_unavailable")
-
-        with self._server_state_lock:
-            sync_failed = self._remote_sync_failed
+            project = tr("erp_value_unavailable")
+            allowed = tr("erp_value_unavailable")
 
         block_reason = self._capture_block_reason()
-        if block_reason is None and state == "ready":
-            recording_text = mt("erp_recording_ok")
+        recording_ok = block_reason is None and state == "ready"
+        if recording_ok:
+            recording_text = tr("erp_recording_ok")
         elif block_reason is not None:
             recording_text = self._reason_text(block_reason)
         else:
-            recording_text = mt("erp_value_unavailable")
+            recording_text = tr("erp_value_unavailable")
 
+        return {
+            "employee": employee,
+            "connection_status": status_text,
+            "connection_ok": connection_ok,
+            "session_status": session_text,
+            "project": project,
+            "tracking_allowed": allowed,
+            "recording": recording_text,
+            "recording_ok": recording_ok,
+            "last_sync": self._last_sync_text(),
+            "sync_failed": sync_failed,
+        }
+
+    def _build_server_submenu(self, mt: Callable[..., str]) -> Menu:
+        erp = self._collect_erp_status(self.config.language, fmt=mt)
         items: list[MenuItem] = [
-            MenuItem(mt("erp_employee", employee=employee), None, enabled=False),
-            MenuItem(mt("erp_connection_status", status=status_text), None, enabled=False),
-            MenuItem(mt("erp_session", session=session_text), None, enabled=False),
-            MenuItem(mt("erp_project", project=project), None, enabled=False),
-            MenuItem(mt("erp_tracking_access", allowed=allowed), None, enabled=False),
-            MenuItem(mt("erp_recording", state=recording_text), None, enabled=False),
-            MenuItem(mt("erp_last_sync", time=self._last_sync_text()), None, enabled=False),
+            MenuItem(mt("erp_employee", employee=erp["employee"]), None, enabled=False),
+            MenuItem(mt("erp_connection_status", status=erp["connection_status"]), None, enabled=False),
+            MenuItem(mt("erp_session", session=erp["session_status"]), None, enabled=False),
+            MenuItem(mt("erp_project", project=erp["project"]), None, enabled=False),
+            MenuItem(mt("erp_tracking_access", allowed=erp["tracking_allowed"]), None, enabled=False),
+            MenuItem(mt("erp_recording", state=erp["recording"]), None, enabled=False),
+            MenuItem(mt("erp_last_sync", time=erp["last_sync"]), None, enabled=False),
             Menu.SEPARATOR,
             MenuItem(
                 mt("erp_retry"),
@@ -735,7 +756,7 @@ class TrayApp:
                 enabled=lambda item: self._server_retry_enabled(),
             ),
         ]
-        if sync_failed:
+        if erp["sync_failed"]:
             items.append(
                 MenuItem(
                     mt("erp_retry_sync"),
@@ -744,6 +765,30 @@ class TrayApp:
                 )
             )
         return Menu(*items)
+
+    def _show_status_summary(self) -> None:
+        """Open the centered status summary dialog (triggered by tray left-click)."""
+        lang = self.config.language
+        erp = self._collect_erp_status(lang)
+        raw_status = self.tracker.current_status
+        status_key = f"status_{raw_status.lower().replace(' ', '_')}"
+        localized_status = t(status_key, lang)
+
+        summary: dict[str, Any] = {
+            **erp,
+            "tracker_state_raw": raw_status,
+            "tracker_status": localized_status,
+            "today_worked": self.tracker.today_worked_formatted,
+            "current_app": self.tracker.cached_app_label,
+            "top_app": self.tracker.top_app_formatted,
+        }
+        on_retry = self._retry_server_session if self._server_retry_enabled() else None
+        show_status_summary_dialog_async(
+            summary=summary,
+            lang=lang,
+            on_open_dashboard=self._open_dashboard,
+            on_retry=on_retry,
+        )
 
     def _build_menu(self) -> Menu:
         worked_text = self.tracker.today_worked_formatted
@@ -818,6 +863,12 @@ class TrayApp:
             ]
 
         menu_items = [
+            MenuItem(
+                mt("status_summary_title", lang),
+                lambda icon, item: self._show_status_summary(),
+                default=True,
+                visible=False,
+            ),
             MenuItem(mt("erp_status_menu", lang), self._build_server_submenu(mt)),
             Menu.SEPARATOR,
             *clockin_items,
@@ -4550,6 +4601,12 @@ class TrayApp:
             orig_on_notify = self._icon._on_notify
 
             def safe_on_notify(wparam, lparam):
+                if lparam == win32.WM_LBUTTONUP:
+                    try:
+                        self._show_status_summary()
+                    except Exception as exc:
+                        logger.warning("Error opening status summary on left-click: %s", exc)
+                    return None
                 if lparam == win32.WM_RBUTTONUP:
                     # User clicked to open menu: rebuild menu freshly before TrackPopupMenuEx runs
                     try:

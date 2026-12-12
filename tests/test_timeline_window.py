@@ -356,9 +356,10 @@ class TestDashboardReloadAuth(unittest.TestCase):
 class TestSegmentDrivenKpis(unittest.TestCase):
     """The KPI cards must never contradict the timeline printed under them.
 
-    Meetings and Break/Idle used to print the Server's day totals while the
-    timeline was drawn from the Server's segments, so a day whose meetings only
-    existed as segments read "0h 00m" above a track full of meeting blocks.
+    The Meetings card used to print the Server's day total while the timeline
+    was drawn from the Server's segments, so a day whose meetings only existed
+    as segments read "0h 00m" above a track full of meeting blocks. Break/Idle
+    was removed outright (2026-12-12): the product reports active work only.
     """
 
     @staticmethod
@@ -370,9 +371,40 @@ class TestSegmentDrivenKpis(unittest.TestCase):
     def test_kpis_are_derived_from_the_segments(self) -> None:
         template = self._html()
         self.assertIn("function applySegmentKpis", template)
-        self.assertIn("function segmentTotals", template)
+        self.assertIn("function segmentMeetingSeconds", template)
         # Wired into the day render and into the /api/official merge.
         self.assertGreaterEqual(template.count("applySegmentKpis();"), 2)
+
+    def test_break_and_idle_are_gone_from_every_surface(self) -> None:
+        """Owner rule (2026-12-12): "عايز أشيل الجزء بتاع ال idle, break".
+
+        Remote work is recorded as active only, so the card, the comparison row,
+        the timeline legend and the official idle card were all removed rather
+        than printed as a permanent zero.
+        """
+        template = self._html()
+        for gone in (
+            "kpi-val-break",
+            '"kpi.break"',
+            '"metric.break"',
+            '"legend.break"',
+            '"legend.idle"',
+            '"filter.break"',
+            '"filter.inactive"',
+            '"badge.break"',
+            '"tip.break"',
+            '"official.idle"',
+            '"official.legendIdle"',
+            'id="official-idle"',
+            "segmentTotals",
+            "bar-idle",
+            "shift-seg-idle",
+        ):
+            self.assertNotIn(gone, template, f"break/idle surface survived: {gone}")
+        # A Server that still sends idle/break blocks cannot paint them back.
+        self.assertIn("const HIDDEN_BLOCK_TYPES = { break: true, inactive: true };", template)
+        self.assertIn("function isHiddenBlock", template)
+        self.assertIn("const HIDDEN_LOG_CATEGORIES", template)
 
     def test_meeting_track_is_gone_because_it_duplicated_row_one(self) -> None:
         template = self._html()
@@ -417,6 +449,27 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         # The Overtime card has a sub-line to say the time is not approved yet.
         self.assertIn('id="kpi-sub-ot"', template)
         self.assertIn('"kpi.overtime.sub.pending"', template)
+
+    def test_the_day_says_what_is_awaiting_approval(self) -> None:
+        """Owner report: "مش عارف إيه اللي لسه مستني الاعتماد وإيه اللي تمت الموافقة عليه".
+
+        A day whose time waits on an overtime decision reads 0h 00m everywhere,
+        so the page has to name the request, print its own data and say which
+        state it is in.
+        """
+        template = self._html()
+        self.assertIn('id="pending-card"', template)
+        self.assertIn("function renderPendingApprovals", template)
+        self.assertIn("function approvalRows", template)
+        self.assertIn("let OFFICIAL_OVERTIME_REQUESTS = null;", template)
+        self.assertIn("OFFICIAL_OVERTIME_REQUESTS = Array.isArray(json.overtime_requests)", template)
+        # Every status gets its own badge, and a decision belongs to its day
+        # while a pending request is shown whatever day is open.
+        for key in ('"pending.status.pending"', '"pending.status.approved"', '"pending.status.rejected"'):
+            self.assertIn(key, template)
+        self.assertIn("if (!pending && workDate !== ACTIVE_DATE) return;", template)
+        # The remote sessions the project lead has not reviewed are listed too.
+        self.assertIn("session.remoteApproval", template)
 
     def test_trend_strip_follows_the_language_direction(self) -> None:
         template = self._html()

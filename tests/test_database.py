@@ -258,7 +258,12 @@ if __name__ == "__main__":
 
 
 class TestClientSessionOutbox(unittest.TestCase):
-    """INT-002: the v11 Outbox that uploads closed breaks to client-sessions."""
+    """INT-002: the v11 Outbox that uploads closed sessions to client-sessions.
+
+    Breaks are local-only since 2026-12-12 (the product reports active work
+    only), so these tests drive the machinery with ``meeting`` sessions and one
+    test pins the break exclusion.
+    """
 
     def test_schema_v11_creates_the_client_session_outbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
@@ -288,21 +293,21 @@ class TestClientSessionOutbox(unittest.TestCase):
                 )
             })
 
-    def test_sync_enqueues_closed_breaks_once_and_skips_open_ones(self) -> None:
+    def test_sync_enqueues_closed_sessions_once_and_skips_open_ones(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             db = Database(Path(tmp_dir) / "data.db")
             base = 1_764_000_000
-            open_id = db.start_session(session_type="break", source="tray", start_ts=base)
-            # An open break has no end yet: nothing to report.
+            open_id = db.start_session(session_type="meeting", source="tray", start_ts=base)
+            # An open session has no end yet: nothing to report.
             self.assertEqual(db.sync_client_session_outbox(), 0)
-            db.end_session("break", base + 5)
+            db.end_session("meeting", base + 5)
             self.assertEqual(db.sync_client_session_outbox(), 1)
             row = db.get_client_session_outbox_row(open_id)
             self.assertIsNotNone(row)
             self.assertEqual(row["state"], "pending")
             # INT-020: the key is ``<installation>:<rowId>``, never the bare row
             # id — two PCs, or a reinstall, both start at 1 and would overwrite
-            # each other's breaks on the Server.
+            # each other's sessions on the Server.
             client_session_id = str(row["client_session_id"])
             prefix, _, row_part = client_session_id.partition(":")
             self.assertTrue(prefix, "the installation prefix must not be empty")
@@ -313,7 +318,7 @@ class TestClientSessionOutbox(unittest.TestCase):
                 payload,
                 {
                     "clientSessionId": client_session_id,
-                    "type": "break",
+                    "type": "meeting",
                     "source": "tray",
                     "startTs": base,
                     "endTs": base + 5,
@@ -323,16 +328,53 @@ class TestClientSessionOutbox(unittest.TestCase):
                 },
             )
 
-            closed_id = db.start_session(session_type="break", source="auto", start_ts=base + 10, reason="tea")
-            db.end_session("break", base + 700)
+            closed_id = db.start_session(session_type="meeting", source="auto", start_ts=base + 10, reason="standup")
+            db.end_session("meeting", base + 700)
             self.assertNotEqual(closed_id, open_id)
-            # Only the newly closed break is queued; the first is already stored.
+            # Only the newly closed session is queued; the first is already stored.
             self.assertEqual(db.sync_client_session_outbox(), 1)
             payload_two = json.loads(db.get_client_session_outbox_row(closed_id)["payload_json"])
-            self.assertEqual(payload_two["reason"], "tea")
+            self.assertEqual(payload_two["reason"], "standup")
             self.assertEqual(payload_two["isPause"], False)
             # Idempotent: a third scan queues nothing new.
             self.assertEqual(db.sync_client_session_outbox(), 0)
+
+    def test_a_closed_break_is_never_queued(self) -> None:
+        """Break/pause stays on this PC: the Server is never told about it."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            base = 1_764_000_000
+            break_id = db.start_session(session_type="break", source="tray", start_ts=base)
+            db.end_session("break", base + 600)
+
+            self.assertEqual(db.sync_client_session_outbox(), 0)
+            self.assertIsNone(db.get_client_session_outbox_row(break_id))
+
+    def test_a_break_queued_by_an_older_build_is_dropped(self) -> None:
+        """A pending break row left in the Outbox must not leak after upgrade."""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            base = 1_764_000_000
+            break_id = db.start_session(session_type="break", source="tray", start_ts=base)
+            db.end_session("break", base + 600)
+            # Simulate the row an older build would have queued.
+            conn = sqlite3.connect(db.db_path)
+            try:
+                conn.execute(
+                    "INSERT INTO remote_client_session_outbox "
+                    "(outbox_id, local_session_id, client_session_id, payload_json, state, "
+                    " attempt_count, created_at_utc, updated_at_utc) "
+                    "VALUES ('o1', ?, 'legacy:1', '{}', 'pending', 0, 'x', 'x')",
+                    (break_id,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+
+            self.assertEqual(db.sync_client_session_outbox(), 0)
+            self.assertIsNone(db.get_client_session_outbox_row(break_id))
 
     def test_two_installations_never_share_a_client_session_id(self) -> None:
         """INT-020: the same row id on two PCs used to overwrite each other."""
@@ -342,8 +384,8 @@ class TestClientSessionOutbox(unittest.TestCase):
         for name in ("pc1.db", "pc2.db"):
             with tempfile.TemporaryDirectory() as tmp_dir:
                 db = Database(Path(tmp_dir) / name)
-                session_id = db.start_session(session_type="break", source="tray", start_ts=1_764_000_000)
-                db.end_session("break", 1_764_000_060)
+                session_id = db.start_session(session_type="meeting", source="tray", start_ts=1_764_000_000)
+                db.end_session("meeting", 1_764_000_060)
                 self.assertEqual(db.sync_client_session_outbox(), 1)
                 conn = sqlite3.connect(db.db_path)
                 try:
@@ -359,16 +401,16 @@ class TestClientSessionOutbox(unittest.TestCase):
                 self.assertEqual(session_id, 1, "both installations start at row 1")
         self.assertEqual(len(set(keys)), 2, f"both PCs sent the same key: {keys}")
 
-    def test_breaks_past_the_scan_limit_are_still_queued(self) -> None:
-        """INT-032: 500 synced rows used to hide break 501 from the scan."""
+    def test_sessions_past_the_scan_limit_are_still_queued(self) -> None:
+        """INT-032: 500 synced rows used to hide session 501 from the scan."""
         import sqlite3
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             db = Database(Path(tmp_dir) / "data.db")
             base = 1_764_000_000
             for index in range(500):
-                db.start_session(session_type="break", source="tray", start_ts=base + index * 100)
-                db.end_session("break", base + index * 100 + 60)
+                db.start_session(session_type="meeting", source="tray", start_ts=base + index * 100)
+                db.end_session("meeting", base + index * 100 + 60)
             self.assertEqual(db.sync_client_session_outbox(), 500)
             conn = sqlite3.connect(db.db_path)
             try:
@@ -376,8 +418,8 @@ class TestClientSessionOutbox(unittest.TestCase):
                 conn.commit()
             finally:
                 conn.close()
-            newest = db.start_session(session_type="break", source="tray", start_ts=base + 500 * 100)
-            db.end_session("break", base + 500 * 100 + 60)
+            newest = db.start_session(session_type="meeting", source="tray", start_ts=base + 500 * 100)
+            db.end_session("meeting", base + 500 * 100 + 60)
 
             self.assertEqual(db.sync_client_session_outbox(), 1)
             row = db.get_client_session_outbox_row(newest)
@@ -410,8 +452,8 @@ class TestClientSessionOutbox(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp_dir:
             db = Database(Path(tmp_dir) / "data.db")
-            session_id = db.start_session(session_type="break", source="tray", start_ts=1_764_000_000)
-            db.end_session("break", 1_764_000_060)
+            session_id = db.start_session(session_type="meeting", source="tray", start_ts=1_764_000_000)
+            db.end_session("meeting", 1_764_000_060)
             db.sync_client_session_outbox()
             original = db.get_client_session_outbox_row(session_id)["client_session_id"]
             conn = sqlite3.connect(db.db_path)

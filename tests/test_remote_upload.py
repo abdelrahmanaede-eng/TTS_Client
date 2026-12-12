@@ -534,11 +534,11 @@ def test_retry_after_header_extends_the_backoff(tmp_path) -> None:
 
 
 # ---------------------------------------------------------------------------
-# INT-002: closed breaks are uploaded via POST client-sessions
+# INT-002: closed meetings/overtime are uploaded via POST client-sessions
 # ---------------------------------------------------------------------------
 
 
-def _closed_break(
+def _closed_meeting(
     db: Database,
     *,
     start: int = BASE,
@@ -546,17 +546,21 @@ def _closed_break(
     source: str = "tray",
     note: str = "",
     reason: str = "",
-    is_pause: bool = True,
 ) -> int:
+    """A closed session the client does upload.
+
+    Meetings (and overtime) are the only client-session types reported since
+    2026-12-12: break/pause stays on this PC, so it can no longer carry these
+    transport tests.
+    """
     session_id = db.start_session(
-        session_type="break",
+        session_type="meeting",
         source=source,
         start_ts=start,
         note=note,
         reason=reason,
-        is_pause=is_pause,
     )
-    db.end_session("break", end)
+    db.end_session("meeting", end)
     return int(session_id)
 
 
@@ -572,7 +576,7 @@ def _client_key(db: Database, session_id: int) -> str:
     """The ``<installation>:<rowId>`` key the Outbox gives this session.
 
     The key is not the bare row id any more (INT-020): two PCs, or a reinstall,
-    both start at row 1 and used to overwrite each other's breaks. The scan is
+    both start at row 1 and used to overwrite each other's sessions. The scan is
     idempotent, so calling it here only makes the row exist.
     """
     db.sync_client_session_outbox()
@@ -581,9 +585,9 @@ def _client_key(db: Database, session_id: int) -> str:
     return str(row["client_session_id"])
 
 
-def test_closed_break_is_enqueued_with_the_documented_payload(tmp_path: Path) -> None:
+def test_closed_session_is_enqueued_with_the_documented_payload(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    session_id = _closed_break(db, note=" rested ", reason="Fajr", is_pause=True)
+    session_id = _closed_meeting(db, note=" rested ", reason="Fajr")
     api = FakeApi()  # no acks: every item is held for retry, but the wire call is captured
 
     _uploader(db, api).send_client_sessions()
@@ -591,17 +595,18 @@ def test_closed_break_is_enqueued_with_the_documented_payload(tmp_path: Path) ->
     [item] = api.client_session_calls[0]
     assert item == {
         "clientSessionId": _client_key(db, session_id),
-        "type": "break",
+        "type": "meeting",
         "source": "tray",
         "startTs": BASE,
         "endTs": BASE + 600,
         "note": "rested",
         "reason": "Fajr",
-        "isPause": True,
+        "isPause": False,
     }
 
 
-def test_open_break_is_not_enqueued(tmp_path: Path) -> None:
+def test_a_break_is_never_uploaded(tmp_path: Path) -> None:
+    """Break/pause is local-only: no queued row, no wire call, closed or open."""
     db = _db(tmp_path)
     db.start_session(session_type="break", source="auto", start_ts=BASE)
     api = FakeApi()
@@ -609,10 +614,14 @@ def test_open_break_is_not_enqueued(tmp_path: Path) -> None:
     assert _uploader(db, api).send_client_sessions() == 0
     assert api.client_session_calls == []
 
+    db.end_session("break", BASE + 600)
+    assert _uploader(db, api).send_client_sessions() == 0
+    assert api.client_session_calls == []
 
-def test_closed_break_is_enqueued_only_once(tmp_path: Path) -> None:
+
+def test_closed_session_is_enqueued_only_once(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    _closed_break(db)
+    _closed_meeting(db)
     api = FakeApi(client_session_results=[_saved_client(_client_key(db, 1))])
     uploader = _uploader(db, api)
 
@@ -623,7 +632,7 @@ def test_closed_break_is_enqueued_only_once(tmp_path: Path) -> None:
 
 def test_saved_parks_the_row_as_synced(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    session_id = _closed_break(db)
+    session_id = _closed_meeting(db)
     api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id), "saved")])
     uploader = _uploader(db, api)
 
@@ -636,7 +645,7 @@ def test_saved_parks_the_row_as_synced(tmp_path: Path) -> None:
 
 def test_unchanged_parks_the_row_as_synced(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    session_id = _closed_break(db)
+    session_id = _closed_meeting(db)
     api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id), "unchanged")])
     uploader = _uploader(db, api)
 
@@ -646,7 +655,7 @@ def test_unchanged_parks_the_row_as_synced(tmp_path: Path) -> None:
 
 def test_refused_is_parked_final_and_not_resent(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    session_id = _closed_break(db)
+    session_id = _closed_meeting(db)
     api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id), "refused", "event_invalid")])
     uploader = _uploader(db, api)
 
@@ -661,7 +670,7 @@ def test_refused_is_parked_final_and_not_resent(tmp_path: Path) -> None:
 
 def test_transient_failure_retries_with_identical_bytes(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    session_id = _closed_break(db)
+    session_id = _closed_meeting(db)
     api = FakeApi(client_session_error=TrackerApiError(None, "network_error", "The ERP server is unavailable."))
     uploader = _uploader(db, api)
 
@@ -673,14 +682,14 @@ def test_transient_failure_retries_with_identical_bytes(tmp_path: Path) -> None:
     api.client_session_results = [_saved_client(_client_key(db, session_id))]
     assert uploader.send_client_sessions(force=True) == 1
     # The stored payload bytes were resent verbatim (the Server answers
-    # "unchanged" for a duplicate id, never double-counting the break).
+    # "unchanged" for a duplicate id, never double-counting the session).
     assert api.client_session_calls[1] == api.client_session_calls[0]
     assert db.get_client_session_outbox_row(session_id)["state"] == "synced"
 
 
 def test_rate_limited_client_session_honours_retry_after(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    _closed_break(db)
+    _closed_meeting(db)
     api = FakeApi(
         client_session_error=TrackerApiError(429, "rate_limited", "Too many requests.", retry_after_seconds=120)
     )
@@ -692,9 +701,9 @@ def test_rate_limited_client_session_honours_retry_after(tmp_path: Path) -> None
     assert db.get_due_client_session_outbox(limit=5, now_utc=_iso(BASE + 280), ignore_backoff=False)
 
 
-def test_edited_break_is_requeued_with_the_new_payload(tmp_path: Path) -> None:
+def test_edited_session_is_requeued_with_the_new_payload(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    session_id = _closed_break(db)
+    session_id = _closed_meeting(db)
     api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id))])
     uploader = _uploader(db, api)
     assert uploader.send_client_sessions() == 1
@@ -706,7 +715,7 @@ def test_edited_break_is_requeued_with_the_new_payload(tmp_path: Path) -> None:
 
 def test_upload_pending_reports_the_client_sessions_counter(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    session_id = _closed_break(db)
+    session_id = _closed_meeting(db)
     api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id))])
 
     counts = _uploader(db, api).upload_pending(force=True)
@@ -717,7 +726,7 @@ def test_orphaned_client_session_rows_are_dropped(tmp_path: Path) -> None:
     import sqlite3
 
     db = _db(tmp_path)
-    session_id = _closed_break(db)
+    session_id = _closed_meeting(db)
     api = FakeApi(client_session_results=[_saved_client(_client_key(db, session_id))])
     uploader = _uploader(db, api)
     assert uploader.send_client_sessions() == 1
@@ -737,7 +746,7 @@ def test_orphaned_client_session_rows_are_dropped(tmp_path: Path) -> None:
 
 def test_a_403_holds_the_batch_for_an_hour_not_a_day(tmp_path: Path) -> None:
     db = _db(tmp_path)
-    _closed_break(db)
+    _closed_meeting(db)
     api = FakeApi(
         client_session_error=TrackerApiError(
             403, "auth.forbidden", "Change your password in the phone app first."
@@ -757,7 +766,7 @@ def test_a_403_holds_the_batch_for_an_hour_not_a_day(tmp_path: Path) -> None:
 def test_a_successful_hello_releases_the_held_batch(tmp_path: Path) -> None:
     """One 403 then success: the rows go out on the next cycle after sign-in."""
     db = _db(tmp_path)
-    _closed_break(db)
+    _closed_meeting(db)
     api = FakeApi(
         client_session_error=TrackerApiError(403, "auth.forbidden", "Refused.")
     )
@@ -779,7 +788,7 @@ def test_a_locally_unreadable_payload_stays_parked(tmp_path: Path) -> None:
     import sqlite3
 
     db = _db(tmp_path)
-    _closed_break(db)
+    _closed_meeting(db)
     db.sync_client_session_outbox()
     conn = sqlite3.connect(db.db_path)
     try:

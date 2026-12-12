@@ -148,8 +148,9 @@ CREATE TABLE IF NOT EXISTS remote_event_outbox (
     updated_at_utc TEXT NOT NULL
 );
 
--- Client-session Outbox (INT-002): transport state for uploading closed break
--- sessions to POST api/Attendance/tracker/client-sessions. ``client_session_id``
+-- Client-session Outbox (INT-002): transport state for uploading closed meeting
+-- and overtime sessions to POST api/Attendance/tracker/client-sessions. Break
+-- sessions are local-only and are never queued here. ``client_session_id``
 -- is the sessions row id as text (protocol: "a resend updates"), and the
 -- payload bytes are built once and stored so a retry sends identical data.
 -- Unlike the Segment/Event outboxes, terminal rows are KEPT (state 'synced' /
@@ -1755,7 +1756,7 @@ class Database:
         self._execute_with_retry(op)
 
     # ------------------------------------------------------------------
-    # Client-session Outbox (INT-002): closed breaks -> POST client-sessions
+    # Client-session Outbox (INT-002): closed meetings/overtime -> POST client-sessions
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -1817,7 +1818,15 @@ class Database:
     #: Session types the Server builds a dashboard figure from. It used to be
     #: ``break`` alone, which is why the dashboard reported 0 meetings and 0
     #: overtime and no meeting was ever linked to a phone meeting log (INT-019).
-    _UPLOADED_CLIENT_SESSION_TYPES = ("break", "meeting", "overtime")
+    #: ``break`` is deliberately absent now: the product reports active work
+    #: only, so a break/pause session stays local and is never uploaded.
+    _UPLOADED_CLIENT_SESSION_TYPES = ("meeting", "overtime")
+
+    #: Types this build keeps to itself. They are not queued, and anything an
+    #: older build already queued is dropped before the drain (see
+    #: :meth:`sync_client_session_outbox`), so a break cannot leak out after the
+    #: change just because it was sitting in the Outbox.
+    _LOCAL_ONLY_CLIENT_SESSION_TYPES = ("break",)
 
     def sync_client_session_outbox(self, limit: int = 500) -> int:
         """Queue closed sessions that the Server has not accepted yet.
@@ -1827,7 +1836,9 @@ class Database:
         ('synced'/'terminal_refused') are re-queued only when the stored payload
         no longer matches the session (an edited note/reason/end must be
         re-reported; the Server overwrites on resend). Rows whose session no
-        longer exists are dropped. Returns the number of rows queued or
+        longer exists are dropped, and so are rows for a local-only type
+        (``break``), which this build never reports. Returns the number of rows
+        queued or
         re-queued.
 
         The unsent scan and the changed-row scan are **two queries** on purpose:
@@ -1849,6 +1860,27 @@ class Database:
             orphaned = max(0, cursor.rowcount)
             if orphaned:
                 logger.info("Dropped %d client-session Outbox rows with no session.", orphaned)
+
+            # 2. Rows an older build queued for a type this build keeps local
+            #    (break). They are deleted rather than left pending: a pending
+            #    row would be drained by the very next cycle and would report a
+            #    break the product no longer sends.
+            local_only_placeholders = ",".join("?" for _ in self._LOCAL_ONLY_CLIENT_SESSION_TYPES)
+            cursor.execute(
+                f"""
+                DELETE FROM remote_client_session_outbox
+                WHERE local_session_id IN (
+                    SELECT id FROM sessions WHERE session_type IN ({local_only_placeholders})
+                )
+                """,
+                tuple(self._LOCAL_ONLY_CLIENT_SESSION_TYPES),
+            )
+            dropped_local_only = max(0, cursor.rowcount)
+            if dropped_local_only:
+                logger.info(
+                    "Dropped %d queued local-only (break) client session(s).",
+                    dropped_local_only,
+                )
 
             prefix = self._client_session_prefix(conn)
 

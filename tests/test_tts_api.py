@@ -1268,3 +1268,48 @@ def test_employee_display_name_is_not_requested_without_a_user_id(
     without_id = TrackerAuthSession(session.profile, "access-token", None, None, "Employee One", session.email)
 
     assert tts_api.TrackerApiClient(without_id).get_employee_display_name() is None
+
+
+def test_list_my_overtime_requests_reads_the_employees_own_week(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The dashboard's Approvals card needs the requests and their status."""
+    captured: dict[str, object] = {}
+    response = [
+        {"id": 105, "status": "Pending", "category": "OvertimeDayOff", "workDate": "2026-12-12"},
+        {"id": 106, "status": "Approved", "category": "OvertimeDayOff", "workDate": "2026-12-12"},
+        "not-a-row",
+    ]
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["request"] = request
+        return _Response(response)
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+
+    rows = tts_api.TrackerApiClient(_session()).list_my_overtime_requests(
+        date(2026, 12, 5), date(2026, 12, 12)
+    )
+
+    request = captured["request"]
+    assert request.full_url == (
+        "https://apiv2.bussma.com/api/Attendance/overtime-requests/me"
+        "?from=2026-12-05&to=2026-12-12"
+    )
+    assert request.get_method() == "GET"
+    # Unreadable entries are dropped, never raised.
+    assert [row["id"] for row in rows] == [105, 106]
+
+
+def test_list_my_overtime_requests_unwraps_a_wrapped_reply(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        return _Response({"items": [{"id": 7, "status": "Rejected"}]})
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+
+    rows = tts_api.TrackerApiClient(_session()).list_my_overtime_requests(
+        date(2026, 12, 12), date(2026, 12, 12)
+    )
+    assert rows == [{"id": 7, "status": "Rejected"}]
