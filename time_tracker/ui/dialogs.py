@@ -359,7 +359,7 @@ def get_cursor_monitor_workarea() -> tuple[int, int, int, int] | None:
 UI_FONT_CANDIDATES = ("Segoe UI", "Tahoma", "Arial")
 _LRM = "\u200e"  # left-to-right mark
 _RLM = "\u200f"  # right-to-left mark
-_ASCII_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,:%/_\-+()]*[A-Za-z0-9]|[A-Za-z0-9]")
+_ASCII_RUN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 .,:%/_\-+]*[A-Za-z0-9]|[A-Za-z0-9]")
 _font_family_cache: str | None = None
 
 
@@ -405,13 +405,17 @@ def ui_font_family(lang: str = "en") -> str:
 
 
 def bidi_text(text: str, lang: str) -> str:
-    """Wrap Latin words and numbers with LRM so Arabic strings keep their order."""
+    """Wrap Latin words and numbers with LRM and anchor RTL lines with RLM."""
     if text is None:
         return text  # type: ignore[return-value]
     clean = str(text).replace(_LRM, "").replace(_RLM, "")
     if not is_rtl(lang):
         return clean
-    return _ASCII_RUN.sub(lambda m: f"{_LRM}{m.group(0)}{_LRM}", clean)
+    lines = []
+    for line in clean.split("\n"):
+        wrapped = _ASCII_RUN.sub(lambda m: f"{_LRM}{m.group(0)}{_LRM}", line)
+        lines.append(f"{_RLM}{wrapped}" if wrapped else "")
+    return "\n".join(lines)
 
 
 def selection_layout(kind: str, rtl: bool) -> list[tuple[str, dict[str, Any]]]:
@@ -1528,6 +1532,10 @@ def show_meeting_end_note_dialog_async(
             root.bind("<Return>", lambda e: on_save())
             root.protocol("WM_DELETE_WINDOW", on_skip)
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
 
         except Exception as exc:
@@ -1678,6 +1686,10 @@ def show_past_meeting_dialog_async(
             ).pack(side="left", padx=5)
 
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
 
         except Exception as exc:
@@ -1802,6 +1814,10 @@ def show_pause_dialog_async(
             root.bind("<Return>", lambda event: on_confirm())
             root.bind("<Escape>", lambda event: root.destroy())
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
 
         except Exception as exc:
@@ -2475,6 +2491,10 @@ def show_settings_dialog_async(
             root.bind("<Configure>", _resize_hints)
 
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
 
         except Exception as exc:
@@ -2583,6 +2603,10 @@ def show_update_dialog_async(
             root.protocol("WM_DELETE_WINDOW", do_later)
 
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
 
         except Exception as exc:
@@ -2738,6 +2762,10 @@ def show_download_progress_dialog(
             threading.Thread(target=worker, daemon=True).start()
 
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
 
         except Exception as exc:
@@ -2813,6 +2841,10 @@ def show_info_dialog_async(
             btn.pack(side="right")
 
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
 
         except Exception as exc:
@@ -2922,6 +2954,10 @@ def show_about_dialog_async(version: str = "1.2.0", lang: str = "en") -> None:
             close_btn.pack(side="right")
 
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
 
         except Exception as exc:
@@ -3787,6 +3823,10 @@ def show_status_summary_dialog_async(
             root.protocol("WM_DELETE_WINDOW", _close)
             root.bind("<Escape>", lambda _event: _close())
             apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
             root.lift()
             root.focus_force()
 

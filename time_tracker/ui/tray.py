@@ -3866,14 +3866,19 @@ class TrayApp:
             # Both rules can empty the list at once. The working-hours answer
             # comes first because it tells the employee to clock in and work —
             # the action they can actually take right now.
+            def _fmt_projects(items: list[str]) -> str:
+                if str(lang or "en").strip().lower().startswith("ar"):
+                    return "\n".join(f"• {item}" for item in items)
+                return ", ".join(items)
+
             if in_hours:
-                message = t("overtime.working_hours_blocked", lang, projects=", ".join(in_hours))
+                message = t("overtime.working_hours_blocked", lang, projects=_fmt_projects(in_hours))
             else:
                 hours = int(OVERTIME_WINDOW_MINUTES // 60)
                 message = t(
                     "overtime.shift_window_blocked",
                     lang,
-                    projects=", ".join(outside_window),
+                    projects=_fmt_projects(outside_window),
                     before=hours,
                     after=hours,
                 )

@@ -75,6 +75,16 @@ class TestBidiText(unittest.TestCase):
         twice = dialogs.bidi_text(once, "ar")
         self.assertEqual(once, twice)
 
+    def test_arabic_mixed_project_and_time_parens(self) -> None:
+        line = "• ai model (9:30 ص - 5:30 م)"
+        result = dialogs.bidi_text(line, "ar")
+        # Starts with RLM so the line keeps RTL base direction.
+        self.assertTrue(result.startswith("\u200f"))
+        # Parentheses must NOT be swallowed inside an LRM-wrapped ASCII run.
+        self.assertIn("\u200eai model\u200e", result)
+        self.assertIn("(\u200e9:30\u200e", result)
+        self.assertEqual(dialogs.bidi_text(result, "ar"), result)
+
     def test_empty_and_none(self) -> None:
         self.assertEqual(dialogs.bidi_text("", "ar"), "")
         self.assertIsNone(dialogs.bidi_text(None, "ar"))
