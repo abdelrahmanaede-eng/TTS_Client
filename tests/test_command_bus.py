@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -144,6 +145,14 @@ class TestTrackerUsesBus(unittest.TestCase):
             db = Database(Path(tmp) / "bus.db")
             tracker = ActivityTracker(db, Config(active_check_enabled=False))
             tracker.start()
+            # ``start()`` returns before the worker takes ownership, so a stop
+            # that arrives first would close inline and the assertion below
+            # would measure nothing. On a machine busy building the installer
+            # this test did fail that way once.
+            deadline = time.monotonic() + 5.0
+            while tracker._bus._owner_ident is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNotNone(tracker._bus._owner_ident, "the bus thread never started")
 
             closed_on: list[bool] = []
             original: Any = db.close_all_open_sessions
