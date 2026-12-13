@@ -166,17 +166,17 @@ def test_a_glance_is_not_a_meeting() -> None:
 
 
 def test_an_open_microphone_records_the_meeting_without_the_full_minute() -> None:
-    """A title plus a live microphone is a call: 60 s of silence was too long."""
+    """A title plus a live microphone is a call: joining one must register at once."""
     from time_tracker.core.meeting_detect import MeetingSignal
 
-    detector = MeetingDetector(min_seconds=60, grace_seconds=120)
+    detector = MeetingDetector(min_seconds=60, grace_seconds=20)
     signal = MeetingSignal(
         provider="Google Meet", app_name="chrome.exe", surface="browser", mic_confirmed=True
     )
 
     assert detector.update(1_000, signal) == []
-    assert detector.update(1_010, signal) == []
-    transitions = detector.update(1_015, signal)
+    assert detector.update(1_005, signal) == [], "half a tick is not a call yet"
+    transitions = detector.update(1_010, signal)
     assert [t.action for t in transitions] == ["start"]
     # Still backdated to the first sighting.
     assert transitions[0].ts == 1_000

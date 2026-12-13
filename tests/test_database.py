@@ -33,6 +33,33 @@ class TestConfig(unittest.TestCase):
             # File should now contain valid JSON
             self.assertNotIn('"work_start"', cfg_path.read_text(encoding="utf-8"))
 
+    def test_the_old_meeting_windows_are_migrated(self) -> None:
+        """60 s / 120 s were the pre-1.7.7 defaults, never a Settings choice.
+
+        Left in place they kept a joined call invisible for a whole minute and
+        delayed the "meeting ended" prompt by two (owner, 2026-12-13).
+        """
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = Path(tmp_dir) / "config.json"
+            cfg_path.write_text(
+                '{"meeting_min_seconds": 60, "meeting_end_grace_seconds": 120}',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.meeting_min_seconds, 20)
+            self.assertEqual(cfg.meeting_end_grace_seconds, 20)
+
+    def test_a_chosen_meeting_window_is_kept(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = Path(tmp_dir) / "config.json"
+            cfg_path.write_text(
+                '{"meeting_min_seconds": 45, "meeting_end_grace_seconds": 90}',
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.meeting_min_seconds, 45)
+            self.assertEqual(cfg.meeting_end_grace_seconds, 90)
+
 
 class TestDatabase(unittest.TestCase):
     def test_remote_work_session_snapshot_round_trip(self) -> None:

@@ -16,7 +16,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "1.7.6"
+APP_VERSION = "1.7.7"
 DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/abdelrahmanaede-eng/TimeTracker-Updates/main/version.json"
 
 #: Levels accepted by ``logging_setup`` / ``log_level`` in config.json.
@@ -32,6 +32,22 @@ DEFAULT_GRACE_PERIOD_SECONDS = 180
 #: Pre-2026-12 default (5 min). The key was never user-editable, so a stored 300
 #: is a stale default rather than a choice and is normalised on load.
 LEGACY_GRACE_PERIOD_SECONDS = 300
+
+#: How long a meeting must stay on screen before it is recorded. Twenty seconds
+#: is two ticks: the owner's complaint was that joining a call went unnoticed for
+#: a whole minute ("معرفش ان انا دخلت علطول اخد وقت"). A meeting whose microphone
+#: is already open needs only :data:`meeting_detect.MIC_CONFIRMED_MIN_SECONDS`.
+DEFAULT_MEETING_MIN_SECONDS = 20
+#: The pre-1.7.7 default (60 s), never exposed in Settings — a stored 60 is the
+#: old default, not a choice, and is normalised on load.
+LEGACY_MEETING_MIN_SECONDS = 60
+#: How long the meeting may be unseen before it is closed. Twenty seconds: the
+#: owner asked for the "meeting ended" prompt at the moment the call ends, not
+#: two minutes later. Alt-tabbing no longer needs a long grace, because every
+#: visible window is inspected and an open microphone keeps the call alive.
+DEFAULT_MEETING_END_GRACE_SECONDS = 20
+#: The pre-1.7.7 default (120 s), normalised on load for the same reason.
+LEGACY_MEETING_END_GRACE_SECONDS = 120
 
 DEFAULT_DASHBOARD_THEME = "light"
 DASHBOARD_THEMES: tuple[str, ...] = ("light", "dark", "warm")
@@ -52,9 +68,9 @@ DEFAULT_CONFIG: dict[str, Any] = {
     #: a meeting session. Local only: the Server never receives these sessions.
     "meeting_auto_detect": True,
     #: How long a meeting must stay on screen before it is recorded.
-    "meeting_min_seconds": 60,
-    #: How long the meeting may be off screen before it is closed (alt-tab grace).
-    "meeting_end_grace_seconds": 120,
+    "meeting_min_seconds": DEFAULT_MEETING_MIN_SECONDS,
+    #: How long the meeting may be off screen before it is closed.
+    "meeting_end_grace_seconds": DEFAULT_MEETING_END_GRACE_SECONDS,
     "enable_retention_cleanup": True,
     "retention_days": 90,
     "active_check_enabled": True,
@@ -173,9 +189,9 @@ class Config:
     #: Detect a meeting (native client or browser tab) and record it locally.
     meeting_auto_detect: bool = True
     #: Seconds a meeting must stay on screen before it is recorded.
-    meeting_min_seconds: int = 60
+    meeting_min_seconds: int = DEFAULT_MEETING_MIN_SECONDS
     #: Seconds the meeting may be off screen before it is closed.
-    meeting_end_grace_seconds: int = 120
+    meeting_end_grace_seconds: int = DEFAULT_MEETING_END_GRACE_SECONDS
     enable_retention_cleanup: bool = True
     retention_days: int = 90
     active_check_enabled: bool = True
@@ -257,6 +273,25 @@ def load_config(path: Path | None = None) -> Config:
         if stored_grace == LEGACY_GRACE_PERIOD_SECONDS:
             stored_grace = DEFAULT_GRACE_PERIOD_SECONDS
 
+        # Same treatment for the two meeting windows: neither was ever exposed in
+        # Settings, so a stored 60 / 120 is the pre-1.7.7 default and not an
+        # operator choice. Left alone they would keep a joined call invisible for
+        # a minute and delay the "meeting ended" prompt by two.
+        try:
+            stored_meeting_min = int(merged.get("meeting_min_seconds", DEFAULT_MEETING_MIN_SECONDS))
+        except (TypeError, ValueError):
+            stored_meeting_min = DEFAULT_MEETING_MIN_SECONDS
+        if stored_meeting_min == LEGACY_MEETING_MIN_SECONDS:
+            stored_meeting_min = DEFAULT_MEETING_MIN_SECONDS
+        try:
+            stored_meeting_grace = int(
+                merged.get("meeting_end_grace_seconds", DEFAULT_MEETING_END_GRACE_SECONDS)
+            )
+        except (TypeError, ValueError):
+            stored_meeting_grace = DEFAULT_MEETING_END_GRACE_SECONDS
+        if stored_meeting_grace == LEGACY_MEETING_END_GRACE_SECONDS:
+            stored_meeting_grace = DEFAULT_MEETING_END_GRACE_SECONDS
+
         cfg = Config(
             grace_period_seconds=stored_grace,
             tick_interval_seconds=int(merged.get("tick_interval_seconds", 5)),
@@ -270,8 +305,8 @@ def load_config(path: Path | None = None) -> Config:
             # like the owner's build. A stored ``false`` is the explicit opt-out.
             enable_window_context=bool(merged.get("enable_window_context", True)),
             meeting_auto_detect=bool(merged.get("meeting_auto_detect", True)),
-            meeting_min_seconds=max(10, min(1800, int(merged.get("meeting_min_seconds", 60)))),
-            meeting_end_grace_seconds=max(0, min(900, int(merged.get("meeting_end_grace_seconds", 120)))),
+            meeting_min_seconds=max(10, min(1800, stored_meeting_min)),
+            meeting_end_grace_seconds=max(0, min(900, stored_meeting_grace)),
             enable_retention_cleanup=bool(merged.get("enable_retention_cleanup", True)),
             retention_days=max(0, int(merged.get("retention_days", 90))),
             active_check_enabled=bool(merged.get("active_check_enabled", True)),
