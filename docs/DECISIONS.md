@@ -4576,3 +4576,66 @@ tick and the title-only start after 10 s; the stickiness test pins its own
 `test_database.py`: the migration accepts both stored defaults (60 and 20) and
 keeps a chosen value.
 Full suite: 1262 passed.
+
+## 92. A night clock-in showed no confirmation card (2026-12-14)
+
+### Report
+
+> «حدثت البرنامج حاليا بس بعمل clockin مش بيجيلي الرسالة بتاعة ال dialog ان اناعامل clockin لية»
+
+After installing 1.7.9 the owner clocked in from the phone at 00:17 local and
+ again at 00:17:57, and no green "You are now working Remote" card appeared.
+
+### Evidence
+
+The 1.7.9 log shows the Server *did* open and close both sessions and the Desktop
+ did record them:
+
+```
+2026-12-14 00:17:16 Server capture eligibility: eligible=True reason=attendance (shift=False attendance=True overtime=False)
+2026-12-14 00:17:47 Server closed remote session 180 (reason=employeeClockOut, source=manual)
+2026-12-14 00:17:57 Server capture eligibility: eligible=True reason=attendance (shift=False attendance=True overtime=False)
+```
+
+There is no `MissingClockin: … -> REMOTE_ACTIVE` line at all, so no
+ `on_state_changed` callback fired and `_show_remote_active_banner()` was never
+ called. The shift window in the same log is `09:30 -> 17:00 local`; at 00:17
+ `result.shift_active=False`.
+
+### Root cause
+
+`MissingClockinStateMachine._compute_state()` checked `if not shift_active`
+ **before** `if remote_session_active`. Outside the window it returned `IDLE`
+ (or `SHIFT_ENDED` from `REMOTE_ACTIVE`) without ever looking at the open
+ session — even though recording follows the session and explicitly continues
+ past the window's end and across midnight (USER_GUIDE, remote recording).
+ The shift gate belongs to the *missing clock-in prompt*, not to the card that
+ confirms a Server session.
+
+### Change
+
+- `_compute_state()` now decides `remote_session_active` first. An open remote
+  session always yields `REMOTE_ACTIVE` — at 00:17, on a day off, and at 17:01
+  when the window has ended but the phone session is still open. The banner
+  then closes on the clock-out, as in §50.
+- An on-site/mission attendance outside the window still yields `IDLE`: no
+  false "working Remote" card (§63) and no clock-in nag, because the employee
+  already clocked in.
+
+### Consequences
+
+- A clock-in from the phone paints the same confirmation card at any hour, and
+  the card's `Started at` still comes from the session's own check-in, not from
+  the moment the Desktop noticed it.
+- The missing clock-in prompt stays gated on the shift window; nothing asks an
+  employee to clock in outside their hours.
+
+### Tests
+
+`tests/test_missing_clockin_state.py` (+3): a 00:17 remote clock-in produces
+ `REMOTE_ACTIVE` with the session's check-in time, a session remains
+ `REMOTE_ACTIVE` after the window ends and goes to `SHIFT_ENDED` on clock-out,
+ and an on-site clock-in outside the window stays `IDLE` with no remote record.
+`tests/test_server_parity.py` gained the same local-midnight skip its neighbour
+ already had: run at 00:24 local (22:24 UTC) it failed on a day-boundary clip,
+ unrelated to this change. Full suite: **1266 passed, 1 skipped**.

@@ -42,6 +42,70 @@ class TestBasicTransitions:
             project_name="Project A",
         ) == MCState.REMOTE_ACTIVE
 
+    def test_remote_clock_in_outside_shift_still_shows_the_card(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        """A 00:17 clock-in needs the same card as one at 10:17 (§92).
+
+        The shift window gates the *missing clock-in prompt*, not the card
+        that confirms the Server opened a remote session. Recording follows
+        the session, so the confirmation must follow it too.
+        """
+        assert sm.evaluate(
+            shift_active=False,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=True,
+            attendance_id="att-night",
+            project_name="ai model",
+            started_at_utc="2026-12-13T22:17:00+00:00",
+        ) == MCState.REMOTE_ACTIVE
+        info = sm.remote_active_info
+        assert info is not None
+        assert info.attendance_id == "att-night"
+        assert info.started_at_utc == "2026-12-13T22:17:00+00:00"
+
+    def test_remote_session_outlives_the_shift_window(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        """At 17:01 an open session is still open: keep its card (§92)."""
+        sm.evaluate(
+            shift_active=True,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=True,
+            attendance_id="att-late",
+            project_name="ai model",
+        )
+        assert sm.evaluate(
+            shift_active=False,
+            attendance_active=True,
+            remote_session_active=True,
+            tracker_allowed=True,
+            attendance_id="att-late",
+            project_name="ai model",
+        ) == MCState.REMOTE_ACTIVE
+        # Closing it *after* the window ends is what finishes the flow.
+        assert sm.evaluate(
+            shift_active=False,
+            attendance_active=False,
+            remote_session_active=False,
+            tracker_allowed=True,
+        ) == MCState.SHIFT_ENDED
+
+    def test_on_site_clock_in_outside_shift_stays_silent(
+        self, sm: MissingClockinStateMachine
+    ) -> None:
+        """No remote session, no shift: no green card and no prompt."""
+        assert sm.evaluate(
+            shift_active=False,
+            attendance_active=True,
+            remote_session_active=False,
+            tracker_allowed=True,
+            attendance_id="att-onsite-night",
+        ) == MCState.IDLE
+        assert sm.remote_active_info is None
+
     def test_on_site_attendance_is_not_remote_active(
         self, sm: MissingClockinStateMachine
     ) -> None:

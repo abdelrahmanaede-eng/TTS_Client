@@ -200,8 +200,10 @@ def test_open_session_window_ends_at_now() -> None:
 
 def test_get_day_metrics_uses_the_attendance_window() -> None:
     with tempfile.TemporaryDirectory() as tmp:
-        day = date.today()
         clock_in_dt = datetime.now(timezone.utc) - timedelta(minutes=30)
+        day = clock_in_dt.astimezone().date()
+        if day != datetime.now(timezone.utc).astimezone().date():
+            pytest.skip("the last 30 minutes cross local midnight")
         clock_in = int(clock_in_dt.timestamp())
         now = int(datetime.now(timezone.utc).timestamp())
 

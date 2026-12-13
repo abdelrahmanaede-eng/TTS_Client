@@ -491,7 +491,30 @@ class MissingClockinStateMachine:
         project whose ``Project.TrackerAllowed`` reads false gets the same card
         and the same Segments as any other. The parameter stays because the tray
         still reports the flag in the context it hands to the banner.
+
+        A live remote session is decided **before** the shift window: the card
+        describes that session, and the Desktop keeps recording it past the
+        window's end (USER_GUIDE, remote recording). Gating it on
+        ``shift_active`` left a night clock-in — and a session still open at
+        17:01 — with no card at all (2026-12-14, decision §92).
         """
+        if remote_session_active:
+            # E16: the Server always wins over a local opt-out — and over a
+            # dismissal, which was only ever "not now". A live remote session
+            # also supersedes the record of an earlier automatic close.
+            self.clear_dismissed()
+            self.clear_auto_closed()
+            if attendance_id:
+                # The check-in time is the session's, not the banner's: a
+                # session that has been open for five hours must not read as
+                # "Duration: 00:00:20" just because the app was restarted.
+                self._remote_active = RemoteActiveRecord(
+                    attendance_id=attendance_id,
+                    project_name=project_name,
+                    started_at_utc=started_at_utc or datetime.now(timezone.utc).isoformat(),
+                )
+            return MCState.REMOTE_ACTIVE
+
         if not shift_active:
             if self._state in (
                 MCState.MISSING_CLOCKIN_PROMPTED,
@@ -512,23 +535,6 @@ class MissingClockinStateMachine:
             ):
                 return MCState.SHIFT_ENDED
             return MCState.IDLE
-
-        if remote_session_active:
-            # E16: the Server always wins over a local opt-out — and over a
-            # dismissal, which was only ever "not now". A live remote session
-            # also supersedes the record of an earlier automatic close.
-            self.clear_dismissed()
-            self.clear_auto_closed()
-            if attendance_id:
-                # The check-in time is the session's, not the banner's: a
-                # session that has been open for five hours must not read as
-                # "Duration: 00:00:20" just because the app was restarted.
-                self._remote_active = RemoteActiveRecord(
-                    attendance_id=attendance_id,
-                    project_name=project_name,
-                    started_at_utc=started_at_utc or datetime.now(timezone.utc).isoformat(),
-                )
-            return MCState.REMOTE_ACTIVE
 
         if attendance_active:
             # An attendance is open, but the hub carries no remote session: an

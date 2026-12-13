@@ -431,6 +431,16 @@ The `What's changed` sections below are **historical release notes**: their test
   certificate secures the update channel but does not clear a fresh-install block.
   `tests/test_update_signing.py` (25).
 
+## What's changed in 1.7.10 (2026-12-14)
+
+- **A clock-in outside the shift window shows its confirmation card again.**
+  The state machine checked the shift window before the live remote session, so
+  a 00:17 phone clock-in was recorded but never painted the green "You are now
+  working Remote" card — and the card also vanished at 17:01 while the phone
+  session was still open. The session now wins: the card appears at any hour,
+  uses the session's own check-in time, and closes on clock-out. On-site
+  attendance outside the window stays silent. `docs/DECISIONS.md` §92.
+
 ## What's changed in 1.4.8
 
 - **The Server now owns the presence-check cadence.** `presenceCheckMinutes` was parsed from
