@@ -3834,13 +3834,43 @@ def show_status_summary_dialog_async(
 # Remote Meeting Project-Switch Dialogs (Start & End)
 # =====================================================================
 
+def remote_meeting_other_projects(
+    current_project_name: str,
+    remote_projects: list[tuple[int, str]],
+    current_project_id: int | None = None,
+) -> list[tuple[int, str]]:
+    """Projects offered after "another project" — never the current one.
+
+    Choosing the project the employee is already clocked into used to clock
+    out and straight back in on the same attendance. That is not a switch:
+    it manufactures a fresh session (and a fresh meeting boundary) without
+    changing project, so the option must not be offered at all. When the
+    current project id is unknown, fall back to matching by name.
+    """
+    if current_project_id is not None:
+        return [
+            (pid, name)
+            for pid, name in remote_projects
+            if pid != current_project_id
+        ]
+    return [
+        (pid, name)
+        for pid, name in remote_projects
+        if name != current_project_name
+    ]
+
+
 def show_remote_meeting_start_dialog_async(
     current_project_name: str,
     remote_projects: list[tuple[int, str]],
     on_result: Callable[[str, int | None, str | None], None],
     lang: str = "en",
+    current_project_id: int | None = None,
 ) -> None:
     """Ask whether a detected meeting belongs to the current remote project or another.
+
+    ``current_project_id`` hides the active project from the "another project"
+    picker, so the dialog cannot produce a no-op clock-out/clock-in on it.
 
     ``on_result(choice, project_id, project_name)`` receives:
     - ``("same", None, None)``
@@ -3894,7 +3924,10 @@ def show_remote_meeting_start_dialog_async(
 
             picker_frame = tk.Frame(frame, bg=UI.bg)
             not_in_list_label = t("remote_meeting_not_in_list", lang)
-            option_labels = [name for _pid, name in remote_projects] + [not_in_list_label]
+            other_projects = remote_meeting_other_projects(
+                current_project_name, remote_projects, current_project_id
+            )
+            option_labels = [name for _pid, name in other_projects] + [not_in_list_label]
             selected_var = tk.StringVar(value=option_labels[0] if option_labels else not_in_list_label)
 
             tk.Label(
@@ -3934,7 +3967,7 @@ def show_remote_meeting_start_dialog_async(
                 if chosen == not_in_list_label:
                     _finish("unlisted", None, None)
                     return
-                for pid, name in remote_projects:
+                for pid, name in other_projects:
                     if name == chosen:
                         _finish("switch", pid, name)
                         return
@@ -4013,6 +4046,29 @@ def show_remote_meeting_start_dialog_async(
     dispatch_to_ui(_show)
 
 
+def remote_meeting_end_mode(
+    mode: str,
+    prev_project_name: str | None,
+    curr_project_name: str | None,
+    prev_project_id: int | None = None,
+    curr_project_id: int | None = None,
+) -> str:
+    """Treat a "switched" meeting that ended on the same project as "same".
+
+    A session left over from the old same-project clock-out/clock-in path can
+    reach the end dialog with ``mode="switched"`` while both projects are the
+    same. Offering both "return to X" and "continue on X" there is misleading,
+    and "return" would close and reopen the very same attendance.
+    """
+    if mode != "switched":
+        return mode
+    if prev_project_id is not None and curr_project_id is not None:
+        same = str(prev_project_id) == str(curr_project_id)
+    else:
+        same = bool(prev_project_name) and prev_project_name == curr_project_name
+    return "same" if same else mode
+
+
 def show_remote_meeting_end_dialog_async(
     mode: str,
     prev_project_name: str | None,
@@ -4021,10 +4077,15 @@ def show_remote_meeting_end_dialog_async(
     on_result: Callable[[str, int | None, str | None], None],
     lang: str = "en",
     timeout_seconds: int = 120,
+    prev_project_id: int | None = None,
+    curr_project_id: int | None = None,
 ) -> None:
     """Prompt when a meeting ends in remote mode, with a 120s auto-clock-out timeout.
 
-    ``mode`` is ``"same"``, ``"switched"``, or ``"unlisted"``.
+    ``mode`` is ``"same"``, ``"switched"``, or ``"unlisted"``. A nominal switch
+    between the same project is collapsed to ``"same"`` so the dialog never
+    offers two equivalent choices (or a needless clock-out/clock-in).
+
     ``on_result(action, project_id, project_name)`` receives:
     - ``("return_prev", None, None)``
     - ``("keep_curr", None, None)``
@@ -4034,6 +4095,10 @@ def show_remote_meeting_end_dialog_async(
     if not is_tkinter_available():
         on_result("clockout", None, None)
         return
+
+    effective_mode = remote_meeting_end_mode(
+        mode, prev_project_name, curr_project_name, prev_project_id, curr_project_id
+    )
 
     def _show() -> None:
         closed = False
@@ -4063,14 +4128,14 @@ def show_remote_meeting_end_dialog_async(
                 anchor="w",
             ).pack(fill="x", pady=(0, 6))
 
-            if mode == "switched":
+            if effective_mode == "switched":
                 prompt_text = t(
                     "remote_meeting_end_prompt_switched",
                     lang,
                     prev=prev_project_name or "-",
                     curr=curr_project_name or "-",
                 )
-            elif mode == "unlisted":
+            elif effective_mode == "unlisted":
                 prompt_text = t("remote_meeting_end_prompt_unlisted", lang)
             else:
                 prompt_text = t(
@@ -4114,7 +4179,7 @@ def show_remote_meeting_end_dialog_async(
                 except Exception as exc:
                     logger.error("Error in remote meeting end callback: %s", exc)
 
-            if mode == "unlisted":
+            if effective_mode == "unlisted":
                 not_in_list_label = t("remote_meeting_not_in_list", lang)
                 option_labels = [name for _pid, name in remote_projects] + [not_in_list_label]
                 selected_var = tk.StringVar(
@@ -4155,7 +4220,7 @@ def show_remote_meeting_end_dialog_async(
             else:
                 btn_frame = tk.Frame(frame, bg=UI.bg)
                 btn_frame.pack(fill="x", pady=(4, 0))
-                if mode == "switched":
+                if effective_mode == "switched":
                     tk.Button(
                         btn_frame,
                         text=t("remote_meeting_return_prev", lang, prev=prev_project_name or "-"),
@@ -4172,9 +4237,9 @@ def show_remote_meeting_end_dialog_async(
                 tk.Button(
                     btn_frame,
                     text=t("remote_meeting_keep_curr", lang, curr=curr_project_name or "-"),
-                    font=("Segoe UI", 9, "bold" if mode != "switched" else "normal"),
-                    bg=UI.accent if mode != "switched" else UI.surface_3,
-                    fg="#ffffff" if mode != "switched" else UI.text,
+                    font=("Segoe UI", 9, "bold" if effective_mode != "switched" else "normal"),
+                    bg=UI.accent if effective_mode != "switched" else UI.surface_3,
+                    fg="#ffffff" if effective_mode != "switched" else UI.text,
                     relief="flat",
                     padx=10,
                     pady=5,

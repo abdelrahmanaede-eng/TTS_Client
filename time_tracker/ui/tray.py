@@ -4456,6 +4456,23 @@ class TrayApp:
                         )
                         return
                     if choice == "switch" and new_pid is not None:
+                        # The picker hides the active project, but a stale
+                        # dialog, a duplicate option, or a direct callback
+                        # must not be able to clock out and straight back in
+                        # on the very same project: that is not a switch, it
+                        # just manufactures a fresh attendance/session.
+                        with self._remote_meeting_lock:
+                            state = self._remote_meeting_state
+                            active_pid = state.get("curr_project_id") if state else None
+                        if (orig_pid is not None and str(new_pid) == str(orig_pid)) or (
+                            active_pid is not None and str(new_pid) == str(active_pid)
+                        ):
+                            logger.info(
+                                "Meeting switch ignored: project %s is already the active "
+                                "remote project; no clock-out/clock-in.",
+                                new_pid,
+                            )
+                            return
                         self._meeting_clock_out_remote(
                             orig_att_id,
                             f"Switching to meeting on project {new_pname or new_pid}",
@@ -4471,7 +4488,11 @@ class TrayApp:
                 threading.Thread(target=_worker, daemon=True, name="MeetingStartSwitch").start()
 
             show_remote_meeting_start_dialog_async(
-                orig_pname, options, _handle_choice, lang=lang
+                orig_pname,
+                options,
+                _handle_choice,
+                lang=lang,
+                current_project_id=orig_pid,
             )
 
         self._load_auto_clockin_options(_on_options)
@@ -4490,6 +4511,7 @@ class TrayApp:
         orig_pid = state.get("orig_project_id")
         orig_pname = state.get("orig_project_name")
         curr_att_id = state.get("curr_attendance_id")
+        curr_pid = state.get("curr_project_id")
         curr_pname = state.get("curr_project_name")
 
         def _on_options(options: list[tuple[int, str]], _err: str | None) -> None:
@@ -4498,6 +4520,16 @@ class TrayApp:
                     if action == "keep_curr":
                         return
                     if action == "return_prev" and orig_pid is not None:
+                        # "Return" is only meaningful when the meeting ran on
+                        # a different project. A same-project pair would just
+                        # close and reopen the same attendance for no reason.
+                        if curr_pid is not None and str(orig_pid) == str(curr_pid):
+                            logger.info(
+                                "Meeting end ignored: project %s is already the active "
+                                "remote project; no clock-out/clock-in.",
+                                orig_pid,
+                            )
+                            return
                         if curr_att_id:
                             self._meeting_clock_out_remote(
                                 str(curr_att_id),
@@ -4506,6 +4538,14 @@ class TrayApp:
                         self._meeting_clock_in_remote(int(orig_pid), orig_pname)
                         return
                     if action == "project" and chosen_pid is not None:
+                        if (
+                            mode != "unlisted"
+                            and curr_pid is not None
+                            and str(chosen_pid) == str(curr_pid)
+                        ):
+                            # Still clocked into that project — a clock-in
+                            # here would be a duplicate, not a continuation.
+                            return
                         self._meeting_clock_in_remote(int(chosen_pid), chosen_pname)
                         return
                     if action == "clockout":
@@ -4524,6 +4564,8 @@ class TrayApp:
                 on_result=_handle_end,
                 lang=lang,
                 timeout_seconds=120,
+                prev_project_id=orig_pid,
+                curr_project_id=curr_pid,
             )
 
         self._load_auto_clockin_options(_on_options)
