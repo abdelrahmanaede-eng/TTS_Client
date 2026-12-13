@@ -4639,3 +4639,46 @@ There is no `MissingClockin: … -> REMOTE_ACTIVE` line at all, so no
 `tests/test_server_parity.py` gained the same local-midnight skip its neighbour
  already had: run at 00:24 local (22:24 UTC) it failed on a day-boundary clip,
  unrelated to this change. Full suite: **1266 passed, 1 skipped**.
+
+## 92. The activity row follows the call, the app row follows the app (2026-12-14)
+
+### Report
+
+*"ظاهر الميتنج 1 دقيقة بس وبعد كدا عمل لية ... المفروض كل اللي فوق يبقي ميتنج
+طالما متقفلش وتحت يبقي ال activity خلال الميتنج."* — an open Meet call showed
+one red minute (the minute Meet was in front) and green "work" for the rest,
+because the Segments were labelled a meeting only when their own `context` was
+a provider name.
+
+### Change
+
+- `RemoteSegmentCollector` now asks the local `sessions` table which sessions
+  overlap each chunk. Any chunk inside a `meeting` session is sent with
+  `isMeeting: true`, whether the foreground app was Chrome, VS Code or WhatsApp.
+  The provider is read from the closed vocabulary in the session note (localized
+  notes included); a meeting with no known provider still sets the flag.
+- `segment_wire_payload` sends `isMeeting` without a `context` for those chunks.
+  The old payload for browser segments is byte-for-byte unchanged, and a Server
+  that has not advertised `activityContextEnabled` receives neither field —
+  `include_context` stays the gate.
+- `application` and `context` still describe what was really in front, so the
+  app chain below the activity row answers a different question.
+
+### Consequence
+
+The two rows of the dashboard timeline now answer the two questions the owner
+asked for: **was I in a call?** (top row, the whole open window) and **what was I
+using inside it?** (bottom row, unchanged). Worked Time stays net of meetings,
+so minutes inside a call are not counted as ordinary work — that was already the
+rule (§85).
+
+Not retroactive: Segments already uploaded for the current call keep the label
+they were sent with. The change applies to Segments collected after the update,
+so a newly started meeting shows the full span.
+
+### Tests
+
+`test_remote_capture.py` (+3): a meeting window with Code.exe and WhatsApp in
+front marks every Segment with `isMeeting: true` and `meetingProvider: Google
+Meet` while keeping both applications; no meeting means no flag; a Server
+without `activityContextEnabled` gets neither field. Full suite: 1267 passed.

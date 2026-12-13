@@ -98,6 +98,67 @@ def test_successive_collection_passes_never_overlap(tmp_path: Path) -> None:
     assert rows[0]["original_end_epoch"] <= rows[1]["original_start_epoch"]
 
 
+def test_a_meeting_window_marks_every_segment_even_with_another_app_in_front(
+    tmp_path: Path,
+) -> None:
+    """The activity-state row follows the call; the app row follows the app.
+
+    The owner left a Meet call open while using other windows and saw only the
+    one minute where Meet was in front marked as a meeting. Every Segment
+    inside the open session must carry ``isMeeting: true`` while keeping its
+    real ``application``/``context``.
+    """
+    db = _db(tmp_path)
+    _open_session(db)
+    db.start_session("meeting", "auto", BASE, note="اجتماع · Google Meet على chrome.exe")
+    _record(db, BASE, "Code.exe")
+    _record(db, BASE + 30, "WhatsApp.Root.exe")
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180, include_context=True)
+    session = db.get_active_remote_work_session()
+    assert collector.collect(BASE + 300, session) >= 1
+
+    rows = sorted(
+        db.get_due_remote_segment_outbox(), key=lambda row: row["original_start_epoch"]
+    )
+    assert rows
+    for row in rows:
+        payload = json.loads(row["payload_json"])
+        assert payload["isMeeting"] is True
+        assert payload["meetingProvider"] == "Google Meet"
+    assert {row["application"] for row in rows} == {"Code.exe", "WhatsApp.Root.exe"}
+
+
+def test_no_meeting_session_means_no_meeting_flag(tmp_path: Path) -> None:
+    db = _db(tmp_path)
+    _open_session(db)
+    _record(db, BASE, "Code.exe")
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180, include_context=True)
+    session = db.get_active_remote_work_session()
+    assert collector.collect(BASE + 300, session) == 1
+    [row] = db.get_due_remote_segment_outbox()
+    payload = json.loads(row["payload_json"])
+    assert payload.get("isMeeting", False) is False
+    assert "meetingProvider" not in payload
+
+
+def test_meeting_flag_is_not_sent_to_a_server_without_activity_context(tmp_path: Path) -> None:
+    """``activityContextEnabled`` is the capability gate for the new fields."""
+    db = _db(tmp_path)
+    _open_session(db)
+    db.start_session("meeting", "auto", BASE, note="Meeting · Google Meet on chrome.exe")
+    _record(db, BASE, "Code.exe")
+
+    collector = RemoteSegmentCollector(db, grace_seconds=180, include_context=False)
+    session = db.get_active_remote_work_session()
+    assert collector.collect(BASE + 300, session) == 1
+    [row] = db.get_due_remote_segment_outbox()
+    payload = json.loads(row["payload_json"])
+    assert "isMeeting" not in payload
+    assert "meetingProvider" not in payload
+
+
 def test_a_prohibited_session_still_collects(tmp_path: Path) -> None:
     """Decision 1a: ``trackerAllowed`` no longer gates Segment collection.
 

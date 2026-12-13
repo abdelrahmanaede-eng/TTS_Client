@@ -9,9 +9,15 @@ application Segments for the *active Server Remote Work session only*:
   the same logical step, so a crash cannot lose it;
 - it advances a persisted cursor so a restart never duplicates a Segment.
 
-When the authoritative session has ``trackerAllowed == false`` nothing is
-collected for it and :meth:`discard` removes everything already held for that
-attendance session (contract Appendix C.1).
+A meeting is a property of the *time window*, not of the foreground app: when a
+meeting session is open, every Segment inside it carries ``isMeeting: true``
+even if VS Code or WhatsApp was in front. The ``application``/``context`` fields
+still describe what the employee actually used, so the timeline can show both
+the call and the activity inside it.
+
+``trackerAllowed`` used to gate collection here; decision 1a (2026-12-12) made
+the Server's open session the only authority, so it is still stored and
+reported but no longer filters anything.
 """
 
 from __future__ import annotations
@@ -22,7 +28,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from time_tracker.core.database import Database
-from time_tracker.core.meeting_detect import meeting_provider_for
+from time_tracker.core.meeting_detect import MEETING_PROVIDERS, meeting_provider_for
 from time_tracker.core.remote_segments import RemoteActivitySegment, build_continuous_remote_segments
 
 logger = logging.getLogger(__name__)
@@ -89,6 +95,14 @@ def segment_wire_payload(
         payload["context"] = context
         payload["isMeeting"] = bool(is_meeting)
         if is_meeting and meeting_provider:
+            payload["meetingProvider"] = meeting_provider
+    elif is_meeting:
+        # The window is a meeting but the foreground app is not a browser (or
+        # has no page label). The Server's activity-state row must still show
+        # the call, and the application row keeps saying what was really used.
+        # Callers only pass True when activityContextEnabled was advertised.
+        payload["isMeeting"] = True
+        if meeting_provider:
             payload["meetingProvider"] = meeting_provider
     return payload
 
@@ -216,6 +230,32 @@ class RemoteSegmentCollector:
             logger.debug("Collected %d Remote Work Segment(s) into the upload Outbox.", created)
         return created
 
+    def _meeting_provider_in(self, start_epoch: int, end_epoch: int) -> str | None:
+        """Meeting covering ``[start, end)``: provider, ``""``, or ``None``.
+
+        ``None`` means no meeting session overlaps the chunk. ``""`` means a
+        meeting does overlap but its note carries no provider the client knows
+        — a manually started meeting, for instance — which still counts as a
+        meeting. The note is localized ("اجتماع · Google Meet على chrome.exe"),
+        so the provider is matched against the closed vocabulary of names.
+        """
+        try:
+            sessions = self.db.get_sessions_between(int(start_epoch), int(end_epoch))
+        except Exception as exc:  # pragma: no cover - best effort
+            logger.debug("Could not read meeting sessions for a Segment: %s", exc)
+            return None
+        lowered = None
+        for row in sessions:
+            if str(row.get("session_type") or "") != "meeting":
+                continue
+            if lowered is None:
+                lowered = str(row.get("note") or "").casefold()
+            for provider in MEETING_PROVIDERS:
+                if provider.casefold() in lowered:
+                    return provider
+            return ""
+        return None
+
     def _store_segment(
         self, segment: RemoteActivitySegment, *, clip_end_epoch: int | None = None
     ) -> bool:
@@ -243,7 +283,20 @@ class RemoteSegmentCollector:
                 .replace("+00:00", "Z")
             )
             segment_id = str(uuid.uuid4())
+            # A foreground Meet tab is the strongest evidence, but an employee
+            # can stay in the call with VS Code or WhatsApp in front. The open
+            # meeting session covers that whole window, so use it too — never
+            # for a Server that has not advertised activityContextEnabled.
             meeting_provider = meeting_provider_for(segment.context)
+            if meeting_provider is None and self.include_context:
+                covered = self._meeting_provider_in(chunk_start, chunk_end)
+                if covered is not None:
+                    meeting_provider = covered or None
+                    in_meeting = True
+                else:
+                    in_meeting = False
+            else:
+                in_meeting = meeting_provider is not None
             payload = segment_wire_payload(
                 segment_id=segment_id,
                 attendance_id=segment.attendance_id,
@@ -251,7 +304,7 @@ class RemoteSegmentCollector:
                 start_utc=start_utc,
                 end_utc=end_utc,
                 context=segment.context,
-                is_meeting=meeting_provider is not None,
+                is_meeting=in_meeting,
                 meeting_provider=meeting_provider,
             )
             # Segment and Outbox row commit together, so a crash cannot leave
