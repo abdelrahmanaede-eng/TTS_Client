@@ -3756,6 +3756,14 @@ def show_status_summary_dialog_async(
                 (t("status_summary_lbl_recording", lang), str(summary.get("recording", ""))),
                 (t("status_summary_lbl_last_sync", lang), str(summary.get("last_sync", ""))),
             ]
+            # Hello.shiftReason explains a missing shift (contract §9.1); only
+            # add the row when the Server actually sent one, so older builds
+            # and normal shift days keep their summary unchanged.
+            shift_reason = summary.get("shift_reason_text")
+            if shift_reason:
+                erp_rows.append(
+                    (t("status_summary_lbl_shift_reason", lang), str(shift_reason))
+                )
             _add_section(t("status_summary_erp_section", lang), erp_rows)
 
             # Footer buttons

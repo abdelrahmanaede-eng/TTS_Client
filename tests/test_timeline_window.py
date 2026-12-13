@@ -15,9 +15,12 @@ from time_tracker.core.config import Config
 from time_tracker.core.database import Database
 from time_tracker.reporting.visualizer import (
     DashboardServer,
+    _build_blocks_from_timeline,
+    _timeline_window_from_segments,
     build_dashboard_data,
     generate_dashboard_html,
 )
+from time_tracker.system.tts_api import TimelineMeeting, TimelineSegment
 
 WORK_DAY = date(2026, 11, 9)  # Monday
 
@@ -85,6 +88,58 @@ class TestTimelineWindow(unittest.TestCase):
         self.assertIn("tt_dash_token", html)
         self.assertIn("sessionStorage.getItem", html)
         self.assertNotIn("window.location.reload()", html)
+
+
+class TestPr212AttendanceMeetings(unittest.TestCase):
+    def _meeting(self, start_hour: int, end_minute: int) -> TimelineMeeting:
+        started = _ts(WORK_DAY, start_hour)
+        ended = _ts(WORK_DAY, start_hour, end_minute)
+        return TimelineMeeting(
+            attendance_id="91",
+            project_id="25",
+            started_at_utc="2026-12-13T09:00:00.000Z",
+            ended_at_utc="2026-12-13T09:30:00.000Z",
+            started_ts=started,
+            ended_ts=ended,
+            raw={"attendanceId": 91},
+        )
+
+    def test_a_meeting_only_day_gets_a_ruler_and_a_meeting_block(self) -> None:
+        meeting = self._meeting(9, 30)
+
+        window = _timeline_window_from_segments((), WORK_DAY, (meeting,))
+        blocks, apps = _build_blocks_from_timeline((), window, (meeting,))
+
+        self.assertEqual(window["start_ts"], meeting.started_ts)
+        self.assertEqual(window["end_ts"], meeting.ended_ts)
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0]["type"], "meeting")
+        self.assertEqual(blocks[0]["duration_sec"], 1800)
+        self.assertEqual(blocks[0]["source"], "attendance")
+        self.assertEqual(apps, [])
+
+    def test_meeting_time_already_painted_by_a_segment_is_not_counted_twice(self) -> None:
+        meeting = self._meeting(9, 30)
+        segment = TimelineSegment(
+            segment_type="meeting",
+            started_at_utc="2026-12-13T09:00:00.000Z",
+            ended_at_utc="2026-12-13T09:20:00.000Z",
+            started_ts=meeting.started_ts,
+            ended_ts=meeting.started_ts + 1200,
+            application=None,
+            note=None,
+            raw={},
+            context=None,
+        )
+        window = _timeline_window_from_segments((segment,), WORK_DAY, (meeting,))
+        blocks, _apps = _build_blocks_from_timeline((segment,), window, (meeting,))
+
+        self.assertEqual(len(blocks), 2)
+        self.assertEqual(sum(b["duration_sec"] for b in blocks if b["type"] == "meeting"), 1800)
+        remainder = [b for b in blocks if b.get("source") == "attendance"]
+        self.assertEqual(len(remainder), 1)
+        self.assertEqual(remainder[0]["start_ts"], meeting.started_ts + 1200)
+        self.assertEqual(remainder[0]["end_ts"], meeting.ended_ts)
 
 
 class TestOfficialDashboardRoute(unittest.TestCase):

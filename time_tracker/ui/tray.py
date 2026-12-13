@@ -129,6 +129,15 @@ SERVER_SESSION_FALLBACK_POLL_SECONDS = 15
 REMOTE_SYNC_INTERVAL_SECONDS = 60
 ELIGIBILITY_POLL_SECONDS = 60
 
+#: ``Hello.shiftReason`` codes (server contract §9.1) mapped to their localized
+#: messages. An unknown code is shown verbatim rather than dropped, so a newer
+#: Server can explain a new reason before this build knows its wording.
+SHIFT_REASON_KEYS = {
+    "no_active_project": "shift_reason_no_active_project",
+    "no_schedule": "shift_reason_no_schedule",
+    "unavailable": "shift_reason_unavailable",
+}
+
 #: ``db`` setting holding the overtime decisions already announced, so a restart
 #: does not repeat the ones Hello replays (the Server keeps them for a while).
 NOTIFIED_OVERTIME_DECISIONS_SETTING = "notified_overtime_decisions"
@@ -796,6 +805,18 @@ class TrayApp:
         else:
             recording_text = tr("erp_value_unavailable")
 
+        # Contract §9.1: Hello.shiftReason says why `shift` is null (no active
+        # project, no schedule, or a read failure). It used to be parsed and
+        # then ignored, so the employee saw an empty status with no explanation.
+        # A day off or a flexible plan is a present shift and has no reason.
+        shift_reason_text: str | None = None
+        if snapshot is not None and getattr(snapshot, "shift", None) is None:
+            raw_reason = str(getattr(snapshot, "shift_reason", None) or "").strip()
+            if raw_reason:
+                reason_key = SHIFT_REASON_KEYS.get(raw_reason.casefold())
+                reason_text = tr(reason_key) if reason_key else raw_reason
+                shift_reason_text = tr("erp_shift_reason", reason=reason_text)
+
         return {
             "employee": employee,
             "connection_status": status_text,
@@ -807,6 +828,7 @@ class TrayApp:
             "recording_ok": recording_ok,
             "last_sync": self._last_sync_text(),
             "sync_failed": sync_failed,
+            "shift_reason_text": shift_reason_text,
         }
 
     def _build_server_submenu(self, mt: Callable[..., str]) -> Menu:
@@ -819,13 +841,17 @@ class TrayApp:
             MenuItem(mt("erp_tracking_access", allowed=erp["tracking_allowed"]), None, enabled=False),
             MenuItem(mt("erp_recording", state=erp["recording"]), None, enabled=False),
             MenuItem(mt("erp_last_sync", time=erp["last_sync"]), None, enabled=False),
+        ]
+        if erp["shift_reason_text"]:
+            items.insert(4, MenuItem(erp["shift_reason_text"], None, enabled=False))
+        items.extend([
             Menu.SEPARATOR,
             MenuItem(
                 mt("erp_retry"),
                 lambda icon, item: self._retry_server_session(),
                 enabled=lambda item: self._server_retry_enabled(),
             ),
-        ]
+        ])
         if erp["sync_failed"]:
             items.append(
                 MenuItem(

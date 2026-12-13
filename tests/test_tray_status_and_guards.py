@@ -343,6 +343,62 @@ def test_the_submit_flag_is_claimed_before_the_worker_starts(tmp_path: Path, mon
     assert app._overtime_submit_in_progress is False
 
 
+# ----------------------------------------------------------------------
+# Hello.shiftReason (contract §9.1): a null shift must explain itself.
+# ----------------------------------------------------------------------
+def _hello_with_shift_reason(reason: str | None) -> TrackerHelloData:
+    return TrackerHelloData(
+        session=None,
+        settings=None,
+        shift=None,
+        holidays=(),
+        server_time_utc=None,
+        shift_reason=reason,
+    )
+
+
+@pytest.mark.parametrize(
+    "reason, expected",
+    [
+        ("no_active_project", "no active project to clock in on"),
+        ("no_schedule", "no working hours or attendance plan"),
+        ("unavailable", "schedule could not be read"),
+        ("a_future_reason", "a_future_reason"),  # forward-compatible fallback
+        (None, None),
+    ],
+)
+def test_shift_reason_is_explained_in_status_and_menu(
+    tmp_path: Path, reason: str | None, expected: str | None
+) -> None:
+    app, _api, _db = _make_tray(tmp_path)
+    app._server_snapshot = _hello_with_shift_reason(reason)
+    app._server_load_state = "ready"
+    app._signalr_status = "connected"
+
+    erp = app._collect_erp_status("en")
+    if expected is None:
+        assert erp["shift_reason_text"] is None
+    else:
+        assert expected in erp["shift_reason_text"]
+
+    def mt(key: str, lang_arg: str | None = None, **kwargs: object) -> str:
+        return t(key, lang_arg or "en", **kwargs)
+
+    labels = [str(getattr(item, "text", "")) for item in app._build_server_submenu(mt).items]
+    assert any("Shift:" in label for label in labels) is (expected is not None)
+
+
+def test_shift_reason_has_arabic_text(tmp_path: Path) -> None:
+    app, _api, _db = _make_tray(tmp_path)
+    app._server_snapshot = _hello_with_shift_reason("no_schedule")
+    app._server_load_state = "ready"
+    app._signalr_status = "connected"
+
+    erp = app._collect_erp_status("ar")
+
+    assert "خطة حضور" in erp["shift_reason_text"]
+
+
 def test_an_unusable_server_time_zone_is_logged_once(caplog) -> None:
     """A Windows zone id stops capture; it must not do so silently."""
     import logging as _logging

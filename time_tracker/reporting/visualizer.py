@@ -52,6 +52,7 @@ from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
 from time_tracker.core.database import Database
 from time_tracker.localization.clock import fmt_clock, fmt_clock_hour
 from time_tracker.system.tts_api import (
+    TimelineMeeting,
     TimelineSegment,
     TrackerApiError,
     TrackerClientDashboard,
@@ -101,23 +102,26 @@ _UNPAINTED_SEGMENT_TYPES = frozenset({"inactive", "break"})
 def _timeline_window_from_segments(
     segments: tuple[TimelineSegment, ...],
     target_date: date,
+    meetings: tuple[TimelineMeeting, ...] = (),
 ) -> dict[str, Any] | None:
-    """Derive a timeline_window dict from the segment bounds.
+    """Derive a timeline_window dict from the Server's day bounds.
 
-    The window is exactly the day the Server recorded: first segment start to
-    last segment end. It used to be padded by 30 minutes on each side "for
-    breathing room", which drew an empty half hour before the first block and
-    another after the last one — the axis ended at 17:28 on a day whose last
-    captured minute was 16:58, and the reader counted that half hour as idle.
-    A very short day still gets a 30-minute axis so the ruler has room.
+    The window is exactly the day the Server recorded: first start to last end.
+    Since PR #212 an attendance meeting can be the only thing on a day, so its
+    bounds join the Segments'; otherwise a phone-meeting-only day would have no
+    axis even though the dashboard's status blocks carry it. It used to be
+    padded by 30 minutes on each side "for breathing room", which drew an empty
+    half hour before the first block and another after the last one — the axis
+    ended at 17:28 on a day whose last captured minute was 16:58, and the reader
+    counted that half hour as idle. A very short day still gets a 30-minute
+    axis so the ruler has room.
 
-    Falls back to None when there are no segments.
+    Falls back to None when the Server sent neither Segments nor meetings.
     """
-    if not segments:
-        return None
-
     all_starts = [s.started_ts for s in segments if s.started_ts > 0]
     all_ends = [s.ended_ts for s in segments if s.ended_ts > 0]
+    all_starts.extend(m.started_ts for m in meetings if m.started_ts > 0)
+    all_ends.extend(m.ended_ts for m in meetings if m.ended_ts > 0)
     if not all_starts or not all_ends:
         return None
 
@@ -204,20 +208,25 @@ def _official_daily_trend(
 def _build_blocks_from_timeline(
     segments: tuple[TimelineSegment, ...],
     timeline_window: dict[str, Any] | None,
+    meetings: tuple[TimelineMeeting, ...] = (),
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    """Convert server TimelineSegments into ``status_blocks`` and ``app_blocks``.
+    """Convert the Server's timeline into ``status_blocks`` and ``app_blocks``.
 
-    Returns ``(status_blocks, app_blocks)``.  Both lists contain dicts that
+    Returns ``(status_blocks, app_blocks)``. Both lists contain dicts that
     the JS ``renderTimeline()`` function already knows how to render:
 
     ``status_blocks``  — one entry per segment, type drives CSS class
         ``block-work | block-meeting | block-overtime`` (plus ``block-unknown``
         as a last-resort fallback styled like work). Idle and break Segments are
-        skipped: see :data:`_UNPAINTED_SEGMENT_TYPES`.
+        skipped: see :data:`_UNPAINTED_SEGMENT_TYPES`. Since server PR #212,
+        ``timeline.meetings[]`` adds attendance meetings (phone meeting logs and
+        ended Click here meetings) as meeting blocks on any day — including a
+        day with no Segments at all. Time already covered by a meeting Segment
+        is subtracted, so one meeting is never drawn or counted twice.
 
     ``app_blocks``     — one entry per segment that carries an application
         name, coloured by application so the same app always gets the same
-        colour within a day.
+        colour within a day. Attendance meetings do not add app rows.
 
     Both lists also carry the Segment's ``context`` — the short label the
     Desktop captured beside the executable (``YouTube``, ``Google Meet``,
@@ -225,13 +234,10 @@ def _build_blocks_from_timeline(
     browser block reads ``chrome.exe · YouTube`` instead of just ``chrome.exe``.
 
     ``timeline_window`` is used to compute ``start_pct`` / ``width_pct``
-    (percentages across the ruler).  When it is absent every segment is still
-    included but positioned at 0 % with a placeholder width so they are not
+    (percentages across the ruler). When it is absent every block is still
+    included but positioned at 0 % with a placeholder width so it is not
     silently lost.
     """
-    if not segments:
-        return [], []
-
     win_start: int = int((timeline_window or {}).get("start_ts") or 0)
     win_end: int = int((timeline_window or {}).get("end_ts") or 0)
     win_span: int = max(1, win_end - win_start)
@@ -247,9 +253,31 @@ def _build_blocks_from_timeline(
         except (OSError, OverflowError, ValueError):
             return "--:--"
 
+    def _uncovered(ranges: list[tuple[int, int]], covered: list[tuple[int, int]]) -> list[tuple[int, int]]:
+        """Subtract already-painted meeting time from an attendance meeting."""
+        result: list[tuple[int, int]] = []
+        for start, end in ranges:
+            pieces = [(start, end)]
+            for c_start, c_end in sorted(covered):
+                if c_end <= start or c_start >= end:
+                    continue
+                next_pieces: list[tuple[int, int]] = []
+                for p_start, p_end in pieces:
+                    if c_end <= p_start or c_start >= p_end:
+                        next_pieces.append((p_start, p_end))
+                        continue
+                    if p_start < c_start:
+                        next_pieces.append((p_start, c_start))
+                    if c_end < p_end:
+                        next_pieces.append((c_end, p_end))
+                pieces = next_pieces
+            result.extend(piece for piece in pieces if piece[1] - piece[0] >= 1)
+        return result
+
     status_blocks: list[dict[str, Any]] = []
     app_blocks: list[dict[str, Any]] = []
     app_colour_index: dict[str, str] = {}
+    painted_meeting_spans: list[tuple[int, int]] = []
 
     for seg in sorted(segments, key=lambda s: s.started_ts):
         # Idle and break are not part of the product any more: this build
@@ -259,6 +287,8 @@ def _build_blocks_from_timeline(
         # which is what "nothing was recorded then" actually means.
         if seg.segment_type in _UNPAINTED_SEGMENT_TYPES:
             continue
+        if seg.segment_type == "meeting" and seg.ended_ts > seg.started_ts:
+            painted_meeting_spans.append((seg.started_ts, seg.ended_ts))
         start_pct = _pct(seg.started_ts)
         end_pct = _pct(seg.ended_ts)
         width_pct = max(0.2, end_pct - start_pct)   # min 0.2 % so the block is visible
@@ -307,6 +337,42 @@ def _build_blocks_from_timeline(
                 "duration_sec": duration_sec,
             })
 
+    # PR #212: attendance meetings live outside Segments and clientSessions.
+    # Draw only the part no meeting Segment already painted; a client meeting
+    # that was later confirmed by the phone therefore stays one visible block.
+    for meeting in sorted(meetings, key=lambda m: m.started_ts):
+        for start_ts, end_ts in _uncovered(
+            [(meeting.started_ts, meeting.ended_ts)], painted_meeting_spans
+        ):
+            start_pct = _pct(start_ts)
+            end_pct = _pct(end_ts)
+            label_parts = ["Meeting"]
+            # The renderer prints `context` next to the block label. For an
+            # attendance meeting the only useful detail the Server sends is
+            # its project, so show it there instead of leaving a bare "Meeting".
+            detail = ""
+            if meeting.project_id:
+                label_parts.append(f"Project {meeting.project_id}")
+                detail = f"Project {meeting.project_id}"
+            status_blocks.append({
+                "type": "meeting",
+                "start_pct": round(start_pct, 3),
+                "width_pct": round(max(0.2, end_pct - start_pct), 3),
+                "start_ts": start_ts,
+                "end_ts": end_ts,
+                "start_time": _fmt(start_ts),
+                "end_time": _fmt(end_ts),
+                "duration_sec": end_ts - start_ts,
+                "label": " — ".join(label_parts),
+                "note": "",
+                "app": "",
+                "context": detail,
+                "source": "attendance",
+                "attendance_id": meeting.attendance_id,
+                "project_id": meeting.project_id,
+            })
+
+    status_blocks.sort(key=lambda block: block["start_ts"])
     return status_blocks, app_blocks
 
 
@@ -915,10 +981,16 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 dashboard, timeline, trend = _fetch_official_sources(
                     api_client, target_d, today=srv.dashboard_service.today()
                 )
-                # Build timeline_window from the day's shift data when available.
-                _win = _timeline_window_from_segments(timeline.segments, target_d)
+                # Build the ruler and tracks from the Server's timeline. A
+                # PR #212 meeting can be the only thing on the day, so it joins
+                # the Segments here; a duck-typed older reply with no meetings
+                # attribute keeps the previous result.
+                _meetings = getattr(timeline, "meetings", ())
+                _win = _timeline_window_from_segments(
+                    timeline.segments, target_d, _meetings
+                )
                 _status_blocks, _app_blocks = _build_blocks_from_timeline(
-                    timeline.segments, _win
+                    timeline.segments, _win, _meetings
                 )
                 official = {
                     "success": True,

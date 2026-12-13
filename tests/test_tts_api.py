@@ -170,6 +170,37 @@ def test_get_tracker_timeline_fetches_the_requested_day_and_parses_finality(
     assert timeline.is_final is True
     assert timeline.result_version == 7
     assert timeline.segments == (), "empty segments list should produce empty tuple"
+    assert timeline.meetings == (), "an older Server omits meetings[] entirely"
+
+
+def test_timeline_parses_pr212_attendance_meetings(monkeypatch: pytest.MonkeyPatch) -> None:
+    response = {
+        "employeeId": "employee-1",
+        "date": "2026-12-13",
+        "segments": [],
+        "meetings": [
+            {
+                "attendanceId": 91,
+                "projectId": 25,
+                "startUtc": "2026-12-13T09:00:00.000Z",
+                "endUtc": "2026-12-13T09:30:00.000Z",
+            },
+            {  # malformed: no end, must be skipped without failing the day
+                "attendanceId": 92,
+                "startUtc": "2026-12-13T10:00:00Z",
+            },
+        ],
+    }
+    monkeypatch.setattr(tts_api, "urlopen", lambda request, timeout: _Response(response))
+
+    timeline = tts_api.TrackerApiClient(_session()).get_tracker_timeline(date(2026, 12, 13))
+
+    assert len(timeline.meetings) == 1
+    meeting = timeline.meetings[0]
+    assert meeting.attendance_id == "91"
+    assert meeting.project_id == "25"
+    assert meeting.started_at_utc == "2026-12-13T09:00:00.000Z"
+    assert meeting.ended_ts - meeting.started_ts == 1800
 
 
 def test_timeline_normalises_every_server_segment_type() -> None:

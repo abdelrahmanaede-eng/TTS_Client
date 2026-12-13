@@ -391,6 +391,25 @@ class TimelineSegment:
 
 
 @dataclass(frozen=True)
+class TimelineMeeting:
+    """One attendance meeting returned in ``GET tracker/timeline.meetings[]``.
+
+    Added by server PR #212 (2026-12-13). A meeting is not a Segment and not a
+    client session: it is the phone's approved meeting log or an ended
+    "Click here" meeting, and it can exist on a day with no remote session.
+    Times are ISO UTC ending in ``Z``; unix seconds are derived for the ruler.
+    """
+
+    attendance_id: str | None
+    project_id: str | None
+    started_at_utc: str
+    ended_at_utc: str
+    started_ts: int
+    ended_ts: int
+    raw: dict[str, Any]
+
+
+@dataclass(frozen=True)
 class TrackerDayTimeline:
     employee_id: str
     work_date: str
@@ -399,6 +418,8 @@ class TrackerDayTimeline:
     result_version: int | str | None
     segments: tuple[TimelineSegment, ...]
     payload: dict[str, Any]
+    # Additive in server PR #212; empty for an older Server or a day with none.
+    meetings: tuple[TimelineMeeting, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1739,6 +1760,41 @@ def _parse_timeline_segment(raw: Any) -> TimelineSegment | None:
     )
 
 
+def _parse_timeline_meeting(raw: Any) -> TimelineMeeting | None:
+    """Parse one PR #212 ``timeline.meetings[]`` item, skipping bad timestamps."""
+    if not isinstance(raw, dict):
+        return None
+
+    def _pick(*keys: str) -> str | None:
+        for key in keys:
+            value = raw.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return None
+
+    started_raw = _pick("startUtc", "startedAtUtc", "start_at_utc")
+    ended_raw = _pick("endUtc", "endedAtUtc", "end_at_utc")
+    if not started_raw or not ended_raw:
+        return None
+    try:
+        started = parse_utc_iso(started_raw, "Meeting startUtc")
+        ended = parse_utc_iso(ended_raw, "Meeting endUtc")
+    except TrackerApiError:
+        return None
+    if started is None or ended is None or ended <= started:
+        return None
+
+    return TimelineMeeting(
+        attendance_id=_optional_id(raw.get("attendanceId")),
+        project_id=_optional_id(raw.get("projectId")),
+        started_at_utc=_format_utc_iso(started),
+        ended_at_utc=_format_utc_iso(ended),
+        started_ts=int(started.timestamp()),
+        ended_ts=int(ended.timestamp()),
+        raw=dict(raw),
+    )
+
+
 def parse_tracker_timeline(payload: Any) -> TrackerDayTimeline:
     data = _require_object(payload, "Tracker timeline response")
     employee_id = _required_string(data, "employeeId")
@@ -1758,6 +1814,16 @@ def parse_tracker_timeline(payload: Any) -> TrackerDayTimeline:
             if seg is not None:
                 segments.append(seg)
 
+    # PR #212: attendance meetings are a separate additive list. An older
+    # Server omits it, so an otherwise identical day stays unchanged.
+    raw_meetings = data.get("meetings")
+    meetings: list[TimelineMeeting] = []
+    if isinstance(raw_meetings, list):
+        for item in raw_meetings:
+            meeting = _parse_timeline_meeting(item)
+            if meeting is not None:
+                meetings.append(meeting)
+
     return TrackerDayTimeline(
         employee_id=employee_id,
         work_date=work_date,
@@ -1766,6 +1832,7 @@ def parse_tracker_timeline(payload: Any) -> TrackerDayTimeline:
         result_version=_optional_scalar(data.get("resultVersion")),
         segments=tuple(segments),
         payload=data,
+        meetings=tuple(meetings),
     )
 
 
