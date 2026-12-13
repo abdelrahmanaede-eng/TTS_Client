@@ -29,8 +29,11 @@ from time_tracker.core.meeting_detect import (
     MeetingDetector,
     MeetingSignal,
     MeetingTransition,
+    active_microphone_apps,
     context_label,
+    detect_background_meeting,
     detect_meeting,
+    enumerate_open_windows,
 )
 from time_tracker.ui.dialogs import (
     is_dialog_showing,
@@ -363,6 +366,8 @@ class ActivityTracker:
         get_active_app_fn: Callable[[], str] | None = None,
         get_foreground_hwnd_fn: Callable[[], int | None] | None = None,
         get_window_title_fn: Callable[[int | None], str] | None = None,
+        enumerate_windows_fn: Callable[[], list[tuple[str, str]]] | None = None,
+        active_mic_apps_fn: Callable[[], set[str]] | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -381,6 +386,8 @@ class ActivityTracker:
         self._get_active_app_fn = get_active_app_fn or get_active_application_name
         self._get_foreground_hwnd_fn = get_foreground_hwnd_fn
         self._get_window_title_fn = get_window_title_fn or get_active_window_title
+        self._enumerate_windows_fn = enumerate_windows_fn or enumerate_open_windows
+        self._active_mic_apps_fn = active_mic_apps_fn or active_microphone_apps
 
         # Smart meeting detection (local only). The state machine is pure; the
         # tracker owns the session it creates and closes.
@@ -478,6 +485,9 @@ class ActivityTracker:
         self.on_state_change: Callable[[], None] | None = None
         self.on_notification: Callable[[str, str], None] | None = None
         self.on_update_available: Callable[[UpdateInfo], None] | None = None
+        self.on_meeting_started: Callable[[MeetingSignal, int], None] | None = None
+        self.on_meeting_ended: Callable[[MeetingSignal | None, int], None] | None = None
+        self.keep_meeting_watch_when_clocked_out: bool = False
 
     # ---------------------------------------------------------
     # Properties & Status
@@ -1049,17 +1059,18 @@ class ActivityTracker:
     ) -> None:
         """Keep server session/project identity separate from local project IDs.
 
-        ``tracker_allowed`` is the authoritative collection permission for the
-        session. A prohibited session blocks local capture for its interval;
-        the global Tracker setting only controls remote attribution/upload.
+        ``tracker_allowed`` is still carried so the tray can report it, but it no
+        longer decides anything here (decision 1a, 2026-12-12): every remote
+        session the Server opens is recorded, whatever ``Project.TrackerAllowed``
+        says. The global Tracker setting keeps controlling remote
+        attribution/upload.
         """
         self._remote_work_session_active = bool(active and attendance_id)
         self._remote_attendance_id = str(attendance_id) if active and attendance_id else None
         self._remote_project_id = str(project_id) if active and project_id is not None else None
         self._remote_project_name = str(project_name) if active and project_name else None
-        self._remote_session_collection_allowed = (
-            bool(tracker_allowed) if self._remote_work_session_active else True
-        )
+        # Decision 1a: the flag is no longer a collection gate.
+        self._remote_session_collection_allowed = True
         self._remote_activity_allowed = self._server_tracking_enabled and self._remote_session_collection_allowed
 
     def _remote_event_attribution(self) -> dict[str, str | None]:
@@ -1512,7 +1523,17 @@ class ActivityTracker:
             return False
         if not self._server_app_tracking_allowed:
             return False
-        if not self.capture_allowed or self.is_paused() or self.is_break_active():
+        if not self.capture_allowed:
+            if (
+                self.keep_meeting_watch_when_clocked_out
+                and self._meeting_detector.active_signal is not None
+                and not self.is_paused()
+                and not self.is_break_active()
+                and not self._workstation_locked
+            ):
+                return True
+            return False
+        if self.is_paused() or self.is_break_active():
             return False
         return not self._workstation_locked
 
@@ -1525,18 +1546,33 @@ class ActivityTracker:
 
         app_name, window_title = self.get_current_active_window_info()
         signal: MeetingSignal | None = None
-        if app_name not in ("", "Unknown", "Idle / System", "Disabled"):
-            try:
-                signal = detect_meeting(app_name, window_title)
-            except Exception as exc:  # pragma: no cover - pure function
-                logger.debug("Meeting detection failed: %s", exc)
-                signal = None
+        try:
+            open_windows = self._enumerate_windows_fn()
+        except Exception:
+            open_windows = []
+        try:
+            mic_apps = self._active_mic_apps_fn()
+        except Exception:
+            mic_apps = set()
+
+        fg_app = "" if app_name in ("", "Unknown", "Idle / System", "Disabled") else app_name
+        try:
+            signal = detect_background_meeting(
+                fg_app,
+                window_title,
+                active_signal=self._meeting_detector.active_signal,
+                windows=open_windows,
+                mic_apps=mic_apps,
+            )
+        except Exception as exc:  # pragma: no cover - pure function
+            logger.debug("Meeting detection failed: %s", exc)
+            signal = None
 
         for transition in self._meeting_detector.update(now_ts, signal):
             if transition.action == "start":
                 self._start_auto_meeting(transition)
             elif transition.action == "end":
-                self._end_auto_meeting(transition.ts)
+                self._end_auto_meeting(transition.ts, signal=transition.signal)
 
     def _start_auto_meeting(self, transition: MeetingTransition) -> None:
         """Record the detected meeting as a local ``meeting`` session."""
@@ -1556,9 +1592,19 @@ class ActivityTracker:
         except Exception as exc:
             logger.error("Could not record the detected meeting: %s", exc)
             return
-        logger.info("Meeting detected: %s (since %s).", signal.describe(), transition.ts)
+        logger.info(
+            "Meeting detected: %s (since %s, microphone=%s).",
+            signal.describe(),
+            transition.ts,
+            "open" if signal.mic_confirmed else "closed/unknown",
+        )
         self._notify("notif_meeting_auto_started", meeting=signal.describe())
         self._refresh_metrics(force=True)
+        if self.on_meeting_started:
+            try:
+                self.on_meeting_started(signal, int(transition.ts))
+            except Exception as exc:
+                logger.debug("on_meeting_started callback failed: %s", exc)
 
     def _close_auto_meeting(self, now_ts: int) -> None:
         """Close an auto-detected meeting, leaving a manual one untouched."""
@@ -1575,7 +1621,7 @@ class ActivityTracker:
         end_ts = self._meeting_detector.last_seen_ts or int(now_ts)
         self._end_auto_meeting(end_ts)
 
-    def _end_auto_meeting(self, end_ts: int) -> None:
+    def _end_auto_meeting(self, end_ts: int, signal: MeetingSignal | None = None) -> None:
         """Close the open auto meeting at ``end_ts`` and announce the duration."""
         try:
             closed = self.db.end_session("meeting", int(end_ts))
@@ -1590,6 +1636,11 @@ class ActivityTracker:
             self._notify("notif_meeting_auto_ended", duration=duration)
         if closed:
             self._refresh_metrics(force=True)
+            if self.on_meeting_ended:
+                try:
+                    self.on_meeting_ended(signal, int(end_ts))
+                except Exception as exc:
+                    logger.debug("on_meeting_ended callback failed: %s", exc)
 
     def _evaluate_active_check(self, now_time_wall: float) -> None:
         """Evaluate whether to prompt user with Cattr-style 'Are you active?' presence check."""

@@ -1,0 +1,270 @@
+"""Tests for the auto clock-out re-clock-in dialog, filtering, and API."""
+
+from __future__ import annotations
+
+import json
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+from time_tracker.core.missing_clockin_state import MCState, MissingClockinStateMachine
+from time_tracker.system import tts_api
+from time_tracker.system.tts_api import TrackerAttendancePlan, TrackerProjectOption
+from time_tracker.system.tts_auth import TrackerAuthProfile, TrackerAuthSession
+from time_tracker.ui import banner as banner_module
+from time_tracker.ui.banner import MissingClockinBanner
+from time_tracker.ui import tray as tray_module
+
+
+def _session(user_id: str = "emp-42") -> TrackerAuthSession:
+    profile = TrackerAuthProfile(
+        "tenant",
+        "emp@example.com",
+        "dev-1",
+        "tok-1",
+        "https://apiv2.bussma.com",
+    )
+    return TrackerAuthSession(
+        profile,
+        "access-tok",
+        None,
+        user_id,
+        "Employee",
+        profile.email,
+    )
+
+
+def test_clock_in_remote_without_overtime_sends_project_and_user_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[urllib.request.Request] = []
+
+    class FakeResp:
+        status = 200
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            return False
+
+        def read(self) -> bytes:
+            return json.dumps(
+                {
+                    "success": True,
+                    "attendanceId": 901,
+                    "projectId": 123,
+                }
+            ).encode("utf-8")
+
+    def fake_urlopen(req: urllib.request.Request, timeout: int = 15):
+        captured.append(req)
+        return FakeResp()
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    result = tts_api.TrackerApiClient(_session()).clock_in_remote(123)
+
+    assert result.success is True
+    assert result.attendance_id == "901"
+    assert len(captured) == 1
+    req = captured[0]
+    assert req.full_url == "https://apiv2.bussma.com/api/Attendance/WorkFromHome"
+    body = json.loads(req.data.decode("utf-8"))
+    assert body == {"projectId": 123, "userId": "emp-42"}
+    assert "overtimeRequestId" not in body
+
+
+def test_mark_auto_closed_persists_previous_project_and_exposes_in_context(
+    tmp_path: Path,
+) -> None:
+    auto_path = tmp_path / "last_auto_clockout.json"
+    sm = MissingClockinStateMachine(
+        tmp_path / "opt_out.json",
+        tmp_path / "sig.json",
+        auto_close_path=auto_path,
+    )
+    contexts: list[dict] = []
+    sm._on_state_changed = lambda _old, _new, ctx: contexts.append(ctx)
+
+    sm.mark_auto_closed("900", project_id="42", project_name="Alpha")
+
+    reloaded = MissingClockinStateMachine(
+        tmp_path / "opt_out.json",
+        tmp_path / "sig.json",
+        auto_close_path=auto_path,
+    )
+    assert reloaded._auto_closed is not None
+    assert reloaded._auto_closed.project_id == "42"
+    assert reloaded._auto_closed.project_name == "Alpha"
+
+    reloaded._on_state_changed = lambda _old, _new, ctx: contexts.append(ctx)
+    state = reloaded.evaluate(
+        shift_active=True,
+        attendance_active=False,
+        tracker_allowed=True,
+        shift_id="shift-1",
+        attendance_id=None,
+        project_name=None,
+        clocked_out=True,
+        close_reason=None,
+        closed_attendance_id="900",
+    )
+    assert state == MCState.MISSING_CLOCKIN_PROMPTED
+    assert contexts[-1]["auto_closed"] is True
+    assert contexts[-1]["auto_close_project_id"] == "42"
+    assert contexts[-1]["auto_close_project_name"] == "Alpha"
+
+
+def test_filter_remote_tts_options_keeps_every_remote_project() -> None:
+    """Decision 1a: the picker no longer hides a project for ``trackerAllowed``.
+
+    Hiding it was doubly wrong once the flag stopped gating recording: the
+    employee could not even clock back in to the project they were working on.
+    """
+    app = object.__new__(tray_module.TrayApp)
+
+    def _opt(
+        pid: int,
+        name: str,
+        *,
+        work_type: str = "remote",
+        wfh: bool = True,
+        flex_on_site: bool = False,
+        tracker_allowed: bool | None = True,
+    ) -> TrackerProjectOption:
+        return TrackerProjectOption(
+            project_id=pid,
+            name=name,
+            work_type=work_type,
+            is_flexible=(work_type == "flexible"),
+            work_from_home_allowed=wfh,
+            flexible_on_site=flex_on_site,
+            wfh_request_id=None,
+            pending_wfh_request_id=None,
+            wfh_request_allowed_now=True,
+            tracker_allowed=tracker_allowed,
+        )
+
+    options = [
+        _opt(1, "Remote + TTS", work_type="remote", wfh=True, tracker_allowed=True),
+        _opt(2, "Remote No TTS", work_type="remote", wfh=True, tracker_allowed=False),
+        _opt(3, "No WFH", work_type="remote", wfh=False, tracker_allowed=True),
+        _opt(4, "OnSite + TTS", work_type="on_site", wfh=True, tracker_allowed=True),
+        _opt(5, "Flex Remote", work_type="flexible", wfh=True, flex_on_site=False, tracker_allowed=True),
+        _opt(6, "Flex OnSite", work_type="flexible", wfh=True, flex_on_site=True, tracker_allowed=True),
+        _opt(7, "Fallback Off", work_type="remote", wfh=True, tracker_allowed=None),
+    ]
+    plans = (
+        TrackerAttendancePlan(
+            project_id="4",
+            project_name="OnSite + TTS",
+            time_zone_id=None,
+            work_type="on_site",
+            tracker_allowed=True,
+            plan_name=None,
+            plan_type=None,
+            clock_in="09:00",
+            clock_out="17:00",
+            working_days=(),
+        ),
+    )
+
+    filtered = app._filter_remote_tts_options(options, plans)
+    # Everything workable from home stays, whatever ``trackerAllowed`` says;
+    # the on-site project and the one with no WFH are still dropped.
+    assert filtered == [
+        (1, "Remote + TTS"),
+        (2, "Remote No TTS"),
+        (5, "Flex Remote"),
+        (7, "Fallback Off"),
+    ]
+
+
+def test_auto_clockout_banner_builds_continue_clockin_and_dismiss() -> None:
+    submitted: list[int] = []
+    dismissed: list[bool] = []
+    loaded_callbacks: list[object] = []
+
+    def fake_load(cb) -> None:
+        loaded_callbacks.append(cb)
+
+    def fake_clock_in(pid: int, _report_err, _on_done) -> None:
+        submitted.append(pid)
+
+    with (
+        mock.patch.object(banner_module, "tk") as fake_tk,
+        mock.patch.object(banner_module, "ttk") as fake_ttk,
+        mock.patch.object(MissingClockinBanner, "_position_window"),
+    ):
+        buttons: list[mock.MagicMock] = []
+
+        def make_btn(*_a, **kw):
+            b = mock.MagicMock()
+            b.command = kw.get("command")
+            b.__getitem__.side_effect = lambda k: "normal" if k == "state" else None
+            buttons.append(b)
+            return b
+
+        fake_ttk.Button.side_effect = make_btn
+        combo = mock.MagicMock()
+        combo.current.return_value = 1
+        fake_ttk.Combobox.return_value = combo
+        fake_tk.Toplevel.return_value = mock.MagicMock()
+
+        b = MissingClockinBanner(
+            mock.MagicMock(),
+            "ar",
+            project_name="Alpha",
+            auto_closed=True,
+            close_reason="away",
+            away_minutes=10,
+            previous_project_id="10",
+            load_clock_in_options=fake_load,
+            on_clock_in=fake_clock_in,
+            on_dismiss=lambda: dismissed.append(True),
+        )
+
+        assert len(loaded_callbacks) == 1
+        # Simulate options loaded on UI thread
+        b._on_project_options_loaded([(10, "Alpha"), (20, "Beta")], None)
+
+        # Continue on same project -> 10
+        b._handle_continue_same_project()
+        assert submitted == [10]
+
+        # Clock in on selected combobox index (1 -> Beta = 20)
+        b._clockin_busy = False
+        b._handle_clockin_selected()
+        assert submitted == [10, 20]
+
+        # Dismiss with X -> stays clocked out
+        b._handle_dismiss()
+        assert dismissed == [True]
+
+
+def test_auto_clockout_banner_disables_continue_when_previous_project_ineligible() -> None:
+    with (
+        mock.patch.object(banner_module, "tk") as fake_tk,
+        mock.patch.object(banner_module, "ttk") as fake_ttk,
+        mock.patch.object(MissingClockinBanner, "_position_window"),
+    ):
+        combo = mock.MagicMock()
+        fake_ttk.Combobox.return_value = combo
+        fake_tk.Toplevel.return_value = mock.MagicMock()
+
+        b = MissingClockinBanner(
+            mock.MagicMock(),
+            "en",
+            project_name="OldProject",
+            auto_closed=True,
+            close_reason="away",
+            previous_project_id="99",
+            load_clock_in_options=lambda _cb: None,
+            on_clock_in=lambda _pid, _e, _d: None,
+        )
+        b._on_project_options_loaded([(10, "Alpha")], None)
+
+        b._continue_btn.config.assert_any_call(state="disabled")
+        b._clockin_btn.config.assert_any_call(state="normal")

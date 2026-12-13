@@ -53,8 +53,10 @@ from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
     is_scheduled_day_off,
+    plan_remote_verdict,
     resolve_shift_window,
 )
+from time_tracker.core.meeting_detect import MeetingSignal
 from time_tracker.core.remote_upload import RemoteUploader
 from time_tracker.ui.dialogs import (
     bidi_text,
@@ -65,6 +67,8 @@ from time_tracker.ui.dialogs import (
     show_info_dialog_async,
     show_opt_out_confirm_dialog_async,
     show_pause_dialog_async,
+    show_remote_meeting_end_dialog_async,
+    show_remote_meeting_start_dialog_async,
     show_remote_overtime_dialog_async,
     show_settings_dialog_async,
     show_status_summary_dialog_async,
@@ -566,14 +570,9 @@ class TrayApp:
             project_id=str(active_remote["project_id"]) if active_remote and active_remote.get("project_id") is not None else None,
             project_name=str(active_remote["project_name"]) if active_remote and active_remote.get("project_name") else None,
             active=active_remote is not None,
-            tracker_allowed=bool(int(active_remote.get("tracker_allowed") or 0)) if active_remote else True,
+            tracker_allowed=True,
         )
         self._had_active_remote_session = active_remote is not None
-        if active_remote is not None and not int(active_remote.get("tracker_allowed") or 0):
-            try:
-                self._remote_collector.discard(str(active_remote["attendance_id"]))
-            except Exception as exc:
-                logger.warning("Could not discard prohibited Remote Work evidence: %s", exc)
 
         self._icons: dict[str, Image.Image] = {}
         self._load_icons()
@@ -590,6 +589,10 @@ class TrayApp:
         self.tracker.on_state_change = self._on_tracker_state_change
         self.tracker.on_notification = self._on_notification
         self.tracker.on_update_available = self._on_update_available
+        self.tracker.on_meeting_started = self._on_meeting_started
+        self.tracker.on_meeting_ended = self._on_meeting_ended
+        self._remote_meeting_state: dict[str, Any] | None = None
+        self._remote_meeting_lock = threading.Lock()
 
     def _load_icons(self) -> None:
         for state, (filename, fallback_hex) in ICON_COLOR_MAP.items():
@@ -827,18 +830,19 @@ class TrayApp:
             MenuItem(label_current, None, enabled=False),
         )
 
-        # Overtime is controlled exclusively by the Server: an active
-        # overtime_request_id replaces Start with Stop and blocks project changes.
+        # Overtime is hidden/disabled in Remote mode (not used for remote work).
         if self._active_overtime() is not None:
             overtime_item = MenuItem(
                 mt("action_stop_overtime", lang, project=self._overtime_project_name()),
                 lambda icon, item: self._stop_remote_overtime(),
+                visible=lambda item: not self.tracker.remote_work_session_active,
             )
         else:
             overtime_item = MenuItem(
                 mt("action_start_overtime", lang),
                 lambda icon, item: self._start_remote_overtime(),
                 enabled=lambda item: self.api_client is not None and self.auth_session is not None,
+                visible=lambda item: not self.tracker.remote_work_session_active,
             )
 
         # A running shift without a Clock-in is the only state where the prompt
@@ -1381,58 +1385,37 @@ class TrayApp:
                 project_id=session.project_id,
                 project_name=session.project_name,
                 active=True,
-                tracker_allowed=session.tracker_allowed,
+                tracker_allowed=True,
             )
-            if not session.tracker_allowed:
-                try:
-                    self._remote_collector.discard(str(session.attendance_id))
-                except Exception as exc:
-                    logger.warning("Could not discard prohibited Remote Work evidence: %s", exc)
-                # A remote session is open but the project's desktop tracker is
-                # off (`Project.TrackerAllowed`, snapshotted at session start),
-                # so nothing is recorded. Say it once: silence here reads as
-                # "the app is working" while every minute goes uncounted.
-                att_id = str(session.attendance_id)
-                with self._server_state_lock:
-                    told = att_id in self._notified_tracker_off_ids
-                    if not told:
-                        self._notified_tracker_off_ids.add(att_id)
-                if not told:
-                    project_label = session.project_name or t("menu_project_none", self.config.language)
-                    self._on_notification(
-                        t("notif_tracker_off", self.config.language, project=project_label),
-                        t("notif_tracker_off_title", self.config.language),
-                    )
-            else:
-                att_id = str(session.attendance_id)
-                day_off = self._scheduled_day_off()
-                with self._server_state_lock:
-                    already_notified = att_id in self._notified_remote_active_ids
-                    if not already_notified:
-                        self._notified_remote_active_ids.add(att_id)
-                        if day_off:
-                            self._notified_remote_overtime_ids.add(att_id)
+            att_id = str(session.attendance_id)
+            day_off = self._scheduled_day_off()
+            with self._server_state_lock:
+                already_notified = att_id in self._notified_remote_active_ids
                 if not already_notified:
-                    project_label = self._hub_session_project_name(session)
+                    self._notified_remote_active_ids.add(att_id)
                     if day_off:
-                        # No shift today: the Server books this session as
-                        # remote overtime. Saying "working Remote" and later
-                        # asking for a clock-in would both be wrong (D3/FR-12).
-                        message, title = self._remote_overtime_notification(project_label)
-                        self._on_notification(message, title)
-                        dispatch_to_ui(
-                            lambda: self._show_remote_overtime_banner(
-                                self.config.language,
-                                project_label,
-                                att_id,
-                                getattr(session, "check_in_utc", None),
-                            )
+                        self._notified_remote_overtime_ids.add(att_id)
+            if not already_notified:
+                project_label = self._hub_session_project_name(session)
+                if day_off:
+                    # No shift today: the Server books this session as
+                    # remote overtime. Saying "working Remote" and later
+                    # asking for a clock-in would both be wrong (D3/FR-12).
+                    message, title = self._remote_overtime_notification(project_label)
+                    self._on_notification(message, title)
+                    dispatch_to_ui(
+                        lambda: self._show_remote_overtime_banner(
+                            self.config.language,
+                            project_label,
+                            att_id,
+                            getattr(session, "check_in_utc", None),
                         )
-                    else:
-                        self._on_notification(
-                            t("notif_remote_active", self.config.language, project=project_label),
-                            t("notif_remote_active_title", self.config.language),
-                        )
+                    )
+                else:
+                    self._on_notification(
+                        t("notif_remote_active", self.config.language, project=project_label),
+                        t("notif_remote_active_title", self.config.language),
+                    )
             self._evaluate_capture_eligibility()
             return
 
@@ -1651,6 +1634,8 @@ class TrayApp:
         if new_state == MCState.MISSING_CLOCKIN_PROMPTED:
             auto_closed = bool(context.get("auto_closed"))
             auto_close_reason = context.get("auto_close_reason")
+            auto_close_project_id = context.get("auto_close_project_id") or context.get("project_id")
+            auto_close_project_name = context.get("auto_close_project_name") or project_name
             if self._mc_toast_shown_for_shift != shift_id:
                 self._mc_toast_shown_for_shift = shift_id
                 # An automatic close already told the employee what happened,
@@ -1664,9 +1649,10 @@ class TrayApp:
             dispatch_to_ui(
                 lambda: self._show_missing_clockin_banner(
                     lang,
-                    project_name,
+                    auto_close_project_name if auto_closed else project_name,
                     auto_closed=auto_closed,
                     close_reason=auto_close_reason,
+                    previous_project_id=auto_close_project_id if auto_closed else None,
                 )
             )
             dispatch_to_ui(self._refresh_server_menu)
@@ -1700,13 +1686,13 @@ class TrayApp:
             # unrelated session-change events and duplicate the notification.
         elif new_state == MCState.NON_REMOTE_ACTIVE:
             # An attendance this Desktop does not record: an on-site or mission
-            # clock-in, or a remote session whose project has the tracker
-            # switched off (``Project.TrackerAllowed``). The Server counts the
-            # time, this Desktop does not. Nothing to announce and nothing to
-            # ask — no green "working Remote" banner (whose clock would tick
-            # over minutes that are never recorded) and no clock-in prompt
-            # either. Closing is explicit because this state is also reached
-            # from the Retry flow, where the warning banner is already on
+            # clock-in (a remote session always records since decision 1a, so
+            # ``Project.TrackerAllowed`` can no longer land here). The Server
+            # counts the time, this Desktop does not. Nothing to announce and
+            # nothing to ask — no green "working Remote" banner (whose clock
+            # would tick over minutes that are never recorded) and no clock-in
+            # prompt either. Closing is explicit because this state is also
+            # reached from the Retry flow, where the warning banner is already on
             # screen and the guard above does not cover it.
             logger.info(
                 "MC: NON_REMOTE_ACTIVE — attendance %s is not recorded here "
@@ -1728,6 +1714,7 @@ class TrayApp:
         *,
         auto_closed: bool = False,
         close_reason: str | None = None,
+        previous_project_id: str | None = None,
     ) -> None:
         """Create (or keep) the warning banner. Runs on the UI thread."""
         with self._mc_banner_lock:
@@ -1737,12 +1724,22 @@ class TrayApp:
                 root = get_ui_root()
                 if root is None:
                     return
+                use_auto_clockin = bool(
+                    auto_closed and str(close_reason or "away").strip().casefold() != "quit"
+                )
                 self._mc_banner = MissingClockinBanner(
                     root,
                     lang=lang,
                     project_name=project_name,
                     auto_closed=auto_closed,
                     close_reason=close_reason,
+                    previous_project_id=previous_project_id if use_auto_clockin else None,
+                    load_clock_in_options=(
+                        self._load_auto_clockin_options if use_auto_clockin else None
+                    ),
+                    on_clock_in=(
+                        self._handle_auto_clockin_submit if use_auto_clockin else None
+                    ),
                     away_minutes=max(1, AUTO_CLOCKOUT_GRACE_SECONDS // 60),
                     on_retry=self._handle_mc_retry,
                     on_opt_out=self._handle_mc_opt_out,
@@ -2868,10 +2865,6 @@ class TrayApp:
         attendance_id = str(getattr(session, "attendance_id", None) or "")
         if not attendance_id:
             return None
-        if not bool(getattr(session, "tracker_allowed", False)):
-            # The project's desktop tracker is off: this device records nothing
-            # for it, so it must not close it either.
-            return None
         if not self.tracker.remote_work_session_active:
             return None
         if not self.tracker.remote_session_collection_allowed:
@@ -2943,6 +2936,7 @@ class TrayApp:
         overtime_project = self._hub_session_project_name(
             getattr(_ot_snapshot, "session", None)
         )
+        prev_project_id, prev_project_name = self._active_session_project()
         try:
             if api_client is None:
                 return
@@ -3002,7 +2996,11 @@ class TrayApp:
             # The Server confirmed it. Record the close as ours *before* the
             # next /state poll, so the prompt knows this was not the employee's
             # decision and the generic "mobile clock-out" toast stays silent.
-            self._mc_state_machine.mark_auto_closed(attendance_id)
+            self._mc_state_machine.mark_auto_closed(
+                attendance_id,
+                project_id=prev_project_id,
+                project_name=prev_project_name,
+            )
             with self._server_state_lock:
                 self._clockout_notifications_seen.add(attendance_id)
                 self._auto_clockout_failure_notified.discard(attendance_id)
@@ -3037,6 +3035,114 @@ class TrayApp:
         finally:
             with self._server_state_lock:
                 self._auto_clockout_in_progress = False
+
+    def _filter_remote_tts_options(
+        self,
+        options: list[Any],
+        plans: tuple[Any, ...] | list[Any],
+        now_utc: datetime | None = None,
+    ) -> list[tuple[int, str]]:
+        """Keep the projects that can be worked remotely today.
+
+        ``tracker_allowed`` is deliberately **not** consulted (decision 1a,
+        2026-12-12): the flag no longer decides what is recorded, so it must not
+        decide which project an employee may clock back in to either. What is
+        left is the real question — is this project workable from home today —
+        read from the plan (``work_type`` / ``week[].status``) the Server sent.
+        """
+        now = now_utc or utc_now()
+        eligible: list[tuple[int, str]] = []
+        seen_ids: set[int] = set()
+        for option in options:
+            pid = int(option.project_id)
+            if pid in seen_ids:
+                continue
+            if not bool(getattr(option, "work_from_home_allowed", False)):
+                continue
+            plan = plan_for_project(plans, pid) if plans else None
+            verdict = plan_remote_verdict(plan, now) if plan is not None else None
+            if verdict is False:
+                continue
+            if verdict is None and bool(getattr(option, "is_on_site", False)):
+                continue
+            seen_ids.add(pid)
+            eligible.append((pid, str(option.name)))
+        return eligible
+
+    def _load_auto_clockin_options(
+        self,
+        callback: Callable[[list[tuple[int, str]], str | None], None],
+    ) -> None:
+        """Fetch remote + TTS-allowed projects in the background for the banner."""
+        lang = self.config.language
+        api_client = self.api_client
+        if api_client is None:
+            dispatch_to_ui(lambda: callback([], t("remote_ot_not_signed_in", lang)))
+            return
+
+        def worker() -> None:
+            try:
+                options = api_client.get_clock_in_options()
+                plans = self._remote_plans_snapshot()
+                filtered = self._filter_remote_tts_options(options, plans)
+                dispatch_to_ui(lambda: callback(filtered, None))
+            except TrackerApiError as exc:
+                msg = self._overtime_error_message(exc)
+                dispatch_to_ui(lambda: callback([], msg))
+            except Exception as exc:
+                logger.warning("Could not load auto-clockout clock-in options: %s", exc)
+                dispatch_to_ui(lambda: callback([], t("banner_retry_network_error", lang)))
+
+        threading.Thread(
+            target=worker,
+            name="AutoClockInOptions",
+            daemon=True,
+        ).start()
+
+    def _handle_auto_clockin_submit(
+        self,
+        project_id: int,
+        report_error: Callable[[str], None],
+        on_done: Callable[[], None],
+    ) -> None:
+        """Clock in remotely on the chosen (or continued) project."""
+        lang = self.config.language
+        api_client = self.api_client
+        if api_client is None:
+            dispatch_to_ui(lambda: report_error(t("remote_ot_not_signed_in", lang)))
+            return
+
+        def worker() -> None:
+            try:
+                result = api_client.clock_in_remote(int(project_id))
+                if not result.success or not result.attendance_id:
+                    raise TrackerApiError(
+                        200,
+                        "attendance.clock_in_blocked",
+                        result.message or t("banner_clockin_failed", lang),
+                    )
+            except TrackerApiError as exc:
+                msg = self._overtime_error_message(exc)
+                dispatch_to_ui(lambda: report_error(msg))
+                return
+            except Exception as exc:
+                logger.exception("Unexpected failure during auto-clockout re-clock-in.")
+                dispatch_to_ui(
+                    lambda: report_error(t("banner_clockin_failed", lang))
+                )
+                return
+
+            self._mc_state_machine.clear_auto_closed()
+            self._refresh_capture_authority()
+            self._start_server_request(load_hello=False)
+            self._on_server_state_change()
+            dispatch_to_ui(on_done)
+
+        threading.Thread(
+            target=worker,
+            name="AutoClockInSubmit",
+            daemon=True,
+        ).start()
 
     # ------------------------------------------------------------------
     # Today total (Server-backed floor)
@@ -3235,7 +3341,7 @@ class TrayApp:
                 session = self.db.get_active_remote_work_session()
                 now_epoch = int(time.time())
                 if session is not None:
-                    if self.tracker.capture_allowed and int(session.get("tracker_allowed") or 0):
+                    if self.tracker.capture_allowed:
                         self._remote_collector.collect(now_epoch, session)
                 else:
                     self._remote_collector.flush(now_epoch)
@@ -3722,6 +3828,8 @@ class TrayApp:
 
     def _start_remote_overtime(self) -> None:
         """Fetch allowed projects off the UI thread, then open the dialog."""
+        if self.tracker.remote_work_session_active:
+            return
         lang = self.config.language
         if self.api_client is None or self.auth_session is None:
             show_info_dialog_async(
@@ -4159,6 +4267,192 @@ class TrayApp:
         )
         self._on_server_state_change()
         return True
+
+    # ---------------------------------------------------------
+    # Remote Meeting Project-Switching Flow
+    # ---------------------------------------------------------
+    def _meeting_clock_out_remote(self, attendance_id: str, reason: str) -> bool:
+        """Flush and close the active remote session on the server."""
+        api_client = self.api_client
+        if api_client is None or not attendance_id:
+            return False
+        try:
+            self._remote_collector.flush(int(time.time()), str(attendance_id))
+        except Exception as exc:
+            logger.warning("Could not flush segments before meeting clock-out: %s", exc)
+        try:
+            result = api_client.clock_out_remote(int(attendance_id), reason=reason)
+            if not result.success:
+                logger.warning("Meeting clock-out failed: %s", result.message)
+                return False
+        except Exception as exc:
+            logger.warning("Meeting clock-out error: %s", exc)
+            return False
+        try:
+            if self._remote_uploader is not None:
+                self._remote_uploader.upload_pending(force=True)
+        except Exception as exc:
+            logger.warning("Upload after meeting clock-out failed: %s", exc)
+        self._sync_remote_work_snapshot(None, "clock_out")
+        self._refresh_capture_authority()
+        clear_dashboard_cache()
+        self._on_server_state_change()
+        return True
+
+    def _meeting_clock_in_remote(self, project_id: int, project_name: str | None) -> str | None:
+        """Clock in remotely to ``project_id`` and return the new attendance_id."""
+        api_client = self.api_client
+        if api_client is None:
+            return None
+        try:
+            result = api_client.clock_in_remote(int(project_id))
+            if not result.success or result.attendance_id is None:
+                logger.warning("Meeting clock-in failed: %s", result.message)
+                return None
+            new_att_id = str(result.attendance_id)
+            try:
+                session = api_client.get_current_session()
+            except Exception:
+                session = None
+            if session is not None and session.is_open:
+                self._sync_remote_work_snapshot(session, "desktop_meeting")
+            else:
+                self.tracker.set_remote_work_snapshot(
+                    attendance_id=new_att_id,
+                    project_id=str(project_id),
+                    project_name=project_name,
+                    active=True,
+                    tracker_allowed=True,
+                )
+            self._refresh_capture_authority()
+            clear_dashboard_cache()
+            self._on_server_state_change()
+            return new_att_id
+        except Exception as exc:
+            logger.warning("Meeting clock-in error: %s", exc)
+            return None
+
+    def _on_meeting_started(self, signal: MeetingSignal, start_ts: int) -> None:
+        """Prompt remote employee whether the detected meeting is on the same or another project."""
+        if not self.tracker.remote_work_session_active or self.api_client is None:
+            return
+        try:
+            active_remote = self.db.get_active_remote_work_session()
+        except Exception:
+            active_remote = None
+        if not active_remote:
+            return
+
+        orig_att_id = str(active_remote["attendance_id"])
+        orig_pid = (
+            int(active_remote["project_id"])
+            if active_remote.get("project_id") is not None
+            else None
+        )
+        orig_pname = str(active_remote.get("project_name") or "")
+
+        with self._remote_meeting_lock:
+            self._remote_meeting_state = {
+                "mode": "same",
+                "orig_attendance_id": orig_att_id,
+                "orig_project_id": orig_pid,
+                "orig_project_name": orig_pname,
+                "curr_attendance_id": orig_att_id,
+                "curr_project_id": orig_pid,
+                "curr_project_name": orig_pname,
+            }
+
+        lang = self.config.language
+
+        def _on_options(options: list[tuple[int, str]], _err: str | None) -> None:
+            def _handle_choice(choice: str, new_pid: int | None, new_pname: str | None) -> None:
+                def _worker() -> None:
+                    if choice == "same":
+                        return
+                    if choice == "unlisted":
+                        self.tracker.keep_meeting_watch_when_clocked_out = True
+                        with self._remote_meeting_lock:
+                            if self._remote_meeting_state is not None:
+                                self._remote_meeting_state["mode"] = "unlisted"
+                                self._remote_meeting_state["curr_attendance_id"] = None
+                                self._remote_meeting_state["curr_project_id"] = None
+                                self._remote_meeting_state["curr_project_name"] = None
+                        self._meeting_clock_out_remote(
+                            orig_att_id, "Meeting on unlisted project"
+                        )
+                        return
+                    if choice == "switch" and new_pid is not None:
+                        self._meeting_clock_out_remote(
+                            orig_att_id,
+                            f"Switching to meeting on project {new_pname or new_pid}",
+                        )
+                        new_att_id = self._meeting_clock_in_remote(new_pid, new_pname)
+                        with self._remote_meeting_lock:
+                            if self._remote_meeting_state is not None:
+                                self._remote_meeting_state["mode"] = "switched"
+                                self._remote_meeting_state["curr_attendance_id"] = new_att_id
+                                self._remote_meeting_state["curr_project_id"] = new_pid
+                                self._remote_meeting_state["curr_project_name"] = new_pname
+
+                threading.Thread(target=_worker, daemon=True, name="MeetingStartSwitch").start()
+
+            show_remote_meeting_start_dialog_async(
+                orig_pname, options, _handle_choice, lang=lang
+            )
+
+        self._load_auto_clockin_options(_on_options)
+
+    def _on_meeting_ended(self, signal: MeetingSignal | None, end_ts: int) -> None:
+        """Prompt remote employee after meeting ends (120s timeout auto clocks out)."""
+        self.tracker.keep_meeting_watch_when_clocked_out = False
+        with self._remote_meeting_lock:
+            state = self._remote_meeting_state
+            self._remote_meeting_state = None
+        if not state or self.api_client is None:
+            return
+
+        lang = self.config.language
+        mode = str(state.get("mode") or "same")
+        orig_pid = state.get("orig_project_id")
+        orig_pname = state.get("orig_project_name")
+        curr_att_id = state.get("curr_attendance_id")
+        curr_pname = state.get("curr_project_name")
+
+        def _on_options(options: list[tuple[int, str]], _err: str | None) -> None:
+            def _handle_end(action: str, chosen_pid: int | None, chosen_pname: str | None) -> None:
+                def _worker() -> None:
+                    if action == "keep_curr":
+                        return
+                    if action == "return_prev" and orig_pid is not None:
+                        if curr_att_id:
+                            self._meeting_clock_out_remote(
+                                str(curr_att_id),
+                                f"Meeting ended, returning to project {orig_pname or orig_pid}",
+                            )
+                        self._meeting_clock_in_remote(int(orig_pid), orig_pname)
+                        return
+                    if action == "project" and chosen_pid is not None:
+                        self._meeting_clock_in_remote(int(chosen_pid), chosen_pname)
+                        return
+                    if action == "clockout":
+                        if mode != "unlisted" and curr_att_id:
+                            self._meeting_clock_out_remote(
+                                str(curr_att_id), "Meeting ended (clock-out)"
+                            )
+
+                threading.Thread(target=_worker, daemon=True, name="MeetingEndSwitch").start()
+
+            show_remote_meeting_end_dialog_async(
+                mode=mode,
+                prev_project_name=orig_pname,
+                curr_project_name=curr_pname,
+                remote_projects=options,
+                on_result=_handle_end,
+                lang=lang,
+                timeout_seconds=120,
+            )
+
+        self._load_auto_clockin_options(_on_options)
 
     def _toggle_pause(self) -> None:
         if self.tracker.is_paused():

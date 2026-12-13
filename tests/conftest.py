@@ -20,8 +20,31 @@ from __future__ import annotations
 import os
 import tempfile
 
+import pytest
+
 _SESSION_BACKUPS_DIR = tempfile.mkdtemp(prefix="tt-tests-backups-")
 os.environ["TIMETRACKER_BACKUPS_DIR"] = _SESSION_BACKUPS_DIR
+
+
+@pytest.fixture(autouse=True)
+def _no_real_desktop(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep meeting detection away from the machine running the tests.
+
+    The tracker reads the whole desktop — every visible window and the live
+    microphone — so a Google Meet tab left open on the developer's machine
+    becomes a detected meeting, and a detected meeting suppresses the presence
+    popup. That has already turned green runs red twice (§83, §84), each time
+    fixed one fixture at a time; this closes the class of failure instead.
+
+    Tests that need windows or a microphone pass their own callbacks
+    (``enumerate_windows_fn`` / ``active_mic_apps_fn``) and are unaffected.
+    """
+    monkeypatch.setattr(
+        "time_tracker.core.tracker.enumerate_open_windows", lambda: [], raising=True
+    )
+    monkeypatch.setattr(
+        "time_tracker.core.tracker.active_microphone_apps", lambda: set(), raising=True
+    )
 
 
 class _ClosingTemporaryDirectory(tempfile.TemporaryDirectory):

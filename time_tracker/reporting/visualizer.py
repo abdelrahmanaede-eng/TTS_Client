@@ -464,6 +464,8 @@ class DashboardDataService:
     reconstructs official metrics from the client's local SQLite database.
     """
 
+    MAX_CACHE_ENTRIES = 60
+
     def __init__(
         self,
         api_client: TrackerApiClient | None = None,
@@ -616,13 +618,21 @@ class DashboardDataService:
                     fetched_at_utc=fetched_at_utc,
                 )
                 with self._cache_lock:
+                    if dto.time_zone_id:
+                        self._server_zone = dto.time_zone_id
+                normalized["server_today"] = self.today().isoformat()
+                with self._cache_lock:
+                    if key not in self._cache and len(self._cache) >= self.MAX_CACHE_ENTRIES:
+                        oldest_key = min(
+                            self._cache,
+                            key=lambda k: self._cache[k].fetched_monotonic,
+                        )
+                        del self._cache[oldest_key]
                     self._cache[key] = _CachedDashboardSnapshot(
                         payload=copy.deepcopy(normalized),
                         fetched_monotonic=_time.monotonic(),
                         fetched_at_utc=fetched_at_utc,
                     )
-                    if dto.time_zone_id:
-                        self._server_zone = dto.time_zone_id
                 return normalized
             except Exception as exc:
                 if isinstance(exc, TrackerReauthenticationRequired):
@@ -837,11 +847,15 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path in ("/", "/dashboard"):
+            date_str = params.get("date", [None])[0]
             try:
-                date_str = params.get("date", [None])[0]
                 # No date asked: let the service resolve "today" in the Server's
                 # zone, so the page never opens on a day the Server calls empty.
                 target_d = date.fromisoformat(date_str) if date_str else None
+            except ValueError:
+                self.send_error(400, "Invalid date format; expected YYYY-MM-DD")
+                return
+            try:
                 data = srv.dashboard_service.get_dashboard_data(target_date=target_d)
                 html_str = generate_dashboard_html(
                     data,
@@ -863,13 +877,27 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/official":
+            date_str = params.get("date", [None])[0]
             try:
-                date_str = params.get("date", [None])[0]
                 target_d = (
                     date.fromisoformat(date_str)
                     if date_str
                     else srv.dashboard_service.today()
                 )
+            except ValueError:
+                body = json.dumps({
+                    "success": False,
+                    "error": "invalid_date",
+                    "message": "Invalid date format; expected YYYY-MM-DD.",
+                }).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            try:
                 api_client = getattr(srv, "api_client", None)
                 if api_client is None:
                     body = json.dumps({
@@ -936,9 +964,23 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/data":
+            date_str = params.get("date", [None])[0]
             try:
-                date_str = params.get("date", [None])[0]
                 target_d = date.fromisoformat(date_str) if date_str else None
+            except ValueError:
+                body = json.dumps({
+                    "success": False,
+                    "error": "invalid_date",
+                    "message": "Invalid date format; expected YYYY-MM-DD.",
+                }).encode("utf-8")
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            try:
                 force_refresh = params.get("refresh", ["0"])[0] in ("1", "true", "yes")
                 data = srv.dashboard_service.get_dashboard_data(
                     target_date=target_d,
@@ -999,6 +1041,8 @@ class _ThreadingDashboardServer(socketserver.ThreadingTCPServer):
 
 
 class DashboardServer:
+    MAX_CACHE_ENTRIES = 60
+
     def __init__(
         self,
         db: Database | None,

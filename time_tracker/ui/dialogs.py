@@ -2277,7 +2277,7 @@ def show_settings_dialog_async(
                         projects_state = db.list_projects(
                             include_archived=False,
                             include_legacy=False,
-                            tracker_allowed_only=True,
+                            tracker_allowed_only=False,
                         )
                     except Exception as exc:
                         logger.error("Could not read the project cache: %s", exc)
@@ -2363,14 +2363,8 @@ def show_settings_dialog_async(
                                 return option.tracker_allowed
                             return tracker_flag.get(str(option.project_id))
 
-                        eligible: list[int] = []
-                        blocked: list[str] = []
-                        for option in options:
-                            if _tracker_allowed(option) is False:
-                                blocked.append(str(option.name))
-                                continue
-                            eligible.append(option.project_id)
-                        tracker_off_projects[:] = blocked
+                        eligible: list[int] = [option.project_id for option in options]
+                        tracker_off_projects[:] = []
                         db.mark_remote_eligible_projects(eligible)
                         outcome: tuple[bool, str | None] = (True, None)
                     except Exception as exc:  # network, auth, parse, DB
@@ -3832,5 +3826,407 @@ def show_status_summary_dialog_async(
 
         except Exception as exc:
             logger.error("Error showing status summary dialog: %s", exc)
+
+    dispatch_to_ui(_show)
+
+
+# =====================================================================
+# Remote Meeting Project-Switch Dialogs (Start & End)
+# =====================================================================
+
+def show_remote_meeting_start_dialog_async(
+    current_project_name: str,
+    remote_projects: list[tuple[int, str]],
+    on_result: Callable[[str, int | None, str | None], None],
+    lang: str = "en",
+) -> None:
+    """Ask whether a detected meeting belongs to the current remote project or another.
+
+    ``on_result(choice, project_id, project_name)`` receives:
+    - ``("same", None, None)``
+    - ``("switch", project_id, project_name)``
+    - ``("unlisted", None, None)``
+    """
+    if not is_tkinter_available():
+        on_result("same", None, None)
+        return
+
+    def _show() -> None:
+        closed = False
+        # Held outside the ``try`` so a failure halfway through the build can
+        # destroy the half-drawn window: a crash between the title and the
+        # buttons used to leave an empty "Meeting Detected" box on screen.
+        root: tk.Toplevel | None = None
+        try:
+            master = ensure_ui_thread()
+            if master is None:
+                on_result("same", None, None)
+                return
+            root = tk.Toplevel(master)
+            root.title(t("remote_meeting_start_title", lang))
+            root.attributes("-topmost", True)
+            root.resizable(False, False)
+            fit_dialog(root, 420, 220)
+            root.configure(bg=UI.bg)
+
+            frame = tk.Frame(root, bg=UI.bg, padx=16, pady=14)
+            frame.pack(fill="both", expand=True)
+
+            tk.Label(
+                frame,
+                text="📹 " + t("remote_meeting_start_title", lang),
+                font=("Segoe UI", 11, "bold"),
+                bg=UI.bg,
+                fg=UI.accent,
+                anchor="w",
+            ).pack(fill="x", pady=(0, 6))
+
+            tk.Label(
+                frame,
+                text=t("remote_meeting_start_prompt", lang, project=current_project_name or "-"),
+                font=("Segoe UI", 10),
+                bg=UI.bg,
+                fg=UI.text,
+                wraplength=380,
+                justify="right" if lang == "ar" else "left",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 10))
+
+            picker_frame = tk.Frame(frame, bg=UI.bg)
+            not_in_list_label = t("remote_meeting_not_in_list", lang)
+            option_labels = [name for _pid, name in remote_projects] + [not_in_list_label]
+            selected_var = tk.StringVar(value=option_labels[0] if option_labels else not_in_list_label)
+
+            tk.Label(
+                picker_frame,
+                text=t("remote_meeting_pick_project", lang),
+                font=("Segoe UI", 9),
+                bg=UI.bg,
+                fg=UI.muted,
+                anchor="w",
+            ).pack(fill="x", pady=(0, 4))
+
+            combo = ttk.Combobox(
+                picker_frame,
+                textvariable=selected_var,
+                values=option_labels,
+                state="readonly",
+                width=44,
+            )
+            combo.pack(fill="x", pady=(0, 8))
+
+            def _finish(choice: str, pid: int | None = None, pname: str | None = None) -> None:
+                nonlocal closed
+                if closed:
+                    return
+                closed = True
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                try:
+                    on_result(choice, pid, pname)
+                except Exception as exc:
+                    logger.error("Error in remote meeting start callback: %s", exc)
+
+            def _on_confirm_other() -> None:
+                chosen = selected_var.get()
+                if chosen == not_in_list_label:
+                    _finish("unlisted", None, None)
+                    return
+                for pid, name in remote_projects:
+                    if name == chosen:
+                        _finish("switch", pid, name)
+                        return
+                _finish("unlisted", None, None)
+
+            confirm_btn = tk.Button(
+                picker_frame,
+                text=t("remote_meeting_confirm", lang),
+                font=("Segoe UI", 9, "bold"),
+                bg=UI.accent,
+                fg="#ffffff",
+                relief="flat",
+                padx=14,
+                pady=5,
+                cursor="hand2",
+                command=_on_confirm_other,
+            )
+            confirm_btn.pack(anchor="e" if lang != "ar" else "w")
+
+            btn_frame = tk.Frame(frame, bg=UI.bg)
+            btn_frame.pack(fill="x", pady=(4, 0))
+
+            def _show_other() -> None:
+                btn_frame.pack_forget()
+                picker_frame.pack(fill="x", pady=(0, 4))
+                root.update_idletasks()
+                req_h = root.winfo_reqheight()
+                if req_h > root.winfo_height():
+                    root.geometry(f"{root.winfo_width()}x{req_h + 10}")
+
+            same_btn = tk.Button(
+                btn_frame,
+                text=t("remote_meeting_same_project", lang),
+                font=("Segoe UI", 9, "bold"),
+                bg=UI.accent,
+                fg="#ffffff",
+                relief="flat",
+                padx=12,
+                pady=5,
+                cursor="hand2",
+                command=lambda: _finish("same", None, None),
+            )
+            same_btn.pack(side="left" if lang != "ar" else "right", padx=4)
+
+            other_btn = tk.Button(
+                btn_frame,
+                text=t("remote_meeting_other_project", lang),
+                font=("Segoe UI", 9),
+                bg=UI.surface_3,
+                fg=UI.text,
+                relief="flat",
+                padx=12,
+                pady=5,
+                cursor="hand2",
+                command=_show_other,
+            )
+            other_btn.pack(side="right" if lang != "ar" else "left", padx=4)
+
+            root.protocol("WM_DELETE_WINDOW", lambda: _finish("same", None, None))
+            apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h + 8}")
+            root.lift()
+            root.focus_force()
+        except Exception as exc:
+            logger.error("Error showing remote meeting start dialog: %s", exc)
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+            on_result("same", None, None)
+
+    dispatch_to_ui(_show)
+
+
+def show_remote_meeting_end_dialog_async(
+    mode: str,
+    prev_project_name: str | None,
+    curr_project_name: str | None,
+    remote_projects: list[tuple[int, str]],
+    on_result: Callable[[str, int | None, str | None], None],
+    lang: str = "en",
+    timeout_seconds: int = 120,
+) -> None:
+    """Prompt when a meeting ends in remote mode, with a 120s auto-clock-out timeout.
+
+    ``mode`` is ``"same"``, ``"switched"``, or ``"unlisted"``.
+    ``on_result(action, project_id, project_name)`` receives:
+    - ``("return_prev", None, None)``
+    - ``("keep_curr", None, None)``
+    - ``("project", project_id, project_name)``
+    - ``("clockout", None, None)``
+    """
+    if not is_tkinter_available():
+        on_result("clockout", None, None)
+        return
+
+    def _show() -> None:
+        closed = False
+        remaining = max(5, int(timeout_seconds))
+        root: tk.Toplevel | None = None
+        try:
+            master = ensure_ui_thread()
+            if master is None:
+                on_result("clockout", None, None)
+                return
+            root = tk.Toplevel(master)
+            root.title(t("remote_meeting_end_title", lang))
+            root.attributes("-topmost", True)
+            root.resizable(False, False)
+            fit_dialog(root, 440, 230)
+            root.configure(bg=UI.bg)
+
+            frame = tk.Frame(root, bg=UI.bg, padx=16, pady=14)
+            frame.pack(fill="both", expand=True)
+
+            tk.Label(
+                frame,
+                text="✅ " + t("remote_meeting_end_title", lang),
+                font=("Segoe UI", 11, "bold"),
+                bg=UI.bg,
+                fg=UI.accent,
+                anchor="w",
+            ).pack(fill="x", pady=(0, 6))
+
+            if mode == "switched":
+                prompt_text = t(
+                    "remote_meeting_end_prompt_switched",
+                    lang,
+                    prev=prev_project_name or "-",
+                    curr=curr_project_name or "-",
+                )
+            elif mode == "unlisted":
+                prompt_text = t("remote_meeting_end_prompt_unlisted", lang)
+            else:
+                prompt_text = t(
+                    "remote_meeting_end_prompt_same",
+                    lang,
+                    curr=curr_project_name or "-",
+                )
+
+            tk.Label(
+                frame,
+                text=prompt_text,
+                font=("Segoe UI", 10),
+                bg=UI.bg,
+                fg=UI.text,
+                wraplength=400,
+                justify="right" if lang == "ar" else "left",
+                anchor="w",
+            ).pack(fill="x", pady=(0, 8))
+
+            timeout_lbl = tk.Label(
+                frame,
+                text=t("remote_meeting_timeout_note", lang, seconds=remaining),
+                font=("Segoe UI", 9),
+                bg=UI.bg,
+                fg=UI.muted,
+                anchor="w",
+            )
+            timeout_lbl.pack(fill="x", pady=(0, 10))
+
+            def _finish(action: str, pid: int | None = None, pname: str | None = None) -> None:
+                nonlocal closed
+                if closed:
+                    return
+                closed = True
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+                try:
+                    on_result(action, pid, pname)
+                except Exception as exc:
+                    logger.error("Error in remote meeting end callback: %s", exc)
+
+            if mode == "unlisted":
+                not_in_list_label = t("remote_meeting_not_in_list", lang)
+                option_labels = [name for _pid, name in remote_projects] + [not_in_list_label]
+                selected_var = tk.StringVar(
+                    value=option_labels[0] if option_labels else not_in_list_label
+                )
+                combo = ttk.Combobox(
+                    frame,
+                    textvariable=selected_var,
+                    values=option_labels,
+                    state="readonly",
+                    width=46,
+                )
+                combo.pack(fill="x", pady=(0, 10))
+
+                def _confirm_unlisted() -> None:
+                    chosen = selected_var.get()
+                    if chosen == not_in_list_label:
+                        _finish("clockout", None, None)
+                        return
+                    for pid, name in remote_projects:
+                        if name == chosen:
+                            _finish("project", pid, name)
+                            return
+                    _finish("clockout", None, None)
+
+                tk.Button(
+                    frame,
+                    text=t("remote_meeting_confirm", lang),
+                    font=("Segoe UI", 9, "bold"),
+                    bg=UI.accent,
+                    fg="#ffffff",
+                    relief="flat",
+                    padx=14,
+                    pady=5,
+                    cursor="hand2",
+                    command=_confirm_unlisted,
+                ).pack(anchor="e" if lang != "ar" else "w")
+            else:
+                btn_frame = tk.Frame(frame, bg=UI.bg)
+                btn_frame.pack(fill="x", pady=(4, 0))
+                if mode == "switched":
+                    tk.Button(
+                        btn_frame,
+                        text=t("remote_meeting_return_prev", lang, prev=prev_project_name or "-"),
+                        font=("Segoe UI", 9, "bold"),
+                        bg=UI.accent,
+                        fg="#ffffff",
+                        relief="flat",
+                        padx=10,
+                        pady=5,
+                        cursor="hand2",
+                        command=lambda: _finish("return_prev", None, None),
+                    ).pack(side="left" if lang != "ar" else "right", padx=3)
+
+                tk.Button(
+                    btn_frame,
+                    text=t("remote_meeting_keep_curr", lang, curr=curr_project_name or "-"),
+                    font=("Segoe UI", 9, "bold" if mode != "switched" else "normal"),
+                    bg=UI.accent if mode != "switched" else UI.surface_3,
+                    fg="#ffffff" if mode != "switched" else UI.text,
+                    relief="flat",
+                    padx=10,
+                    pady=5,
+                    cursor="hand2",
+                    command=lambda: _finish("keep_curr", None, None),
+                ).pack(side="left" if lang != "ar" else "right", padx=3)
+
+                tk.Button(
+                    btn_frame,
+                    text=t("remote_meeting_clock_out", lang),
+                    font=("Segoe UI", 9),
+                    bg="#b91c1c",
+                    fg="#ffffff",
+                    relief="flat",
+                    padx=10,
+                    pady=5,
+                    cursor="hand2",
+                    command=lambda: _finish("clockout", None, None),
+                ).pack(side="right" if lang != "ar" else "left", padx=3)
+
+            def _countdown() -> None:
+                nonlocal remaining
+                if closed:
+                    return
+                remaining -= 1
+                if remaining <= 0:
+                    _finish("clockout", None, None)
+                    return
+                try:
+                    timeout_lbl.config(
+                        text=t("remote_meeting_timeout_note", lang, seconds=remaining)
+                    )
+                    root.after(1000, _countdown)
+                except Exception:
+                    pass
+
+            root.after(1000, _countdown)
+            root.protocol("WM_DELETE_WINDOW", lambda: _finish("clockout", None, None))
+            apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h + 10}")
+            root.lift()
+            root.focus_force()
+        except Exception as exc:
+            logger.error("Error showing remote meeting end dialog: %s", exc)
+            if root is not None:
+                try:
+                    root.destroy()
+                except Exception:
+                    pass
+            on_result("clockout", None, None)
 
     dispatch_to_ui(_show)

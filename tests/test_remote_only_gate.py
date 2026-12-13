@@ -668,8 +668,12 @@ def test_an_on_site_day_still_records_when_the_session_allows_it(tmp_path) -> No
     assert len(_events(db)) == 1
 
 
-def test_the_plan_does_not_matter_for_a_blocked_session(tmp_path) -> None:
-    """``trackerAllowed: false`` still stops recording, whatever the plan says."""
+def test_a_blocked_session_is_recorded_whatever_the_plan_says(tmp_path) -> None:
+    """Decision 1a: ``trackerAllowed: false`` no longer stops recording.
+
+    The rule from 2026-12-12 (a blocked project records nothing) was reversed by
+    decision 1a: the Server opens the session, so the Desktop records it.
+    """
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     # What the tray does on every Hello/SessionChanged before evaluating.
@@ -691,5 +695,5 @@ def test_the_plan_does_not_matter_for_a_blocked_session(tmp_path) -> None:
     app._evaluate_capture_eligibility()
     tracker._tick()
 
-    assert tracker.capture_allowed is False
-    assert _events(db) == []
+    assert tracker.capture_allowed is True
+    assert len(_events(db)) == 1

@@ -26,8 +26,14 @@ mentions a meeting never starts one.
 
 from __future__ import annotations
 
+import ctypes
+import logging
+import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Sequence
+
+logger = logging.getLogger(__name__)
 
 #: Executables that render web pages in a tab (the title is ``<page> - <browser>``).
 BROWSER_EXECUTABLES = frozenset(
@@ -51,6 +57,14 @@ BROWSER_EXECUTABLES = frozenset(
 #: timeline has to answer *which* page, not only which site (decision 75), so the
 #: old 24-character site-only label no longer applies.
 MAX_CONTEXT_CHARS = 80
+
+#: How long a meeting whose microphone is already open must stay on screen before
+#: it is written. A title on its own is only a hint — a ``Meet - …`` tab can sit
+#: in the background all afternoon — so that case keeps the full
+#: ``meeting_min_seconds`` (60 s by default). A title *and* a live microphone in
+#: the same executable is a call the employee is actually in, and waiting a whole
+#: minute for it reads as "the app did not notice my meeting".
+MIC_CONFIRMED_MIN_SECONDS = 15
 
 #: Browsers append their own name to the page title. Longest alternatives come
 #: first so `` - Google Chrome`` is not clipped to ``Chrome``.
@@ -131,11 +145,23 @@ class MeetingSignal:
     ``provider`` is the product name shown to the employee (``Google Meet``),
     ``app_name`` the executable it was seen in, and ``surface`` tells whether the
     meeting runs in a browser tab or in a native client.
+
+    ``mic_confirmed`` is set when the same executable was also holding the
+    Windows microphone at the moment of the sighting. A title alone is a guess
+    (a ``Meet - abc-defg-hij`` tab can sit open for an hour), while a title plus
+    an open microphone is a call in progress — so :class:`MeetingDetector`
+    records it after the short window instead of the long one.
+
+    ``weak`` marks a title that is only a *page*, never proof of a call: the
+    Google Meet landing page is titled ``Google Meet``, exactly like a call
+    without its code, so it counts only when the microphone confirms it.
     """
 
     provider: str
     app_name: str
     surface: str  # "browser" | "app"
+    mic_confirmed: bool = False
+    weak: bool = False
 
     def describe(self) -> str:
         """``Google Meet on chrome.exe`` — the label the session note carries."""
@@ -148,7 +174,6 @@ class MeetingSignal:
 _BROWSER_MEETING_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     # Google Meet titles: ``Meet - abc-defg-hij``, ``Meet - Weekly sync``.
     ("Google Meet", re.compile(r"^(?:Google\s+)?Meet\s*[-–—]\s*\S", re.IGNORECASE)),
-    ("Google Meet", re.compile(r"^Google Meet\b", re.IGNORECASE)),
     # Zoom web client: ``Zoom Meeting``, ``<topic> - Zoom``.
     ("Zoom", re.compile(r"^Zoom\s+(?:Meeting|Webinar)\b", re.IGNORECASE)),
     ("Zoom", re.compile(r"[-–—|]\s*Zoom$", re.IGNORECASE)),
@@ -169,6 +194,26 @@ _BROWSER_MEETING_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Webex", re.compile(r"[-–—|]\s*Webex$", re.IGNORECASE)),
     ("Jitsi Meet", re.compile(r"^Jitsi\s+Meet\b", re.IGNORECASE)),
     ("GoTo Meeting", re.compile(r"^GoTo\s*Meeting\b|[-–—|]\s*GoTo\s*Meeting$", re.IGNORECASE)),
+    ("Discord", re.compile(r"^(?:Voice Connected|Discord\s+(?:Voice|Call|Stage))\b|[-–—|]\s*Discord\s+(?:Voice|Call|Huddle)\b", re.IGNORECASE)),
+    ("Slack", re.compile(r"^(?:Huddle|Slack\s+Huddle|Slack\s+Call)\b|[-–—|]\s*Huddle\s*[-–—|]\s*Slack$", re.IGNORECASE)),
+    ("Whereby", re.compile(r"[-–—|]\s*Whereby$|^Whereby\b", re.IGNORECASE)),
+    ("Around", re.compile(r"[-–—|]\s*Around$|^Around\s+Meeting\b", re.IGNORECASE)),
+    ("Gather", re.compile(r"[-–—|]\s*Gather$|^Gather\s+Town\b", re.IGNORECASE)),
+    ("BlueJeans", re.compile(r"^BlueJeans\b|[-–—|]\s*BlueJeans$", re.IGNORECASE)),
+    ("RingCentral", re.compile(r"^RingCentral\s+(?:Video|Meeting)\b|[-–—|]\s*RingCentral\s+Video$", re.IGNORECASE)),
+    ("BigBlueButton", re.compile(r"[-–—|]\s*BigBlueButton$|^BigBlueButton\b", re.IGNORECASE)),
+    ("8x8 Meet", re.compile(r"^8x8\s+Meet\b|[-–—|]\s*8x8\s+Meet$", re.IGNORECASE)),
+)
+
+#: Titles that *may* be a call but are also what the service shows when nobody
+#: is in one. The Google Meet landing page (``meet.google.com``) is titled
+#: ``Google Meet``; the in-call title always carries the code (``Meet - …``).
+#: A rule here produces a :attr:`MeetingSignal.weak` signal, which
+#: :func:`detect_background_meeting` only accepts while the microphone is open.
+#: Without this, an employee who leaves the Meet tab open in the background gets
+#: a "meeting" that never ends.
+_WEAK_BROWSER_MEETING_RULES: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Google Meet", re.compile(r"^Google Meet$", re.IGNORECASE)),
 )
 
 #: ``(executable, provider, regex)`` for a native meeting client. The
@@ -189,8 +234,17 @@ _NATIVE_MEETING_RULES: tuple[tuple[str, str, re.Pattern[str]], ...] = (
     ),
     ("webexmta.exe", "Webex", re.compile(r"\bWebex\b", re.IGNORECASE)),
     ("webex.exe", "Webex", re.compile(r"^Webex\s+(?:Meeting|Webinar)\b", re.IGNORECASE)),
+    ("ptoneclk.exe", "Webex", re.compile(r"\bWebex\b", re.IGNORECASE)),
     ("wemeetapp.exe", "Tencent Meeting", re.compile(r"腾讯会议|Tencent Meeting", re.IGNORECASE)),
     ("gotomeeting.exe", "GoTo Meeting", re.compile(r"^GoTo\s*Meeting\b", re.IGNORECASE)),
+    ("discord.exe", "Discord", re.compile(r"\b(?:Voice|Call|Huddle|Stage)\b", re.IGNORECASE)),
+    ("slack.exe", "Slack", re.compile(r"\b(?:Huddle|Call)\b", re.IGNORECASE)),
+    ("skype.exe", "Skype", re.compile(r"\b(?:Call|Meeting)\b", re.IGNORECASE)),
+    ("lync.exe", "Skype for Business", re.compile(r"\b(?:Call|Meeting|Conversation)\b", re.IGNORECASE)),
+    ("amazonchime.exe", "Amazon Chime", re.compile(r"\b(?:Meeting|Call)\b", re.IGNORECASE)),
+    ("bluejeans.exe", "BlueJeans", re.compile(r"\b(?:BlueJeans|Meeting)\b", re.IGNORECASE)),
+    ("ringcentral.exe", "RingCentral", re.compile(r"\b(?:Meeting|Video|Call)\b", re.IGNORECASE)),
+    ("rcapp.exe", "RingCentral", re.compile(r"\b(?:Meeting|Video|Call)\b", re.IGNORECASE)),
 )
 
 
@@ -261,6 +315,11 @@ def detect_meeting(app_name: str, window_title: str) -> MeetingSignal | None:
         for provider, pattern in _BROWSER_MEETING_RULES:
             if pattern.search(page):
                 return MeetingSignal(provider=provider, app_name=app, surface="browser")
+        for provider, pattern in _WEAK_BROWSER_MEETING_RULES:
+            if pattern.search(page):
+                return MeetingSignal(
+                    provider=provider, app_name=app, surface="browser", weak=True
+                )
         return None
 
     lowered = app.lower()
@@ -293,8 +352,289 @@ def context_label(app_name: str, window_title: str) -> str:
 #: one of these means the foreground surface *was* a meeting, because
 #: :func:`context_label` only ever writes a provider name in that case.
 MEETING_PROVIDERS = frozenset(
-    {"Google Meet", "Zoom", "Microsoft Teams", "Webex", "Jitsi Meet", "GoTo Meeting", "Tencent Meeting"}
+    {
+        "Google Meet",
+        "Zoom",
+        "Microsoft Teams",
+        "Webex",
+        "Jitsi Meet",
+        "GoTo Meeting",
+        "Tencent Meeting",
+        "Discord",
+        "Slack",
+        "Skype",
+        "Skype for Business",
+        "Amazon Chime",
+        "BlueJeans",
+        "RingCentral",
+        "Whereby",
+        "Around",
+        "Gather",
+        "BigBlueButton",
+        "8x8 Meet",
+    }
 )
+
+#: Executables whose active microphone usage confirms an ongoing meeting even
+#: when the user switches tabs, alt-tabs, or shares their screen.
+MEETING_MIC_EXECUTABLES = BROWSER_EXECUTABLES | frozenset(
+    {
+        "zoom.exe",
+        "teams.exe",
+        "ms-teams.exe",
+        "webexmta.exe",
+        "webex.exe",
+        "ptoneclk.exe",
+        "wemeetapp.exe",
+        "gotomeeting.exe",
+        "discord.exe",
+        "slack.exe",
+        "skype.exe",
+        "lync.exe",
+        "amazonchime.exe",
+        "bluejeans.exe",
+        "ringcentral.exe",
+        "rcapp.exe",
+    }
+)
+
+
+def enumerate_open_windows() -> list[tuple[str, str]]:
+    """Return ``[(exe_name, window_title), ...]`` for all visible top-level windows.
+
+    Allows detecting a meeting even when the user switches to another window,
+    uses a second monitor, or shares their screen. Never raises.
+    """
+    if os.name != "nt":
+        return []
+    try:
+        user32 = ctypes.windll.user32
+        kernel32 = ctypes.windll.kernel32
+    except Exception:
+        return []
+
+    results: list[tuple[str, str]] = []
+    WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
+    pid_cache: dict[int, str] = {}
+
+    def _exe_for_pid(pid: int) -> str:
+        if pid in pid_cache:
+            return pid_cache[pid]
+        exe_name = ""
+        handle = None
+        try:
+            # PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = kernel32.OpenProcess(0x1000, False, pid)
+            if handle:
+                buf = ctypes.create_unicode_buffer(512)
+                size = ctypes.c_ulong(512)
+                if kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+                    exe_name = os.path.basename(buf.value)
+        except Exception:
+            exe_name = ""
+        finally:
+            if handle:
+                try:
+                    kernel32.CloseHandle(handle)
+                except Exception:
+                    pass
+        pid_cache[pid] = exe_name
+        return exe_name
+
+    def _cb(hwnd: int, _lparam: int) -> bool:
+        try:
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            length = user32.GetWindowTextLengthW(hwnd)
+            if length <= 0:
+                return True
+            buf = ctypes.create_unicode_buffer(length + 1)
+            user32.GetWindowTextW(hwnd, buf, length + 1)
+            title = buf.value
+            if not title:
+                return True
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            exe_name = _exe_for_pid(int(pid.value))
+            if exe_name:
+                results.append((exe_name, title))
+        except Exception:
+            pass
+        return True
+
+    try:
+        user32.EnumWindows(WNDENUMPROC(_cb), 0)
+    except Exception:
+        return []
+    return results
+
+
+def active_microphone_apps() -> set[str]:
+    """Return lowercase executable names currently holding the Windows microphone.
+
+    Two sources, in order:
+
+    1. **WASAPI** (:mod:`time_tracker.core.mic_usage`) — the default capture
+       endpoints are opened and their audio sessions read. A session in the
+       ``Active`` state is a process streaming audio *now*. This is the only
+       source that is actually live: on Windows 11 build 26300 the consent store
+       below was not written at all during a Google Meet call (the Chrome entry
+       still carried an October timestamp in December), so a detector that only
+       read the store never saw the microphone.
+    2. **The consent store** — kept as the fallback for a machine where COM
+       cannot reach an endpoint. A subkey with ``LastUsedTimeStop == 0`` and
+       ``LastUsedTimeStart > 0`` means that app is using the mic.
+
+    Never raises; returns an empty set when neither source can answer.
+    """
+    if os.name != "nt":
+        return set()
+    # Imported here, not at module level: ``mic_usage`` builds COM bindings and
+    # must never be able to stop the tracker from starting.
+    try:
+        from time_tracker.core.mic_usage import active_capture_executables
+
+        live = active_capture_executables()
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("Live microphone probe unavailable: %s", exc)
+        live = None
+    if live is not None:
+        return live
+    return _consent_store_mic_apps()
+
+
+def _consent_store_mic_apps() -> set[str]:
+    """Fallback: the microphone consent store under ``HKCU``."""
+    try:
+        import winreg
+    except Exception:
+        return set()
+
+    active: set[str] = set()
+    base_path = (
+        r"Software\Microsoft\Windows\CurrentVersion\CapabilityAccessManager\ConsentStore\microphone"
+    )
+
+    def _scan_key(key_handle: Any, subkey_name: str, is_non_packaged: bool) -> None:
+        try:
+            with winreg.OpenKey(key_handle, subkey_name) as sub:
+                start_val, _ = winreg.QueryValueEx(sub, "LastUsedTimeStart")
+                stop_val, _ = winreg.QueryValueEx(sub, "LastUsedTimeStop")
+                if int(start_val) > 0 and int(stop_val) == 0:
+                    if is_non_packaged:
+                        # NonPackaged keys use '#' as path separator: C:#Program Files#...#chrome.exe
+                        exe = subkey_name.replace("#", "\\").rsplit("\\", 1)[-1].lower()
+                        if exe.endswith(".exe"):
+                            active.add(exe)
+                    else:
+                        lowered = subkey_name.lower()
+                        if "teams" in lowered:
+                            active.add("ms-teams.exe")
+                        elif "skype" in lowered:
+                            active.add("skype.exe")
+        except Exception:
+            pass
+
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, base_path) as root:
+            idx = 0
+            while True:
+                try:
+                    name = winreg.EnumKey(root, idx)
+                    idx += 1
+                except OSError:
+                    break
+                if name.lower() == "nonpackaged":
+                    try:
+                        with winreg.OpenKey(root, name) as np_key:
+                            np_idx = 0
+                            while True:
+                                try:
+                                    np_name = winreg.EnumKey(np_key, np_idx)
+                                    np_idx += 1
+                                except OSError:
+                                    break
+                                _scan_key(np_key, np_name, True)
+                    except Exception:
+                        pass
+                else:
+                    _scan_key(root, name, False)
+    except Exception:
+        return set()
+    return active
+
+
+def detect_background_meeting(
+    foreground_app: str,
+    foreground_title: str,
+    *,
+    active_signal: MeetingSignal | None = None,
+    windows: Sequence[tuple[str, str]] | None = None,
+    mic_apps: Sequence[str] | set[str] | None = None,
+) -> MeetingSignal | None:
+    """Detect a meeting from the foreground window, any open window, or mic usage.
+
+    1. Foreground window matches ``detect_meeting``.
+    2. Any visible open window matches ``detect_meeting`` (covers Alt-Tab,
+       second monitor, and screen sharing).
+    3. If a meeting is already active (``active_signal is not None``), an active
+       microphone held by that app/browser keeps the meeting alive even if the
+       user switched browser tabs during the call.
+
+    A returned signal carries ``mic_confirmed`` when the executable that shows
+    the meeting is the one holding the microphone — the difference between "a
+    meeting tab is open" and "a call is running". A :attr:`MeetingSignal.weak`
+    signal (the Meet landing page) is dropped unless the microphone confirms it,
+    and a window that only shows the landing page never hides a real meeting in
+    another window.
+    """
+    held: set[str] | None = None
+
+    def _held_apps() -> set[str]:
+        nonlocal held
+        if held is None:
+            try:
+                held = (
+                    active_microphone_apps()
+                    if mic_apps is None
+                    else {str(a).lower() for a in mic_apps}
+                )
+            except Exception:  # pragma: no cover - registry read is best effort
+                held = set()
+        return held
+
+    def _with_mic(signal: MeetingSignal) -> MeetingSignal | None:
+        if signal.mic_confirmed:
+            return signal
+        confirmed = signal.app_name.lower() in _held_apps()
+        if signal.weak and not confirmed:
+            # A landing page ("Google Meet") is not a call on its own.
+            return None
+        if confirmed:
+            return replace(signal, mic_confirmed=True)
+        return signal
+
+    fg_signal = detect_meeting(foreground_app, foreground_title)
+    if fg_signal is not None:
+        accepted = _with_mic(fg_signal)
+        if accepted is not None:
+            return accepted
+
+    open_windows = enumerate_open_windows() if windows is None else windows
+    for app, title in open_windows:
+        sig = detect_meeting(app, title)
+        if sig is None:
+            continue
+        accepted = _with_mic(sig)
+        if accepted is not None:
+            return accepted
+
+    if active_signal is not None:
+        held_apps = _held_apps()
+        if active_signal.app_name.lower() in held_apps or bool(held_apps & MEETING_MIC_EXECUTABLES):
+            return active_signal
+
+    return None
 
 
 def meeting_provider_for(context: str | None) -> str | None:
@@ -331,6 +671,10 @@ class MeetingDetector:
       ``min_seconds`` — the session is then backdated to the moment the signal
       first appeared, so nothing is lost and a 10-second glance is never a
       meeting;
+    * a signal the microphone confirms (``MeetingSignal.mic_confirmed``) only has
+      to survive ``mic_min_seconds`` (:data:`MIC_CONFIRMED_MIN_SECONDS`), because
+      an open microphone in the same executable is already proof of a live call —
+      the employee should not stare at a silent tray for a whole minute;
     * it ends after ``grace_seconds`` without the signal, closed at the last
       moment the meeting was actually on screen (alt-tabbing to answer a
       message does not split one meeting in two);
@@ -338,11 +682,18 @@ class MeetingDetector:
       meeting — the first one simply keeps running until it disappears.
     """
 
-    def __init__(self, min_seconds: int = 60, grace_seconds: int = 120) -> None:
+    def __init__(
+        self,
+        min_seconds: int = 60,
+        grace_seconds: int = 120,
+        mic_min_seconds: int = MIC_CONFIRMED_MIN_SECONDS,
+    ) -> None:
         self.min_seconds = max(1, int(min_seconds))
         self.grace_seconds = max(0, int(grace_seconds))
+        self.mic_min_seconds = max(1, int(mic_min_seconds))
         self._candidate: MeetingSignal | None = None
         self._candidate_since: int = 0
+        self._candidate_mic: bool = False
         self._active: MeetingSignal | None = None
         self._active_since: int = 0
         self._last_seen: int = 0
@@ -364,6 +715,13 @@ class MeetingDetector:
     def candidate_signal(self) -> MeetingSignal | None:
         return self._candidate
 
+    @property
+    def candidate_seconds_needed(self) -> int:
+        """How long the current candidate still has to survive (for tests/logs)."""
+        if self._candidate_mic:
+            return min(self.min_seconds, self.mic_min_seconds)
+        return self.min_seconds
+
     def reset(self) -> None:
         """Forget everything without emitting an end transition.
 
@@ -372,6 +730,7 @@ class MeetingDetector:
         """
         self._candidate = None
         self._candidate_since = 0
+        self._candidate_mic = False
         self._active = None
         self._active_since = 0
         self._last_seen = 0
@@ -391,6 +750,7 @@ class MeetingDetector:
             # A candidate that never reached the minimum is simply forgotten.
             self._candidate = None
             self._candidate_since = 0
+            self._candidate_mic = False
             return []
 
         self._last_seen = now
@@ -402,13 +762,20 @@ class MeetingDetector:
         if self._candidate is None or self._candidate.provider != signal.provider:
             self._candidate = signal
             self._candidate_since = now
+            self._candidate_mic = bool(signal.mic_confirmed)
             return []
 
-        if now - self._candidate_since >= self.min_seconds:
+        # Sticky: the microphone is read from a registry the browser updates a
+        # beat late, and one empty reading must not restart the countdown.
+        if signal.mic_confirmed:
+            self._candidate_mic = True
+
+        if now - self._candidate_since >= self.candidate_seconds_needed:
             self._active = self._candidate
             self._active_since = self._candidate_since
             self._candidate = None
             self._candidate_since = 0
+            self._candidate_mic = False
             return [MeetingTransition("start", self._active, self._active_since)]
 
         return []

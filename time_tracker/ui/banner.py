@@ -46,6 +46,13 @@ class MissingClockinBanner:
         #: banner cannot drift from the behaviour.
         away_minutes: int = AUTO_CLOCKOUT_GRACE_SECONDS // 60,
         close_reason: str | None = None,
+        previous_project_id: str | None = None,
+        load_clock_in_options: Callable[
+            [Callable[[list[tuple[int, str]], str | None], None]], None
+        ] | None = None,
+        on_clock_in: Callable[
+            [int, Callable[[str], None], Callable[[], None]], None
+        ] | None = None,
         on_retry: Callable[[], None] | None = None,
         on_opt_out: Callable[[], None] | None = None,
         on_dismiss: Callable[[], None] | None = None,
@@ -62,11 +69,23 @@ class MissingClockinBanner:
         #: ``"quit"`` (the employee closed the app). Telling someone who quit
         #: that "there was no activity" for the grace period would be a small lie.
         self._close_reason = str(close_reason or "away").strip().casefold()
+        self._previous_project_id = (
+            str(previous_project_id).strip()
+            if previous_project_id is not None and str(previous_project_id).strip()
+            else None
+        )
+        self._load_clock_in_options = load_clock_in_options
+        self._on_clock_in = on_clock_in
         self._on_retry = on_retry
         self._on_opt_out = on_opt_out
         self._on_dismiss = on_dismiss
         self._on_hide = on_hide
         self._retry_btn: ttk.Button | None = None
+        self._clockin_btn: ttk.Button | None = None
+        self._continue_btn: ttk.Button | None = None
+        self._project_combo: ttk.Combobox | None = None
+        self._project_options: list[tuple[int, str]] = []
+        self._clockin_busy: bool = False
         self._status_label: tk.Label | None = None
         self._window: tk.Toplevel | None = None
         self._live_timer_id: str | None = None
@@ -162,9 +181,14 @@ class MissingClockinBanner:
         ).pack(fill="x", pady=(6, 2))
 
         if self._project_name:
+            project_key = (
+                "banner_previous_project"
+                if self._auto_closed and self._close_reason != "quit"
+                else "banner_expected_project"
+            )
             tk.Label(
                 inner,
-                text=t("banner_expected_project", self._lang, project=self._project_name),
+                text=t(project_key, self._lang, project=self._project_name),
                 font=("Segoe UI", 9),
                 bg=BANNER_WARNING_BG,
                 fg="#888888",
@@ -177,36 +201,45 @@ class MissingClockinBanner:
             font=("Segoe UI", 9, "italic"),
             bg=BANNER_WARNING_BG,
             fg=BANNER_WARNING_FG,
+            wraplength=BANNER_WIDTH - 40,
             justify=align,
         )
         self._status_label.pack(fill="x", pady=(4, 0))
 
-        btn_frame = tk.Frame(inner, bg=BANNER_WARNING_BG)
-        btn_frame.pack(fill="x", pady=(10, 0))
-        self._retry_btn = ttk.Button(
-            btn_frame,
-            text=t("banner_btn_retry", self._lang),
-            command=self._handle_retry,
+        is_auto_clockin_mode = bool(
+            self._auto_closed
+            and self._close_reason != "quit"
+            and self._on_clock_in is not None
         )
-        # Both buttons share the row: packed to their natural size they overflow
-        # the 520 px banner and the longer label is clipped at its first letter.
-        self._retry_btn.pack(side=side, padx=(0, 8), expand=True, fill="x")
-        ttk.Button(
-            btn_frame,
-            text=t("banner_btn_optout", self._lang),
-            command=self._handle_opt_out,
-        ).pack(side=side, expand=True, fill="x")
+        if is_auto_clockin_mode:
+            self._build_auto_clockin_controls(win, inner, side=side, align=align)
+        else:
+            btn_frame = tk.Frame(inner, bg=BANNER_WARNING_BG)
+            btn_frame.pack(fill="x", pady=(10, 0))
+            self._retry_btn = ttk.Button(
+                btn_frame,
+                text=t("banner_btn_retry", self._lang),
+                command=self._handle_retry,
+            )
+            # Both buttons share the row: packed to their natural size they overflow
+            # the 520 px banner and the longer label is clipped at its first letter.
+            self._retry_btn.pack(side=side, padx=(0, 8), expand=True, fill="x")
+            ttk.Button(
+                btn_frame,
+                text=t("banner_btn_optout", self._lang),
+                command=self._handle_opt_out,
+            ).pack(side=side, expand=True, fill="x")
 
-        help_lbl = tk.Label(
-            inner,
-            text=t("banner_help_link", self._lang),
-            font=("Segoe UI", 9, "underline"),
-            bg=BANNER_WARNING_BG,
-            fg="#1565C0",
-            cursor="hand2",
-        )
-        help_lbl.pack(fill="x", pady=(6, 0))
-        help_lbl.bind("<Button-1>", self._show_help)
+            help_lbl = tk.Label(
+                inner,
+                text=t("banner_help_link", self._lang),
+                font=("Segoe UI", 9, "underline"),
+                bg=BANNER_WARNING_BG,
+                fg="#1565C0",
+                cursor="hand2",
+            )
+            help_lbl.pack(fill="x", pady=(6, 0))
+            help_lbl.bind("<Button-1>", self._show_help)
 
         tk.Label(
             inner,
@@ -231,7 +264,184 @@ class MissingClockinBanner:
         # label in the card.
         win.bind("<Button-1>", self._drag_start, add="+")
         win.bind("<B1-Motion>", self._drag_move, add="+")
-        self._retry_btn.focus_set()
+        if self._continue_btn is not None and str(self._continue_btn["state"]) != "disabled":
+            self._continue_btn.focus_set()
+        elif self._clockin_btn is not None:
+            self._clockin_btn.focus_set()
+        elif self._retry_btn is not None:
+            self._retry_btn.focus_set()
+
+    def _build_auto_clockin_controls(
+        self,
+        win: tk.Toplevel,
+        inner: tk.Frame,
+        *,
+        side: str,
+        align: str,
+    ) -> None:
+        """Build the project picker + Continue + Clock-in buttons for auto clock-out."""
+        anchor = "e" if self._lang == "ar" else "w"
+        tk.Label(
+            inner,
+            text=t("banner_select_project", self._lang),
+            font=("Segoe UI", 9, "bold"),
+            bg=BANNER_WARNING_BG,
+            fg=BANNER_WARNING_FG,
+            anchor=anchor,
+            justify=align,
+        ).pack(fill="x", pady=(8, 2))
+
+        selected_var = tk.StringVar()
+        win._project_var = selected_var  # Keep Tcl variable alive on window
+        self._project_combo = ttk.Combobox(
+            inner,
+            textvariable=selected_var,
+            values=[],
+            state="disabled",
+        )
+        self._project_combo.pack(fill="x", pady=(0, 8))
+
+        btn_frame = tk.Frame(inner, bg=BANNER_WARNING_BG)
+        btn_frame.pack(fill="x", pady=(2, 0))
+
+        self._continue_btn = ttk.Button(
+            btn_frame,
+            text=t("banner_btn_continue", self._lang),
+            command=self._handle_continue_same_project,
+            state="disabled",
+        )
+        self._continue_btn.pack(side=side, padx=(0, 8), expand=True, fill="x")
+
+        self._clockin_btn = ttk.Button(
+            btn_frame,
+            text=t("banner_btn_clockin", self._lang),
+            command=self._handle_clockin_selected,
+            state="disabled",
+        )
+        self._clockin_btn.pack(side=side, expand=True, fill="x")
+
+        reload_lbl = tk.Label(
+            inner,
+            text=t("banner_reload_projects", self._lang),
+            font=("Segoe UI", 9, "underline"),
+            bg=BANNER_WARNING_BG,
+            fg="#1565C0",
+            cursor="hand2",
+        )
+        reload_lbl.pack(fill="x", pady=(6, 0))
+        reload_lbl.bind("<Button-1>", lambda _e: self._request_project_options())
+
+        self._request_project_options()
+
+    def _request_project_options(self) -> None:
+        if self._load_clock_in_options is None:
+            return
+        self.set_status(t("banner_loading_projects", self._lang))
+        if self._continue_btn is not None:
+            self._continue_btn.config(state="disabled")
+        if self._clockin_btn is not None:
+            self._clockin_btn.config(state="disabled")
+        if self._project_combo is not None:
+            self._project_combo.config(state="disabled")
+        self._load_clock_in_options(self._on_project_options_loaded)
+
+    def _on_project_options_loaded(
+        self,
+        options: list[tuple[int, str]],
+        error_message: str | None = None,
+    ) -> None:
+        if self._window is None:
+            return
+        self._project_options = list(options or [])
+        if error_message:
+            self.set_status(error_message, error=True)
+            self._position_window()
+            return
+
+        if not self._project_options:
+            if self._project_combo is not None:
+                self._project_combo.config(values=[], state="disabled")
+            self.set_status(t("banner_no_eligible_projects", self._lang), error=True)
+            self._position_window()
+            return
+
+        labels = [f"{name} (#{pid})" for pid, name in self._project_options]
+        selected_idx = 0
+        prev_eligible = False
+        if self._previous_project_id is not None:
+            for idx, (pid, _name) in enumerate(self._project_options):
+                if str(pid) == self._previous_project_id:
+                    selected_idx = idx
+                    prev_eligible = True
+                    break
+
+        if self._project_combo is not None:
+            self._project_combo.config(values=labels, state="readonly")
+            self._project_combo.current(selected_idx)
+        if self._clockin_btn is not None:
+            self._clockin_btn.config(state="normal")
+        if self._continue_btn is not None:
+            self._continue_btn.config(state="normal" if prev_eligible else "disabled")
+        self.set_status("")
+        self._position_window()
+
+    def _handle_continue_same_project(self) -> None:
+        if self._previous_project_id is None:
+            return
+        try:
+            pid = int(self._previous_project_id)
+        except (TypeError, ValueError):
+            return
+        self._submit_clock_in(pid)
+
+    def _handle_clockin_selected(self) -> None:
+        if self._project_combo is None or not self._project_options:
+            return
+        idx = self._project_combo.current()
+        if idx < 0 or idx >= len(self._project_options):
+            idx = 0
+        pid = self._project_options[idx][0]
+        self._submit_clock_in(pid)
+
+    def _submit_clock_in(self, project_id: int) -> None:
+        if self._clockin_busy or self._on_clock_in is None:
+            return
+        self._clockin_busy = True
+        self.set_status(t("banner_clockin_in_progress", self._lang))
+        if self._continue_btn is not None:
+            self._continue_btn.config(state="disabled")
+        if self._clockin_btn is not None:
+            self._clockin_btn.config(state="disabled")
+        if self._project_combo is not None:
+            self._project_combo.config(state="disabled")
+
+        def report_error(message: str) -> None:
+            if self._window is None:
+                return
+            self._clockin_busy = False
+            self.set_status(message or t("banner_clockin_failed", self._lang), error=True)
+            self._restore_clockin_controls()
+
+        def on_done() -> None:
+            if self._window is None:
+                return
+            self._clockin_busy = False
+            self._restore_clockin_controls()
+
+        self._on_clock_in(project_id, report_error, on_done)
+
+    def _restore_clockin_controls(self) -> None:
+        has_options = bool(self._project_options)
+        if self._project_combo is not None:
+            self._project_combo.config(state="readonly" if has_options else "disabled")
+        if self._clockin_btn is not None:
+            self._clockin_btn.config(state="normal" if has_options else "disabled")
+        if self._continue_btn is not None:
+            prev_ok = (
+                self._previous_project_id is not None
+                and any(str(pid) == self._previous_project_id for pid, _ in self._project_options)
+            )
+            self._continue_btn.config(state="normal" if prev_ok else "disabled")
 
     def _position_window(self) -> None:
         if self._window is None:
@@ -251,10 +461,10 @@ class MissingClockinBanner:
         if win is None:
             return
         widget = getattr(event, "widget", None)
-        # A press on a real button belongs to that button, not to a drag.
+        # A press on a real button or combobox belongs to that widget, not to a drag.
         if widget is not None:
             try:
-                if widget.winfo_class() in ("TButton", "Button"):
+                if widget.winfo_class() in ("TButton", "Button", "TCombobox"):
                     self._drag_offset = None
                     return
             except tk.TclError:
@@ -282,6 +492,13 @@ class MissingClockinBanner:
             win.geometry(f"+{x}+{y}")
         except tk.TclError:
             self._drag_offset = None
+
+    def set_status(self, text: str, *, error: bool = False) -> None:
+        if self._status_label is not None:
+            self._status_label.config(
+                text=text or "",
+                fg="#C62828" if error else BANNER_WARNING_FG,
+            )
 
     def show_retry_pending(self) -> None:
         if self._status_label is not None:
@@ -325,6 +542,9 @@ class MissingClockinBanner:
         self._start_utc = None
         self._drag_offset = None
         self._retry_btn = None
+        self._clockin_btn = None
+        self._continue_btn = None
+        self._project_combo = None
         self._status_label = None
 
     # ── Remote Active mode ───────────────────────────────────────────────────

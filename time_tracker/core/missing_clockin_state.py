@@ -139,6 +139,8 @@ class AutoCloseRecord:
     attendance_id: str
     closed_at_utc: str
     reason: str = "away"
+    project_id: str | None = None
+    project_name: str | None = None
 
 
 @dataclass(frozen=True)
@@ -254,6 +256,7 @@ class MissingClockinStateMachine:
                 and new_state == MCState.MISSING_CLOCKIN_PROMPTED
                 and self._is_auto_close(close_reason, closed_attendance_id)
             )
+            auto_close_project = self._auto_close_project(closed_attendance_id)
             context = {
                 "shift_active": shift_active,
                 "attendance_active": attendance_active,
@@ -270,6 +273,12 @@ class MissingClockinStateMachine:
                     self._auto_close_reason(close_reason, closed_attendance_id)
                     if auto_closed
                     else None
+                ),
+                "auto_close_project_id": (
+                    auto_close_project[0] or project_id if auto_closed else None
+                ),
+                "auto_close_project_name": (
+                    auto_close_project[1] or project_name if auto_closed else None
                 ),
             }
             logger.info(
@@ -359,7 +368,14 @@ class MissingClockinStateMachine:
             self._dismissed = None
             self._remove_file(self._dismiss_path)
 
-    def mark_auto_closed(self, attendance_id: str, reason: str = "away") -> None:
+    def mark_auto_closed(
+        self,
+        attendance_id: str,
+        reason: str = "away",
+        *,
+        project_id: str | None = None,
+        project_name: str | None = None,
+    ) -> None:
         """Record that the Desktop closed this attendance itself.
 
         Persisted because the Server may label the same clock-out as a normal
@@ -374,6 +390,8 @@ class MissingClockinStateMachine:
                 attendance_id=str(attendance_id),
                 closed_at_utc=datetime.now(timezone.utc).isoformat(),
                 reason=str(reason or "away").strip().casefold() or "away",
+                project_id=str(project_id).strip() if project_id is not None and str(project_id).strip() else None,
+                project_name=str(project_name).strip() if project_name is not None and str(project_name).strip() else None,
             )
             self._auto_closed = record
             self._save_auto_closed(record)
@@ -466,6 +484,14 @@ class MissingClockinStateMachine:
         remote_session_active: bool = False,
         started_at_utc: str | None = None,
     ) -> MCState:
+        """Resolve the state from one Server snapshot.
+
+        ``tracker_allowed`` is accepted but is **not** a gate (decision 1a,
+        2026-12-12): every remote session the Server opens is recorded, so a
+        project whose ``Project.TrackerAllowed`` reads false gets the same card
+        and the same Segments as any other. The parameter stays because the tray
+        still reports the flag in the context it hands to the banner.
+        """
         if not shift_active:
             if self._state in (
                 MCState.MISSING_CLOCKIN_PROMPTED,
@@ -493,17 +519,6 @@ class MissingClockinStateMachine:
             # also supersedes the record of an earlier automatic close.
             self.clear_dismissed()
             self.clear_auto_closed()
-            if not tracker_allowed:
-                # The session is open, but the project's desktop tracker is
-                # off (``Project.TrackerAllowed``, snapshotted at session
-                # start): the Server counts the time and this Desktop records
-                # none of it. The green card must not appear for it — its
-                # clock ticks one second per second over minutes that are
-                # never recorded, which is exactly what "it is working" looks
-                # like (owner, 2026-12-12). Nothing to claim, so nothing is
-                # claimed: the same silence an on-site clock-in gets.
-                self._remote_active = None
-                return MCState.NON_REMOTE_ACTIVE
             if attendance_id:
                 # The check-in time is the session's, not the banner's: a
                 # session that has been open for five hours must not read as
@@ -535,10 +550,6 @@ class MissingClockinStateMachine:
             self._remote_active = None
             if not self._is_auto_close(close_reason, closed_attendance_id):
                 return MCState.CLOCKED_OUT
-
-        # E4: a restricted session has a different path; never show the banner.
-        if not tracker_allowed:
-            return MCState.IDLE
 
         if self._opt_out is not None and self._record_covers_shift(
             self._opt_out.shift_id, shift_id
@@ -640,6 +651,17 @@ class MissingClockinStateMachine:
                 return record.reason
         return "away"
 
+    def _auto_close_project(
+        self, closed_attendance_id: str | None
+    ) -> tuple[str | None, str | None]:
+        """Return ``(project_id, project_name)`` saved for this auto-close."""
+        record = self._auto_closed
+        if record is None:
+            return (None, None)
+        if closed_attendance_id and record.attendance_id != str(closed_attendance_id):
+            return (None, None)
+        return (record.project_id, record.project_name)
+
     @staticmethod
     def _record_covers_shift(record_shift_id: str, shift_id: str | None) -> bool:
         """Whether a local record still applies to the shift being evaluated.
@@ -661,6 +683,8 @@ class MissingClockinStateMachine:
                 attendance_id=str(data["attendanceId"]),
                 closed_at_utc=str(data["closedAtUtc"]),
                 reason=str(data.get("reason") or "away"),
+                project_id=str(data["projectId"]) if data.get("projectId") is not None else None,
+                project_name=str(data["projectName"]) if data.get("projectName") is not None else None,
             )
         except Exception as exc:
             logger.warning("Could not load last_auto_clockout: %s", exc)
@@ -674,6 +698,8 @@ class MissingClockinStateMachine:
                         "attendanceId": record.attendance_id,
                         "closedAtUtc": record.closed_at_utc,
                         "reason": record.reason,
+                        "projectId": record.project_id,
+                        "projectName": record.project_name,
                     },
                     ensure_ascii=False,
                     indent=2,

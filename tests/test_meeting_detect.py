@@ -165,6 +165,119 @@ def test_a_glance_is_not_a_meeting() -> None:
     assert detector.active_signal is None
 
 
+def test_an_open_microphone_records_the_meeting_without_the_full_minute() -> None:
+    """A title plus a live microphone is a call: 60 s of silence was too long."""
+    from time_tracker.core.meeting_detect import MeetingSignal
+
+    detector = MeetingDetector(min_seconds=60, grace_seconds=120)
+    signal = MeetingSignal(
+        provider="Google Meet", app_name="chrome.exe", surface="browser", mic_confirmed=True
+    )
+
+    assert detector.update(1_000, signal) == []
+    assert detector.update(1_010, signal) == []
+    transitions = detector.update(1_015, signal)
+    assert [t.action for t in transitions] == ["start"]
+    # Still backdated to the first sighting.
+    assert transitions[0].ts == 1_000
+
+
+def test_a_title_without_the_microphone_still_waits_the_full_minimum() -> None:
+    from time_tracker.core.meeting_detect import MeetingSignal
+
+    detector = MeetingDetector(min_seconds=60, grace_seconds=120)
+    signal = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
+
+    detector.update(1_000, signal)
+    assert detector.update(1_015, signal) == []
+    assert detector.active_signal is None
+    assert [t.action for t in detector.update(1_060, signal)] == ["start"]
+
+
+def test_the_microphone_reading_is_sticky_across_ticks() -> None:
+    """One empty registry read must not restart the countdown."""
+    from time_tracker.core.meeting_detect import MeetingSignal
+
+    detector = MeetingDetector(min_seconds=60, grace_seconds=120)
+    with_mic = MeetingSignal(
+        provider="Google Meet", app_name="chrome.exe", surface="browser", mic_confirmed=True
+    )
+    without_mic = MeetingSignal(
+        provider="Google Meet", app_name="chrome.exe", surface="browser", mic_confirmed=False
+    )
+
+    detector.update(1_000, with_mic)
+    detector.update(1_005, without_mic)
+    transitions = detector.update(1_015, without_mic)
+    assert [t.action for t in transitions] == ["start"]
+    assert transitions[0].ts == 1_000
+
+
+def test_detect_background_meeting_reports_the_microphone_evidence() -> None:
+    from time_tracker.core.meeting_detect import detect_background_meeting
+
+    held = detect_background_meeting(
+        "chrome.exe",
+        "Meet - abc-defg-hij - Google Chrome",
+        windows=[],
+        mic_apps={"chrome.exe"},
+    )
+    assert held is not None
+    assert held.mic_confirmed is True
+
+    quiet = detect_background_meeting(
+        "chrome.exe",
+        "Meet - abc-defg-hij - Google Chrome",
+        windows=[],
+        mic_apps=set(),
+    )
+    assert quiet is not None
+    assert quiet.mic_confirmed is False
+
+
+def test_the_meet_landing_page_is_not_a_meeting_on_its_own() -> None:
+    """``meet.google.com`` open in a background tab is not a call."""
+    from time_tracker.core.meeting_detect import detect_background_meeting
+
+    assert (
+        detect_background_meeting(
+            "chrome.exe",
+            "Google Meet - Google Chrome",
+            windows=[("chrome.exe", "Google Meet - Google Chrome")],
+            mic_apps=set(),
+        )
+        is None
+    )
+    # ...but the same page with the microphone open is a call whose code is
+    # simply not in the title.
+    held = detect_background_meeting(
+        "chrome.exe",
+        "Google Meet - Google Chrome",
+        windows=[],
+        mic_apps={"chrome.exe"},
+    )
+    assert held is not None
+    assert held.provider == "Google Meet"
+    assert held.mic_confirmed is True
+
+
+def test_a_landing_page_window_never_hides_a_real_meeting() -> None:
+    from time_tracker.core.meeting_detect import detect_background_meeting
+
+    found = detect_background_meeting(
+        "Code.exe",
+        "main.py - Visual Studio Code",
+        windows=[
+            ("chrome.exe", "Google Meet - Google Chrome"),
+            ("chrome.exe", "Meet - abc-defg-hij - Google Chrome"),
+        ],
+        mic_apps=set(),
+    )
+    assert found is not None
+    assert found.provider == "Google Meet"
+    assert found.weak is False
+
+
 def test_alt_tab_does_not_split_the_meeting() -> None:
     detector = MeetingDetector(min_seconds=60, grace_seconds=120)
     signal = _signal()
@@ -437,3 +550,117 @@ def test_tab_context_can_be_switched_off(tmp_path) -> None:
     rows = db.get_input_events_with_context(0, 2_000_000_000)
     assert rows
     assert all(row[5] == "" for row in rows)
+
+
+def test_expanded_meeting_providers() -> None:
+    from time_tracker.core.meeting_detect import detect_meeting
+
+    assert detect_meeting("discord.exe", "Voice Connected - General").provider == "Discord"
+    assert detect_meeting("slack.exe", "Huddle - #engineering").provider == "Slack"
+    assert detect_meeting("skype.exe", "Call with Ahmed").provider == "Skype"
+    assert detect_meeting("amazonchime.exe", "Amazon Chime: Meeting").provider == "Amazon Chime"
+    assert detect_meeting("chrome.exe", "Daily Sync | Whereby - Google Chrome").provider == "Whereby"
+    assert detect_meeting("msedge.exe", "Huddle - Slack - Microsoft Edge").provider == "Slack"
+
+
+def test_background_meeting_detected_during_alt_tab_and_mic_usage() -> None:
+    from time_tracker.core.meeting_detect import MeetingSignal, detect_background_meeting
+
+    # User alt-tabbed to VS Code while Google Meet is open in another window
+    sig = detect_background_meeting(
+        "Code.exe",
+        "tracker.py - Visual Studio Code",
+        windows=[("chrome.exe", "Meet - abc-defg-hij - Google Chrome"), ("Code.exe", "tracker.py")],
+        mic_apps=set(),
+    )
+    assert sig is not None
+    assert sig.provider == "Google Meet"
+
+    # User switched Chrome tab while still holding the mic in an active meeting
+    kept = detect_background_meeting(
+        "chrome.exe",
+        "Jira Board - Google Chrome",
+        active_signal=MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser"),
+        windows=[("chrome.exe", "Jira Board - Google Chrome")],
+        mic_apps={"chrome.exe"},
+    )
+    assert kept is not None
+    assert kept.provider == "Google Meet"
+
+    # Mic released and no meeting window open -> None
+    ended = detect_background_meeting(
+        "chrome.exe",
+        "Jira Board - Google Chrome",
+        active_signal=MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser"),
+        windows=[("chrome.exe", "Jira Board - Google Chrome")],
+        mic_apps=set(),
+    )
+    assert ended is None
+
+
+def test_tracker_keeps_meeting_alive_during_screen_share_and_fires_callbacks(tmp_path) -> None:
+    from time_tracker.core.database import Database
+    from time_tracker.core.tracker import ActivityTracker
+
+    clock = Clock()
+    clock.app = "chrome.exe"
+    clock.title = "Meet - abc-defg-hij - Google Chrome"
+
+    open_windows: list[tuple[str, str]] = [("chrome.exe", "Meet - abc-defg-hij - Google Chrome")]
+    mic_apps: set[str] = {"chrome.exe"}
+    started_events: list[tuple[str, int]] = []
+    ended_events: list[int] = []
+
+    db = Database(tmp_path / "bg_meeting.db")
+    cfg = Config(
+        active_check_enabled=False,
+        meeting_auto_detect=True,
+        meeting_min_seconds=10,
+        meeting_end_grace_seconds=15,
+    )
+    tracker = ActivityTracker(
+        db=db,
+        config=cfg,
+        get_last_input_tick_fn=clock.input_tick,
+        get_system_tick_count_fn=clock.ticks,
+        is_locked_fn=lambda: False,
+        time_fn=clock.time,
+        now_dt_fn=clock.now,
+        get_active_app_fn=lambda: clock.app,
+        get_foreground_hwnd_fn=lambda: None,
+        get_window_title_fn=lambda _hwnd=None: clock.title,
+        enumerate_windows_fn=lambda: list(open_windows),
+        active_mic_apps_fn=lambda: set(mic_apps),
+    )
+    tracker.set_remote_work_snapshot(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        active=True,
+        tracker_allowed=False,  # Even when trackerAllowed=False, remote projects now track!
+    )
+    tracker.set_server_eligible(True)
+    tracker.set_clocked_in(True)
+    tracker.on_meeting_started = lambda sig, ts: started_events.append((sig.provider, ts))
+    tracker.on_meeting_ended = lambda _sig, ts: ended_events.append(ts)
+
+    # 1. Stay in Meet for 15s -> meeting starts
+    _run(tracker, clock, 15, step=5)
+    assert len(started_events) == 1
+    assert started_events[0][0] == "Google Meet"
+    assert tracker.is_meeting_active()
+
+    # 2. User switches to VS Code to share screen; Chrome tab changed, but mic is still active
+    clock.app = "Code.exe"
+    clock.title = "main.py - Visual Studio Code"
+    open_windows = [("Code.exe", "main.py - Visual Studio Code")]
+    _run(tracker, clock, 30, step=5)
+    assert tracker.is_meeting_active()
+    assert not ended_events
+
+    # 3. User closes Meet (mic released) and stays away past grace_seconds (15s) -> meeting ends
+    mic_apps.clear()
+    _run(tracker, clock, 25, step=5)
+    assert not tracker.is_meeting_active()
+    assert len(ended_events) == 1
+

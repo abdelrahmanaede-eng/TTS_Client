@@ -155,8 +155,6 @@ class RemoteSegmentCollector:
         """
         if not session:
             return 0
-        if not int(session.get("tracker_allowed") or 0):
-            return 0
         attendance_id = session.get("attendance_id")
         if attendance_id in (None, ""):
             return 0

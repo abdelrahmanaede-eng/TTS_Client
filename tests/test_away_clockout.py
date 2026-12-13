@@ -422,12 +422,11 @@ class TestQuitClockOut:
     def test_a_hub_session_with_tracking_off_is_not_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """The project's tracker is off: this device records nothing, so it
-        must not close the session either."""
+        """Decision 1a: every remote session is tracked and can be closed regardless of trackerAllowed."""
         app, _notifications = _make_tray(tmp_path, monkeypatch)
         _open_hub_session(app, "139", tracker_allowed=False)
 
-        assert app._active_attendance_id() is None
+        assert app._active_attendance_id() == "139"
 
     def test_the_hub_session_is_the_one_that_is_closed(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -76,6 +76,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "meeting_note_auto": "Meeting · {provider} on {app}",
         "notif_meeting_auto_started": "Meeting detected: {meeting}. It is being recorded as a meeting.",
         "notif_meeting_auto_ended": "Meeting ended — {duration}.",
+        "remote_meeting_start_title": "Meeting Detected",
+        "remote_meeting_start_prompt": "Is this meeting for the current project ({project}) or another project?",
+        "remote_meeting_same_project": "Same project",
+        "remote_meeting_other_project": "Another project",
+        "remote_meeting_pick_project": "Choose the remote project for this meeting:",
+        "remote_meeting_not_in_list": "None of these (do not record)",
+        "remote_meeting_confirm": "Confirm",
+        "remote_meeting_end_title": "Meeting Ended",
+        "remote_meeting_end_prompt_switched": "The meeting has ended. Return to {prev}, continue on {curr}, or clock out?",
+        "remote_meeting_end_prompt_same": "The meeting has ended. Continue working on {curr} or clock out?",
+        "remote_meeting_end_prompt_unlisted": "The meeting has ended. Which remote project will you continue working on?",
+        "remote_meeting_return_prev": "Return to {prev}",
+        "remote_meeting_keep_curr": "Continue on {curr}",
+        "remote_meeting_clock_out": "Clock out",
+        "remote_meeting_timeout_note": "Auto clock-out in {seconds}s if no response.",
         "notif_meeting_reminder": "Meeting has been running for {duration}. Is it still active?",
         "notif_stretch": "You have been active for 2 hours straight! Take a 2-minute stretch.",
         "notif_remote_clockout": "The TTS Server confirmed your mobile clock-out. Activity recording has stopped.",
@@ -99,8 +114,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_remote_overtime_active_title": "Remote Overtime Active",
         "notif_remote_overtime_clockout": "Your Remote Overtime on {project} was saved and uploaded. There is no scheduled shift today, so the Server books this time as overtime — a normal clock-in does not apply.",
         "notif_remote_overtime_clockout_title": "Remote Overtime Saved",
-        "notif_tracker_off": "Your remote session on {project} is open, but the desktop tracker is switched off on this project, so nothing is being recorded. Ask the project admin to enable it in the ERP.",
-        "notif_tracker_off_title": "Desktop tracker disabled on this project",
         "notif_connection_lost": "Connection to TTS Server lost. Activity is saved locally and will sync when reconnected.",
         "notif_connection_lost_title": "TTS Connection Lost",
         "notif_offline_capture_stopped": "No connection to the TTS Server for {minutes} minutes — activity recording has stopped. What was recorded is saved on this device and uploads when the connection returns.",
@@ -405,6 +418,21 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "meeting_note_auto": "اجتماع · {provider} على {app}",
         "notif_meeting_auto_started": "تم رصد اجتماع: {meeting}. يتم تسجيله كاجتماع.",
         "notif_meeting_auto_ended": "انتهى الاجتماع — المدة: {duration}.",
+        "remote_meeting_start_title": "تم رصد اجتماع",
+        "remote_meeting_start_prompt": "الميتينج ده في نفس المشروع الحالي ({project}) ولا مشروع تاني؟",
+        "remote_meeting_same_project": "نفس المشروع الحالي",
+        "remote_meeting_other_project": "مشروع تاني",
+        "remote_meeting_pick_project": "اختر المشروع الريموت الخاص بالميتينج:",
+        "remote_meeting_not_in_list": "مش فيهم (بدون تسجيل)",
+        "remote_meeting_confirm": "تأكيد",
+        "remote_meeting_end_title": "انتهى الاجتماع",
+        "remote_meeting_end_prompt_switched": "الميتينج خلص — هترجع تكمل شغل على {prev}، ولا هتكمل على {curr}، ولا هتقفل؟",
+        "remote_meeting_end_prompt_same": "الميتينج خلص — هتكمل شغل على المشروع الحالي ({curr}) ولا هتقفل؟",
+        "remote_meeting_end_prompt_unlisted": "الميتينج خلص — هتكمل شغل في أنهي مشروع ريموت؟",
+        "remote_meeting_return_prev": "الرجوع إلى {prev}",
+        "remote_meeting_keep_curr": "الاستمرار على {curr}",
+        "remote_meeting_clock_out": "إغلاق (Clock-out)",
+        "remote_meeting_timeout_note": "سيتم تسجيل الخروج تلقائياً خلال {seconds} ثانية عند عدم الرد.",
         "notif_meeting_reminder": "الاجتماع مستمر منذ {duration}. هل ما زال قائماً؟",
         "notif_stretch": "لقد عملت لمدة ساعتين متواصلتين! خذ دقيقتين راحة وتمدد.",
         "notif_remote_clockout": "أكد خادم TTS تسجيل خروجك من الهاتف. تم إيقاف تسجيل النشاط.",
@@ -425,8 +453,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_remote_overtime_active_title": "الوقت الإضافي عن بُعد نشط",
         "notif_remote_overtime_clockout": "اتحفظ واترفع الـ Remote Overtime بتاعك على {project}. مفيش شيفت مجدول النهاردة، فالسيرفر هيحسب الوقت ده وقت إضافي (overtime) — والـ Clock-in العادي مش بيطبيق هنا.",
         "notif_remote_overtime_clockout_title": "اتحفظ الوقت الإضافي عن بُعد",
-        "notif_tracker_off": "جلسة العمل عن بُعد على {project} مفتوحة، لكن تسجيل الديسكتوب متوقف على المشروع ده، فمفيش حاجة بتتسجل. اطلب من مدير المشروع يفعّله من الـ ERP.",
-        "notif_tracker_off_title": "تسجيل الديسكتوب متوقف على المشروع",
         "notif_connection_lost": "انقطع الاتصال بخادم TTS. يتم حفظ النشاط محلياً وسيتم مزامنته عند عودة الاتصال.",
         "notif_connection_lost_title": "انقطاع الاتصال بالخادم",
         "notif_offline_capture_stopped": "مفيش اتصال بخادم TTS من {minutes} دقائق — تم إيقاف تسجيل النشاط. اللي اتسجّل محفوظ على الجهاز وهيرتفع أول ما الاتصال يرجع.",
@@ -854,8 +880,7 @@ TRANSLATIONS["en"].update({
     "banner_auto_closed_title": "You were clocked out automatically",
     "banner_auto_closed_message": (
         "No activity on this device for {minutes} minutes, so your session was "
-        "closed automatically. Clock in again on the mobile app so the rest of "
-        "your hours are counted."
+        "closed automatically. Clock in again here or continue on the same project."
     ),
     "banner_quit_closed_title": "You were clocked out when TTS closed",
     "banner_quit_closed_message": (
@@ -863,6 +888,15 @@ TRANSLATIONS["en"].update({
         "closed. Clock in again on the mobile app to keep counting your hours."
     ),
     "banner_expected_project": "Expected project: {project}",
+    "banner_previous_project": "Previous project: {project}",
+    "banner_select_project": "Select project for Clock-in:",
+    "banner_btn_continue": "Continue on same project",
+    "banner_btn_clockin": "Clock In",
+    "banner_loading_projects": "Loading eligible projects...",
+    "banner_no_eligible_projects": "No remote TTS-allowed projects are available right now.",
+    "banner_clockin_in_progress": "Clocking in...",
+    "banner_clockin_failed": "Could not clock in. Please try again.",
+    "banner_reload_projects": "Reload projects",
     "banner_btn_retry": "I clocked in — Retry",
     "banner_btn_optout": "I don't want to record work",
     "banner_dismiss_hint": (
@@ -915,7 +949,7 @@ TRANSLATIONS["ar"].update({
     "banner_auto_closed_title": "تم تسجيل خروجك تلقائيًا",
     "banner_auto_closed_message": (
         "مفيش نشاط على الجهاز من {minutes} دقائق، فتم تسجيل الخروج تلقائيًا. "
-        "اعمل Clock-in تاني من الموبايل علشان باقي ساعاتك تتحسب."
+        "تقدر تعمل Clock-in تاني من هنا أو تكمل على نفس المشروع."
     ),
     "banner_quit_closed_title": "تم تسجيل خروجك لما قفلت TTS",
     "banner_quit_closed_message": (
@@ -923,6 +957,15 @@ TRANSLATIONS["ar"].update({
         "تاني من الموبايل علشان ساعاتك تتحسب."
     ),
     "banner_expected_project": "المشروع المتوقع: {project}",
+    "banner_previous_project": "المشروع السابق: {project}",
+    "banner_select_project": "اختر المشروع للـ Clock-in:",
+    "banner_btn_continue": "أكمل على نفس المشروع",
+    "banner_btn_clockin": "تسجيل دخول (Clock-in)",
+    "banner_loading_projects": "جاري تحميل المشاريع المتاحة...",
+    "banner_no_eligible_projects": "مفيش مشاريع Remote ومسموح لها بالـ TTS متاحة دلوقتي.",
+    "banner_clockin_in_progress": "جاري تسجيل الدخول...",
+    "banner_clockin_failed": "تعذّر تسجيل الدخول. حاول مرة أخرى.",
+    "banner_reload_projects": "تحديث المشاريع",
     "banner_btn_retry": "عملت Clock-in — إعادة المحاولة",
     "banner_btn_optout": "مش عايز أسجل الشغل",
     "banner_dismiss_hint": (

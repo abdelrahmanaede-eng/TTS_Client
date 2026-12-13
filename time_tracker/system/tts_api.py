@@ -775,30 +775,30 @@ class TrackerApiClient:
         )
         return parse_overtime_request(payload)
 
-    def clock_in_remote_overtime(
-        self, project_id: int, overtime_request_id: int
+    def clock_in_remote(
+        self,
+        project_id: int,
+        overtime_request_id: int | None = None,
     ) -> TrackerClockInResult:
-        """Clock in remotely on an existing overtime request.
+        """Clock in remotely on a project (regular session or overtime).
 
         ``userId`` is mandatory here for the same reason it is on the clock-out
         (see :meth:`clock_out_remote`): the Server's request DTO declares a
         non-nullable ``UserId``, so ``[ApiController]`` refuses a body without
-        it before the action runs — which is exactly what made every Desktop
-        overtime clock-in fail with *"UserId: The UserId field is required."*
-        (INT-005). The request stayed ``pending`` and each retry reused it and
-        failed again.
+        it before the action runs.
         """
         body: dict[str, object] = {
             "projectId": int(project_id),
-            "overtimeRequestId": int(overtime_request_id),
         }
+        if overtime_request_id is not None:
+            body["overtimeRequestId"] = int(overtime_request_id)
         user_id = str(getattr(self.session, "user_id", None) or "").strip()
         if user_id:
             body["userId"] = user_id
         else:
             logger.warning(
                 "The signed-in session carries no employee id; the Server requires "
-                "`userId` on a remote overtime clock-in and will most likely reject this one."
+                "`userId` on a remote clock-in and will most likely reject this one."
             )
         payload = self._authorized_request(
             "POST",
@@ -806,6 +806,15 @@ class TrackerApiClient:
             body,
         )
         return parse_clock_in_result(payload)
+
+    def clock_in_remote_overtime(
+        self, project_id: int, overtime_request_id: int
+    ) -> TrackerClockInResult:
+        """Clock in remotely on an existing overtime request."""
+        return self.clock_in_remote(
+            project_id,
+            overtime_request_id=overtime_request_id,
+        )
 
     def clock_out_remote(
         self,

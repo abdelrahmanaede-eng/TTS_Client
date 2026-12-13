@@ -152,7 +152,13 @@ def test_tray_menu_hides_retired_local_workflows(tmp_path) -> None:
     assert any("overtime" in label for label in labels)
 
 
-def test_prohibited_remote_session_records_no_local_or_server_activity(tmp_path) -> None:
+def test_a_blocked_remote_session_is_recorded_anyway(tmp_path) -> None:
+    """Decision 1a: a remote session is recorded even with ``trackerAllowed: false``.
+
+    The 2026-12-12 rule kept the device silent for a project whose desktop
+    tracker read off; decision 1a removed the flag as a recording condition, so
+    the session produces input events and outbox rows like any other.
+    """
     clock = Clock(datetime(2026, 11, 9, 10, 0, 0))
     tracker, db = _tracker(tmp_path, clock)
     tracker.set_remote_work_snapshot(
@@ -166,8 +172,8 @@ def test_prohibited_remote_session_records_no_local_or_server_activity(tmp_path)
     tracker.set_clocked_in(True)
 
     tracker._tick()
-    assert db.get_input_events_between(0, 2_000_000_000) == []
-    assert db.get_due_remote_event_outbox() == []
+    assert len(db.get_input_events_between(0, 2_000_000_000)) == 1
+    assert db.get_due_remote_event_outbox() != []
 
 
 def test_server_tracking_disabled_blocks_capture_and_remote_upload(tmp_path) -> None:

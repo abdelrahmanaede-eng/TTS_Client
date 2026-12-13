@@ -1,10 +1,33 @@
 """Tests for the dialogs module watchdog against a stuck dialog flag."""
 from __future__ import annotations
 
+import re
 import time
 import unittest
+from pathlib import Path
 
 import time_tracker.ui.dialogs as dialogs
+
+
+#: A Tk font tuple takes an integer point size. ``("Segoe UI", 9.5)`` is not a
+#: style preference — Tk raises ``expected integer but got "9.5"`` while the
+#: widget is being created, so the dialog stops drawing at that line and the
+#: employee sees an empty window with only its title. That is exactly what the
+#: remote meeting prompt did in v1.7.4 (log: ``dialogs:4001 - expected integer
+#: but got "9.5"``), leaving a blank "Meeting Detected" box on screen.
+_FLOAT_FONT_RE = re.compile(r"font\s*=\s*\(\s*[\"'][^\"']*[\"']\s*,\s*(-?\d+\.\d+)")
+
+
+class TestTkFontSizes(unittest.TestCase):
+    def test_every_font_size_is_an_integer(self) -> None:
+        ui_dir = Path(dialogs.__file__).resolve().parent
+        offenders: list[str] = []
+        for path in sorted(ui_dir.glob("*.py")):
+            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+                match = _FLOAT_FONT_RE.search(line)
+                if match:
+                    offenders.append(f"{path.name}:{lineno} → {match.group(1)}")
+        self.assertEqual(offenders, [], "Tk font sizes must be integers: " + ", ".join(offenders))
 
 
 class TestDialogFlagWatchdog(unittest.TestCase):

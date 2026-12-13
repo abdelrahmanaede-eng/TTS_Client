@@ -4220,3 +4220,202 @@ decisions from other days stay off the card.
 Full suite: 1222 passed, 4 subtests passed — the tree also holds another
 session's uncommitted break/idle removal, which is why this entry is committed
 on its own.
+
+## 88. A meeting with an open microphone is recorded in 15 s (2026-12-13)
+
+### Report
+
+The owner opened a Google Meet link and kept waiting: *"البرنامج مسمعش ان في
+meeting اتعمل علشان فضل مستني 60 ثانية. مش لازم 60 ثانية انا فاتح الميكروفون
+كمان"* — the app did not notice the call and sat on the 60-second confirmation
+window, and the microphone was already open. Then an empty dialog appeared,
+titled `تم رصد اجتماع`, with nothing inside it.
+
+### Cause
+
+Two separate defects.
+
+1. **The empty dialog.** `show_remote_meeting_start_dialog_async` built a label
+   with `font=("Segoe UI", 9.5)`. Tk font tuples take an integer point size, so
+   the widget raised `expected integer but got "9.5"` while the dialog was still
+   being drawn (`dialogs:4001` in the log). The window already had its title and
+   its heading, so the employee saw a blank box; the exception path then answered
+   "same project" and left the half-built window on screen. The meeting-end
+   dialog carried the same bug at `9.5` / `8.5`.
+2. **The 60 seconds.** `meeting_min_seconds` is 60 by default and nothing could
+   shorten it. The microphone was supposed to be the fast path, but
+   `active_microphone_apps` read only the Windows consent store
+   (`HKCU\…\CapabilityAccessManager\ConsentStore\microphone`), and that store is
+   not written live on this machine: during the reported call Chrome's entry
+   still read `2026-10-03`, and a controlled test that opened the default
+   microphone for twelve seconds created **no** registry entry at all (Windows 11
+   build 26300). The "microphone is open" evidence the detector relies on was
+   therefore invisible.
+
+### Change
+
+- Tk font sizes in both remote meeting dialogs are integers (`10` / `9`), and a
+  failure while building either dialog now destroys the half-drawn window
+  instead of leaving an empty box.
+- New `time_tracker/core/mic_usage.py`: the default capture endpoints are opened
+  through WASAPI and their audio sessions enumerated. A session in the `Active`
+  state is a process streaming from the microphone *now*; its process id is
+  resolved to an executable with `QueryFullProcessImageNameW`. No audio is
+  captured or read. It returns `None` — never `set()` — when the probe cannot
+  run, so `active_microphone_apps` can fall back to the consent store.
+- `MeetingSignal.mic_confirmed` records that the executable showing the meeting
+  is the one holding the microphone, and `MeetingDetector` then needs
+  `MIC_CONFIRMED_MIN_SECONDS` (15 s) instead of `min_seconds` (60 s). The
+  evidence is sticky across ticks: one empty registry read must not restart the
+  countdown.
+- `MeetingSignal.weak` marks a title that is only a page. The Google Meet
+  landing page is titled `Google Meet`, exactly like a call whose code is not in
+  the title, and the old `^Google Meet\b` rule made any employee who left that
+  tab open look like they were in a permanent meeting. It now counts only while
+  the microphone confirms it, and a window showing only the landing page no
+  longer hides a real meeting in another window.
+
+### Consequences
+
+- A title plus an open microphone starts the meeting in 15 s; a title alone
+  still needs the full minute, so a `Meet - …` tab sitting in the background
+  never becomes a meeting on its own.
+- The dialog the owner saw now shows its prompt, its project picker and its
+  three buttons.
+- The detection log line says whether the microphone confirmed the meeting:
+  `Meeting detected: Google Meet on chrome.exe (since …, microphone=open)`.
+
+### Tests
+
+`test_meeting_detect.py` (+6): a microphone-confirmed signal starts at 15 s and
+is still backdated to the first sighting; a title without the microphone waits
+the full minute; a flapping microphone reading does not restart the countdown;
+`detect_background_meeting` reports `mic_confirmed`; the Meet landing page alone
+is not a meeting but is one with the microphone open; a landing-page window does
+not hide a real meeting.
+`test_dialogs.py` (+1): every Tk font size in `ui/` is an integer — the static
+guard for the bug that produced the empty dialog.
+Verified by hand: the probe returns `[]` when idle, `['python.exe']` while this
+process holds the default microphone and `[]` again after release (≈8 ms per
+call), and both dialogs paint their full Arabic content (AR, RTL).
+Full suite: 1229 passed, 11 failed — the eleven are the blocked-project /
+remote-overtime tests from another session's uncommitted work in this tree, and
+they fail identically without this change.
+
+## 89. Every remote session is recorded — `trackerAllowed` is no longer a gate (2026-12-13)
+
+### Report
+
+The owner was asked which of two rules in the tree is the real one: §84 (a
+project whose desktop tracker is off records nothing and shows no card) or the
+uncommitted "decision 1a" work that removed the flag from four files. Answer:
+*"اي مشروع remote يتسجل ال tracker allow اتشال خلاص"* — any remote project is
+recorded; the `trackerAllowed` gate is gone. This entry supersedes §84.
+
+### Change
+
+The gate was already removed in the working tree (`tracker.py`,
+`remote_capture.py`, `missing_clockin_state.py` ×2, `tray.py` ×5) but the tests
+and the documents still asserted §84, so eleven tests failed and one dead
+notification survived. What changed here is the cleanup around that decision:
+
+- `MissingClockinStateMachine._compute_state` accepts `tracker_allowed` and
+  documents that it is **not** a gate; the two `return IDLE` /
+  `return NON_REMOTE_ACTIVE` branches are gone, so a remote session always shows
+  the green card and always keeps its `RemoteActiveRecord`.
+- `RemoteSegmentCollector.collect` records the session whatever the column says;
+  the column is still stored so the tray can report it.
+- `TrayApp._filter_remote_tts_options` no longer drops a project for the flag —
+  hiding it would have stopped the employee clocking back in to the project they
+  were working on. Its dead `projects_by_id` fallback (and the extra
+  `get_my_projects()` call that fed it) is removed.
+- `notif_tracker_off` / `notif_tracker_off_title` are deleted in both languages:
+  no code path emits them, and their text ("nothing is being recorded") is now
+  false. The `NON_REMOTE_ACTIVE` comment in the tray no longer lists a blocked
+  remote session as one of its causes.
+- README's two "Remote Work permission" paragraphs now describe the session —
+  not the flag — as the permission.
+
+### Consequences
+
+- A project admin switching the desktop tracker off no longer leaves an employee
+  with a clock running and nothing recorded; the session is recorded like any
+  other and reaches the Server as Segments.
+- `NON_REMOTE_ACTIVE` is now only an on-site or mission clock-in.
+
+### Tests
+
+Rewritten to the new rule instead of deleted, so they still guard the
+behaviour: `test_missing_clockin_state.py` (3), `test_missing_clockin_integration.py`
+(2 — the card is raised, and a switch keeps it), `test_remote_capture.py` (1),
+`test_remote_only_gate.py` (1), `test_autostart_gate.py` (1),
+`test_auto_clockout_reclockin.py` (1).
+Also fixed while here:
+- `test_remote_overtime.py`: the Hello fixture passed the shift in the
+  `settings` slot (positional), so the day-off answer came from the plan and the
+  *real* weekday — it passed only on a Saturday. Keyword arguments now.
+- `tests/conftest.py` gains an autouse fixture that stubs
+  `enumerate_open_windows` and `active_microphone_apps`: a Google Meet tab left
+  open on the developer's desktop was detected as a meeting and suppressed the
+  presence popup, which is the §83/§84 flakiness for the third time. Tests that
+  need windows or a microphone inject their own.
+Full suite: **1240 passed**.
+
+## 89. Every remote session is recorded — `trackerAllowed` is no longer a gate (2026-12-13)
+
+### Report
+
+The owner was asked which of two rules in the tree is the real one: §84 (a
+project whose desktop tracker is off records nothing and shows no card) or the
+uncommitted "decision 1a" work that removed the flag from four files. Answer:
+*"اي مشروع remote يتسجل ال tracker allow اتشال خلاص"* — any remote project is
+recorded; the `trackerAllowed` gate is gone. This entry supersedes §84.
+
+### Change
+
+The gate was already removed in the working tree (`tracker.py`,
+`remote_capture.py`, `missing_clockin_state.py` ×2, `tray.py` ×5) but the tests
+and the documents still asserted §84, so eleven tests failed and one dead
+notification survived. What changed here is the cleanup around that decision:
+
+- `MissingClockinStateMachine._compute_state` accepts `tracker_allowed` and
+  documents that it is **not** a gate; the two `return IDLE` /
+  `return NON_REMOTE_ACTIVE` branches are gone, so a remote session always shows
+  the green card and always keeps its `RemoteActiveRecord`.
+- `RemoteSegmentCollector.collect` records the session whatever the column says;
+  the column is still stored so the tray can report it.
+- `TrayApp._filter_remote_tts_options` no longer drops a project for the flag —
+  hiding it would have stopped the employee clocking back in to the project they
+  were working on. Its dead `projects_by_id` fallback (and the extra
+  `get_my_projects()` call that fed it) is removed.
+- `notif_tracker_off` / `notif_tracker_off_title` are deleted in both languages:
+  no code path emits them, and their text ("nothing is being recorded") is now
+  false. The `NON_REMOTE_ACTIVE` comment in the tray no longer lists a blocked
+  remote session as one of its causes.
+- README's two "Remote Work permission" paragraphs now describe the session —
+  not the flag — as the permission.
+
+### Consequences
+
+- A project admin switching the desktop tracker off no longer leaves an employee
+  with a clock running and nothing recorded; the session is recorded like any
+  other and reaches the Server as Segments.
+- `NON_REMOTE_ACTIVE` is now only an on-site or mission clock-in.
+
+### Tests
+
+Rewritten to the new rule instead of deleted, so they still guard the
+behaviour: `test_missing_clockin_state.py` (3), `test_missing_clockin_integration.py`
+(2 — the card is raised, and a switch keeps it), `test_remote_capture.py` (1),
+`test_remote_only_gate.py` (1), `test_autostart_gate.py` (1),
+`test_auto_clockout_reclockin.py` (1).
+Also fixed while here:
+- `test_remote_overtime.py`: the Hello fixture passed the shift in the
+  `settings` slot (positional), so the day-off answer came from the plan and the
+  *real* weekday — it passed only on a Saturday. Keyword arguments now.
+- `tests/conftest.py` gains an autouse fixture that stubs
+  `enumerate_open_windows` and `active_microphone_apps`: a Google Meet tab left
+  open on the developer's desktop was detected as a meeting and suppressed the
+  presence popup, which is the §83/§84 flakiness for the third time. Tests that
+  need windows or a microphone inject their own.
+Full suite: **1240 passed**.

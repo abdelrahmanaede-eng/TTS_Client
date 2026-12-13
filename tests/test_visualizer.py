@@ -703,5 +703,21 @@ class TestServerDayBoundary(unittest.TestCase):
         self.assertEqual(service.today(), date.today())
 
 
+class TestTimelineNoTabLabelTooltip(unittest.TestCase):
+    """'noTabLabel' must only appear for browser blocks without context."""
+
+    def test_no_tab_label_is_gated_on_is_browser_app(self):
+        from time_tracker.core.meeting_detect import BROWSER_EXECUTABLES
+        from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
+
+        self.assertIn("function isBrowserApp(app)", DASHBOARD_TEMPLATE)
+        self.assertIn(
+            "(b.context || !isBrowserApp(b.app)) ? '' :",
+            DASHBOARD_TEMPLATE,
+        )
+        for exe in BROWSER_EXECUTABLES:
+            self.assertIn(f"'{exe}'", DASHBOARD_TEMPLATE)
+
+
 if __name__ == "__main__":
     unittest.main()

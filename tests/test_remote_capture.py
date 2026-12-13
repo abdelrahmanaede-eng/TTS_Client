@@ -98,15 +98,24 @@ def test_successive_collection_passes_never_overlap(tmp_path: Path) -> None:
     assert rows[0]["original_end_epoch"] <= rows[1]["original_start_epoch"]
 
 
-def test_prohibited_session_collects_nothing(tmp_path: Path) -> None:
+def test_a_prohibited_session_still_collects(tmp_path: Path) -> None:
+    """Decision 1a: ``trackerAllowed`` no longer gates Segment collection.
+
+    The flag used to drop every Segment for the session, which left a remote
+    employee with a clock running and nothing recorded. Since decision 1a the
+    collector records the session like any other; the column is still stored so
+    the tray can report it.
+    """
     db = _db(tmp_path)
     _open_session(db, allowed=False)
     _record(db, BASE)
 
     collector = RemoteSegmentCollector(db, grace_seconds=180)
     session = db.get_active_remote_work_session()
-    assert collector.collect(BASE + 600, session) == 0
-    assert db.get_due_remote_segment_outbox() == []
+    assert collector.collect(BASE + 600, session) == 1
+    rows = db.get_due_remote_segment_outbox()
+    assert len(rows) == 1
+    assert rows[0]["attendance_id"] == "900"
 
 
 def test_discard_removes_held_evidence_and_events_for_the_session(tmp_path: Path) -> None:

@@ -535,13 +535,24 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   .app-bar-fill { height: 100%; border-radius: 999px; transition: width 0.4s ease; }
 
   .hourly-chart-container {
+    position: relative;
     display: flex; align-items: flex-end; justify-content: space-between;
     gap: 2px; height: 150px;
     direction: ltr;
     border-bottom: 1px solid var(--border-soft);
     padding-bottom: 2px;
   }
+  .hourly-chart-container::before,
+  .hourly-chart-container::after {
+    content: '';
+    position: absolute; left: 0; right: 0;
+    border-top: 1px dashed var(--border-soft);
+    pointer-events: none; z-index: 0;
+  }
+  .hourly-chart-container::before { top: 0; }
+  .hourly-chart-container::after { top: 50%; }
   .hour-col {
+    position: relative; z-index: 1;
     flex: 1 1 0; min-width: 0;
     height: 100%;
     display: flex; flex-direction: column; justify-content: flex-end; align-items: center;
@@ -786,6 +797,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   }
   @media (max-width: 560px) {
     .kpi-grid { grid-template-columns: minmax(0, 1fr); }
+    .content-grid { grid-template-columns: minmax(0, 1fr); }
     .brand h1 { font-size: 14.5px; }
   }
 
@@ -1782,6 +1794,8 @@ let OFFICIAL_OVERTIME_REQUESTS = null;
 // Monotonic request id: a slow response for an older date must never overwrite
 // the figures of the date the user is looking at now.
 let OFFICIAL_FETCH_SEQ = 0;
+let LIVE_FETCH_IN_FLIGHT = false;
+let LIVE_LOADING_DATE = null;
 let PREVIOUS_DATE = null;
 let OFFICIAL_RESULT_VERSION = null;
 
@@ -1839,6 +1853,11 @@ function esc(value) {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+function safeColor(c, fallback) {
+  const s = String(c == null ? '' : c).trim();
+  return /^(#[0-9a-f]{3,8}|var\(--[a-z0-9-]+\))$/i.test(s) ? s : (fallback || '#38bdf8');
 }
 
 const tooltip = document.getElementById('timeline-tooltip');
@@ -2023,7 +2042,7 @@ function addDays(base, offset) {
 // still ends the strip when it is the selected day).
 function buildTrendWindow() {
   const sel = parseDay(ACTIVE_DATE) || new Date();
-  const today = parseDay(localDateStr(new Date())) || new Date();
+  const today = parseDay(serverToday()) || new Date();
   let end = addDays(sel, TREND_AFTER);
   if (end > today) end = today;
   let start = addDays(end, -(TREND_SPAN - 1));
@@ -2291,18 +2310,18 @@ function renderApps() {
 
   groupAppUsage(appUsage).slice(0, 8).forEach(row => {
     const name = row.app_name;
-    const color = appColors[name] || '#38bdf8';
+    const color = safeColor(appColors[name], '#38bdf8');
     const slicesHtml = appSlicesHtml(row.slices);
     const div = document.createElement('div');
     div.className = 'app-item';
     div.innerHTML =
       '<div class="app-header">' +
-        '<span class="app-name" title="' + esc(row.title) + '"><span class="app-dot" style="background:' + esc(color) + '"></span>' +
+        '<span class="app-name" title="' + esc(row.title) + '"><span class="app-dot" style="background:' + color + '"></span>' +
           '<span class="app-name-text"><span class="app-exe">' + esc(name) + '</span></span></span>' +
         '<span>' + esc(fmtShortDur(row.active_seconds, hmString(row.active_seconds))) + ' · ' + esc(row.percentage) + '%</span>' +
       '</div>' +
       slicesHtml +
-      '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(row.percentage) || 0) + '%;background:' + esc(color) + '"></div></div>';
+      '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + Math.min(100, Number(row.percentage) || 0) + '%;background:' + color + '"></div></div>';
     container.appendChild(div);
   });
   wireAppSlices(container);
@@ -2324,14 +2343,15 @@ function renderHourly() {
     const worked = Number(h.worked_min) || 0;
     const meeting = Number(h.meeting_min) || 0;
     const ot = Number(h.overtime_min) || 0;
-    const totalMin = Math.min(60, worked + ot + meeting);
+    const rawTotal = worked + ot + meeting;
+    const totalMin = Math.min(60, rawTotal);
     const heightPct = Math.round((totalMin / 60) * 100);
     // The Server labels its own hours ("09:00"); the axis reads the hour from
     // the number so it matches the ruler and the cards ("9 ص").
     const hourLabel = fmtClockHour(h.hour);
 
     const seg = (cls, val) => val > 0
-      ? '<div class="' + cls + '" style="height:' + Math.round((val / Math.max(1, totalMin)) * 100) + '%"></div>'
+      ? '<div class="' + cls + '" style="height:' + Math.round((val / Math.max(1, rawTotal)) * 100) + '%"></div>'
       : '';
 
     col.innerHTML =
@@ -2381,6 +2401,12 @@ function setLogFilter(filterType) {
   document.querySelectorAll('[data-filter]').forEach(btn => {
     btn.classList.toggle('active', btn.getAttribute('data-filter') === filterType);
   });
+  const logToggle = document.getElementById('log-toggle');
+  const logBody = document.getElementById('log-body');
+  if (logToggle && logBody && logBody.style.display === 'none') {
+    logToggle.setAttribute('aria-expanded', 'true');
+    logBody.style.display = 'block';
+  }
   renderSessions();
 }
 
@@ -2438,6 +2464,17 @@ function appWithContext(app, context) {
   const name = String(app || '');
   const ctx = String(context || '').trim();
   return ctx ? name + ' \u00b7 ' + ctx : name;
+}
+
+/* Native apps never carry a tab label; only browsers can miss one. */
+const BROWSER_EXECUTABLES = new Set([
+  'chrome.exe', 'chromium.exe', 'msedge.exe', 'brave.exe',
+  'firefox.exe', 'opera.exe', 'opera_gx.exe', 'vivaldi.exe',
+  'arc.exe', 'librewolf.exe', 'waterfox.exe'
+]);
+
+function isBrowserApp(app) {
+  return BROWSER_EXECUTABLES.has(String(app || '').trim().toLowerCase());
 }
 
 /* A block is only as wide as its slice of the day, so the longest label is not
@@ -2780,7 +2817,7 @@ function renderTimeline() {
           place(el, left, left + (Number(b.width_pct) || 0));
         }
         // Never let a block without a colour fall through to transparent.
-        el.style.background = b.color || 'var(--accent)';
+        el.style.background = safeColor(b.color, 'var(--accent)');
         el.style.color = '#0b1424';
         // The tab/site the Server echoed back turns "chrome.exe" into
         // "chrome.exe · YouTube" — the only way to read a browser block.
@@ -2791,7 +2828,7 @@ function renderTimeline() {
             esc(fmtClockTs(b.start_ts, b.start_time)) + ' → ' +
             esc(fmtClockTs(b.end_ts, b.end_time)) + '<br>' +
             esc(t('tip.duration')) + ': ' + fmtSecs(b.duration_sec) + ' ' + esc(t('unit.min')) +
-            (b.context ? '' : '<br><span style="color:var(--text-faint)">' + esc(t('tip.noTabLabel')) + '</span>')
+            ((b.context || !isBrowserApp(b.app)) ? '' : '<br><span style="color:var(--text-faint)">' + esc(t('tip.noTabLabel')) + '</span>')
           );
         });
         el.addEventListener('mouseleave', hideTooltip);
@@ -2819,7 +2856,7 @@ function initDateControls() {
 
   if (dates.indexOf(ACTIVE_DATE) === -1) dates.unshift(ACTIVE_DATE);
 
-  const todayStr = localDateStr(new Date());
+  const todayStr = serverToday();
 
   dates.forEach(dStr => {
     const opt = document.createElement('option');
@@ -2849,6 +2886,13 @@ function updateEmptyDayBanner() {
 
   if (hasData(CURRENT_DATA)) {
     banner.classList.remove('show');
+    return;
+  }
+
+  if (LIVE_LOADING_DATE === ACTIVE_DATE) {
+    banner.classList.add('show');
+    if (text) text.textContent = t('action.syncing');
+    if (jump) jump.style.display = 'none';
     return;
   }
 
@@ -2918,9 +2962,23 @@ function workedNetOfMeetings() {
    day off. ``official_overtime_sec`` is what the Official tab's own sessions
    say (active minutes of the overtime-typed sessions), so the Summary can move
    exactly that time and leave the approved figure alone. */
+function segmentOvertimeSeconds() {
+  let ot = 0;
+  (CURRENT_DATA.status_blocks || []).forEach(b => {
+    const sec = Number(b && b.duration_sec)
+      || (Number(b && b.end_ts) - Number(b && b.start_ts))
+      || 0;
+    if (sec > 0 && blockTypeOf(b) === 'overtime') ot += sec;
+  });
+  return ot;
+}
+
 function overtimeSplit() {
   const approvedSec = durToSec(CURRENT_DATA.overtime_formatted);
-  const trackedSec = Math.max(0, Number(CURRENT_DATA.official_overtime_sec) || 0);
+  const hasOfficial = CURRENT_DATA.official_overtime_sec !== undefined && CURRENT_DATA.official_overtime_sec !== null;
+  const trackedSec = hasOfficial
+    ? Math.max(0, Number(CURRENT_DATA.official_overtime_sec) || 0)
+    : segmentOvertimeSeconds();
   return { approvedSec: approvedSec, pendingSec: Math.max(0, trackedSec - approvedSec) };
 }
 
@@ -3161,9 +3219,8 @@ function renderSelectedDay() {
   setText('kpi-val-worked', fmtDur(CURRENT_DATA.worked_formatted));
   setText('kpi-val-ot', fmtDur(CURRENT_DATA.overtime_formatted));
   setText('kpi-val-meeting', fmtDur(CURRENT_DATA.meeting_formatted));
-  updateWorkedKpiSub();
   // Meetings are re-derived from the day's segments so the card always agrees
-  // with the timeline printed right below it.
+  // with the timeline printed right below it (and updates Worked Time).
   applySegmentKpis();
 
   const appsCount = document.getElementById('apps-active-count');
@@ -3208,6 +3265,8 @@ function selectDay(dateStr, opts) {
   toast(message, t('action.undo'), () => selectDay(previous), 'day');
 
   if (!known && (SERVER_PORT || location.port)) {
+    LIVE_LOADING_DATE = dateStr;
+    updateEmptyDayBanner();
     fetchLiveDashboardData(false);
   }
 
@@ -3228,7 +3287,7 @@ function stepDay(offset) {
   selectDay(localDateStr(cur));
 }
 
-function selectToday() { selectDay(localDateStr(new Date())); }
+function selectToday() { selectDay(serverToday()); }
 
 /* =====================================================================
    11. Server status banner + finality badge
@@ -3309,7 +3368,7 @@ function updateServerStatusBanner(rootData) {
 /* A period's Worked tile follows the same rule as the day card: meetings are
    not worked time. The period payload carries no ``unclassified`` figure, so
    the meeting total is taken as it is, clamped to the worked total. */
-function netWorkedText(period) {
+function netWorkedSec(period) {
   // `*_sec` when the Server sends it (exact), else the formatted string it
   // always sends — a missing seconds field must not print 0h 00m.
   const workedSec = Math.round(Number(period && period.worked_sec) || 0)
@@ -3317,7 +3376,11 @@ function netWorkedText(period) {
   const meetingSec = Math.round(Number(period && period.meeting_sec) || 0)
     || durToSec(period && period.meeting_formatted);
   const excluded = Math.max(0, Math.min(meetingSec, workedSec));
-  return fmtDur(hmString(Math.max(0, workedSec - excluded)));
+  return Math.max(0, workedSec - excluded);
+}
+
+function netWorkedText(period) {
+  return fmtDur(hmString(netWorkedSec(period)));
 }
 
 function formatDelta(value) {
@@ -3360,8 +3423,14 @@ function renderComparison() {
     });
   }
 
+  const curNetSec = netWorkedSec(cur);
+  const prevNetSec = netWorkedSec(prev);
+  const netWorkedDelta = prevNetSec > 0
+    ? Math.round(((curNetSec - prevNetSec) / prevNetSec) * 1000) / 10
+    : (curNetSec > 0 ? null : delta.worked_pct);
+
   const rows = [
-    [t('metric.worked'), netWorkedText(cur), netWorkedText(prev), delta.worked_pct],
+    [t('metric.worked'), fmtDur(hmString(curNetSec)), fmtDur(hmString(prevNetSec)), netWorkedDelta],
     [t('metric.overtime'), cur.overtime_formatted, prev.overtime_formatted, delta.overtime_pct],
     [t('metric.meeting'), cur.meeting_formatted, prev.meeting_formatted, delta.meeting_pct]
   ];
@@ -3386,6 +3455,12 @@ function renderComparison() {
    ===================================================================== */
 function localDateStr(d) {
   return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+
+function serverToday() {
+  const st = ROOT_DATA && ROOT_DATA.server_today;
+  if (typeof st === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(st)) return st;
+  return localDateStr(new Date());
 }
 
 function formatOfficialMinutes(minutes) {
@@ -3752,7 +3827,7 @@ function renderOfficialBreakdown(containerId, subId, rows, nameKeys, emptyKey, c
       '</div>' +
       slicesHtml +
       '<div class="app-bar-bg"><div class="app-bar-fill" style="width:' + width.toFixed(1) +
-        '%;background:' + color + '"></div></div>' +
+        '%;background:' + safeColor(color, 'var(--accent)') + '"></div></div>' +
     '</div>';
   }).join('');
   wireAppSlices(container);
@@ -3867,22 +3942,28 @@ async function fetchOfficialDashboardData(showLoading) {
   if (showLoading) showOfficialSkeleton(true);
   if (showLoading && content) content.style.display = 'none';
   if (!showLoading && content) content.classList.add('is-refreshing');
-  if (refresh) refresh.textContent = t('official.refreshing');
+  if (refresh) {
+    refresh.disabled = true;
+    refresh.textContent = t('official.refreshing');
+  }
 
   try {
     const host = location.hostname || '127.0.0.1';
     const proto = location.protocol.indexOf('http') === 0 ? location.protocol : 'http:';
     const port = SERVER_PORT || location.port;
-    const storedToken = sessionStorage.getItem('tt_dash_token') || '';
+    let storedToken = '';
+    try { storedToken = sessionStorage.getItem('tt_dash_token') || ''; } catch (e) {}
     const token = SERVER_TOKEN || storedToken || (new URLSearchParams(location.search).get('token')) || '';
     const resp = await fetch(
       proto + '//' + host + ':' + port + '/api/official?date=' + encodeURIComponent(ACTIVE_DATE),
       { headers: { 'Authorization': 'Bearer ' + token } }
     );
-    const json = await resp.json();
+    const rawText = await resp.text();
+    let json = null;
+    try { json = rawText ? JSON.parse(rawText) : null; } catch (e) {}
     if (seq !== OFFICIAL_FETCH_SEQ) return;  // a newer request already won
-    if (!resp.ok || !json.success) {
-      throw new Error(json.message || ('Server HTTP ' + resp.status));
+    if (!resp.ok || !json || !json.success) {
+      throw new Error((json && json.message) || ('Server HTTP ' + resp.status));
     }
     OFFICIAL_LAST = json;
     OFFICIAL_DATE = requestedDate;
@@ -3920,7 +4001,10 @@ async function fetchOfficialDashboardData(showLoading) {
     OFFICIAL_DATE = null;
     showOfficialError(err.message);
   } finally {
-    if (seq === OFFICIAL_FETCH_SEQ && refresh) refresh.textContent = t('official.refresh');
+    if (seq === OFFICIAL_FETCH_SEQ && refresh) {
+      refresh.disabled = false;
+      refresh.textContent = t('official.refresh');
+    }
   }
 }
 
@@ -3928,6 +4012,7 @@ async function fetchOfficialDashboardData(showLoading) {
    14. Live dashboard sync
    ===================================================================== */
 async function fetchLiveDashboardData(userTriggered) {
+  if (LIVE_FETCH_IN_FLIGHT && !userTriggered) return;
   const btn = document.getElementById('live-refresh-btn');
   const badge = document.getElementById('live-status-badge');
   const port = SERVER_PORT || location.port;
@@ -3935,12 +4020,15 @@ async function fetchLiveDashboardData(userTriggered) {
   try { storedToken = sessionStorage.getItem('tt_dash_token') || ''; } catch (e) {}
   const token = SERVER_TOKEN || storedToken || (new URLSearchParams(location.search).get('token')) || '';
   if (!port || !token) {
+    LIVE_LOADING_DATE = null;
     if (badge) {
       badge.textContent = t('status.syncUnavailable');
       badge.style.color = '#f59e0b';
     }
     return;
   }
+  LIVE_FETCH_IN_FLIGHT = true;
+  if (btn) btn.disabled = true;
   const label = btn ? btn.querySelector('[data-i18n="action.refresh"]') : null;
   if (label) label.textContent = t('action.syncing');
   let lastStatus = 0;
@@ -3951,7 +4039,9 @@ async function fetchLiveDashboardData(userTriggered) {
     const url = proto + '//' + host + ':' + port + '/api/data?date=' + encodeURIComponent(ACTIVE_DATE) + refreshParam;
     const resp = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token } });
     lastStatus = resp.status;
-    const json = await resp.json();
+    const rawText = await resp.text();
+    let json = null;
+    try { json = rawText ? JSON.parse(rawText) : null; } catch (e) {}
     if (json && json.data) {
       const freshRoot = json.data;
       Object.assign(ROOT_DATA, freshRoot);
@@ -3967,6 +4057,9 @@ async function fetchLiveDashboardData(userTriggered) {
       withScrollAnchor(renderSelectedDay);
       renderComparison();
       updateServerStatusBanner(freshRoot);
+      if (userTriggered && ACTIVE_VIEW === 'official') {
+        fetchOfficialDashboardData(false);
+      }
     } else if (!resp.ok) {
       throw new Error((json && (json.message || json.error)) || ('HTTP ' + resp.status));
     }
@@ -3977,6 +4070,10 @@ async function fetchLiveDashboardData(userTriggered) {
       badge.style.color = '#f87171';
     }
   } finally {
+    LIVE_FETCH_IN_FLIGHT = false;
+    LIVE_LOADING_DATE = null;
+    updateEmptyDayBanner();
+    if (btn) btn.disabled = false;
     if (label) label.textContent = t('action.refresh');
   }
 }

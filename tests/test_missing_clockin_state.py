@@ -119,22 +119,21 @@ class TestBasicTransitions:
         assert info.attendance_id == "att-137"
         assert info.project_name is None
 
-    def test_tracker_not_allowed_returns_idle(self, sm: MissingClockinStateMachine) -> None:
-        # E4: trackerAllowed=False must never show the banner.
+    def test_tracker_not_allowed_still_prompts(self, sm: MissingClockinStateMachine) -> None:
+        # Decision 1a (2026-12-12): trackerAllowed is no longer a gate, so a
+        # shift with no attendance asks for the clock-in on every project.
         assert sm.evaluate(
             shift_active=True, attendance_active=False, tracker_allowed=False
-        ) == MCState.IDLE
+        ) == MCState.MISSING_CLOCKIN_PROMPTED
 
-    def test_a_blocked_project_never_claims_remote_work(
+    def test_a_blocked_project_claims_remote_work_like_any_other(
         self, sm: MissingClockinStateMachine
     ) -> None:
-        """An open session on a project with the tracker off shows no card.
+        """Decision 1a: every remote session is recorded, so it shows the card.
 
-        The session is real and the Server counts it, but this Desktop records
-        none of it. The green card carries a clock that ticks every second, so
-        painting it over a blocked project promised recording that never
-        happened (owner, 2026-12-12: "a counter and a notification appear even
-        though TTS is not allowed on this project").
+        This reverses the 2026-12-12 rule that hid the card when
+        ``Project.TrackerAllowed`` read false: the Desktop now records the
+        session, so the green card is no longer a promise it breaks.
         """
         assert sm.evaluate(
             shift_active=True,
@@ -143,13 +142,16 @@ class TestBasicTransitions:
             tracker_allowed=False,
             attendance_id="att-139",
             project_name="ERP Project",
-        ) == MCState.NON_REMOTE_ACTIVE
-        assert sm.remote_active_info is None, "nothing to show as a remote session"
+        ) == MCState.REMOTE_ACTIVE
+        info = sm.remote_active_info
+        assert info is not None, "a recorded session has something to show"
+        assert info.attendance_id == "att-139"
+        assert info.project_name == "ERP Project"
 
-    def test_switching_to_a_blocked_project_drops_the_remote_record(
+    def test_switching_to_a_blocked_project_keeps_the_remote_record(
         self, sm: MissingClockinStateMachine
     ) -> None:
-        """A live card must not survive a switch to a blocked project."""
+        """Decision 1a: the card follows the session across a project switch."""
         assert sm.evaluate(
             shift_active=True,
             attendance_active=True,
@@ -167,8 +169,11 @@ class TestBasicTransitions:
             tracker_allowed=False,
             attendance_id="att-139",
             project_name="ERP Project",
-        ) == MCState.NON_REMOTE_ACTIVE
-        assert sm.remote_active_info is None
+        ) == MCState.REMOTE_ACTIVE
+        info = sm.remote_active_info
+        assert info is not None
+        assert info.attendance_id == "att-139"
+        assert info.project_name == "ERP Project"
 
     def test_shift_ended_clears_opt_out(self, sm: MissingClockinStateMachine) -> None:
         sm.evaluate(

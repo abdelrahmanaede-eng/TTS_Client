@@ -92,8 +92,16 @@ def _open_session(app: TrayApp, *, day_off: bool) -> None:
         tracker_allowed=True,
     )
     with app._server_state_lock:
+        # Keyword arguments on purpose: ``TrackerHelloData`` takes
+        # (session, settings, shift, holidays, server_time_utc), so a positional
+        # shift lands in ``settings`` and the day-off answer then comes from the
+        # plan and the *real* weekday — the test passed only on a Saturday.
         app._server_snapshot = tts_api.TrackerHelloData(
-            session, _shift(is_day_off=day_off), None, (), None
+            session=session,
+            settings=None,
+            shift=_shift(is_day_off=day_off),
+            holidays=(),
+            server_time_utc=None,
         )
         app._remote_plans = (_plan(is_day_off=day_off),)
     app.tracker.set_remote_work_snapshot(
