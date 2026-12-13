@@ -34,20 +34,19 @@ DEFAULT_GRACE_PERIOD_SECONDS = 180
 LEGACY_GRACE_PERIOD_SECONDS = 300
 
 #: How long a meeting must stay on screen before it is recorded. Twenty seconds
-#: is two ticks: the owner's complaint was that joining a call went unnoticed for
+#: is one tick: the owner's complaint was that joining a call went unnoticed for
 #: a whole minute ("معرفش ان انا دخلت علطول اخد وقت"). A meeting whose microphone
 #: is already open needs only :data:`meeting_detect.MIC_CONFIRMED_MIN_SECONDS`.
-DEFAULT_MEETING_MIN_SECONDS = 20
-#: The pre-1.7.7 default (60 s), never exposed in Settings — a stored 60 is the
-#: old default, not a choice, and is normalised on load.
-LEGACY_MEETING_MIN_SECONDS = 60
-#: How long the meeting may be unseen before it is closed. Twenty seconds: the
+DEFAULT_MEETING_MIN_SECONDS = 10
+#: Values the owner never chose through Settings (the pre-1.7.7 60 s and the
+#: 1.7.7 20 s) are normalised on load to the current default.
+LEGACY_MEETING_MIN_SECONDS = (20, 60)
+#: How long the meeting may be unseen before it is closed. Ten seconds: the
 #: owner asked for the "meeting ended" prompt at the moment the call ends, not
 #: two minutes later. Alt-tabbing no longer needs a long grace, because every
 #: visible window is inspected and an open microphone keeps the call alive.
-DEFAULT_MEETING_END_GRACE_SECONDS = 20
-#: The pre-1.7.7 default (120 s), normalised on load for the same reason.
-LEGACY_MEETING_END_GRACE_SECONDS = 120
+DEFAULT_MEETING_END_GRACE_SECONDS = 10
+LEGACY_MEETING_END_GRACE_SECONDS = (20, 120)
 
 DEFAULT_DASHBOARD_THEME = "light"
 DASHBOARD_THEMES: tuple[str, ...] = ("light", "dark", "warm")
@@ -281,7 +280,7 @@ def load_config(path: Path | None = None) -> Config:
             stored_meeting_min = int(merged.get("meeting_min_seconds", DEFAULT_MEETING_MIN_SECONDS))
         except (TypeError, ValueError):
             stored_meeting_min = DEFAULT_MEETING_MIN_SECONDS
-        if stored_meeting_min == LEGACY_MEETING_MIN_SECONDS:
+        if stored_meeting_min in LEGACY_MEETING_MIN_SECONDS:
             stored_meeting_min = DEFAULT_MEETING_MIN_SECONDS
         try:
             stored_meeting_grace = int(
@@ -289,7 +288,7 @@ def load_config(path: Path | None = None) -> Config:
             )
         except (TypeError, ValueError):
             stored_meeting_grace = DEFAULT_MEETING_END_GRACE_SECONDS
-        if stored_meeting_grace == LEGACY_MEETING_END_GRACE_SECONDS:
+        if stored_meeting_grace in LEGACY_MEETING_END_GRACE_SECONDS:
             stored_meeting_grace = DEFAULT_MEETING_END_GRACE_SECONDS
 
         cfg = Config(

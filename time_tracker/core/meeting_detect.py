@@ -62,9 +62,9 @@ MAX_CONTEXT_CHARS = 80
 #: it is written. A title on its own is only a hint — a ``Meet - …`` tab can sit
 #: in the background all afternoon — so that case keeps the full
 #: ``meeting_min_seconds``. A title *and* a live microphone in the same executable
-#: is a call the employee is actually in, and joining one must register at once:
-#: ten seconds is two ticks.
-MIC_CONFIRMED_MIN_SECONDS = 10
+#: is proof the employee is in the call *right now*: the detector clamps this to
+#: one tick, so joining a call registers on the very next pass.
+MIC_CONFIRMED_MIN_SECONDS = 0
 
 #: Browsers append their own name to the page title. Longest alternatives come
 #: first so `` - Google Chrome`` is not clipped to ``Chrome``.

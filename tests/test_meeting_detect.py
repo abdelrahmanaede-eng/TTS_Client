@@ -165,40 +165,40 @@ def test_a_glance_is_not_a_meeting() -> None:
     assert detector.active_signal is None
 
 
-def test_an_open_microphone_records_the_meeting_without_the_full_minute() -> None:
-    """A title plus a live microphone is a call: joining one must register at once."""
+def test_an_open_microphone_records_the_meeting_at_once() -> None:
+    """A title plus a live microphone is proof of the call: one tick, no wait."""
     from time_tracker.core.meeting_detect import MeetingSignal
 
-    detector = MeetingDetector(min_seconds=60, grace_seconds=20)
+    detector = MeetingDetector(min_seconds=10, grace_seconds=10)
     signal = MeetingSignal(
         provider="Google Meet", app_name="chrome.exe", surface="browser", mic_confirmed=True
     )
 
     assert detector.update(1_000, signal) == []
-    assert detector.update(1_005, signal) == [], "half a tick is not a call yet"
-    transitions = detector.update(1_010, signal)
+    # The microphone evidence is confirmed on the next tick, and the session is
+    # still backdated to the moment the call was first seen.
+    transitions = detector.update(1_005, signal)
     assert [t.action for t in transitions] == ["start"]
-    # Still backdated to the first sighting.
     assert transitions[0].ts == 1_000
 
 
 def test_a_title_without_the_microphone_still_waits_the_full_minimum() -> None:
     from time_tracker.core.meeting_detect import MeetingSignal
 
-    detector = MeetingDetector(min_seconds=60, grace_seconds=120)
+    detector = MeetingDetector(min_seconds=10, grace_seconds=10)
     signal = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
 
     detector.update(1_000, signal)
-    assert detector.update(1_015, signal) == []
+    assert detector.update(1_005, signal) == []
     assert detector.active_signal is None
-    assert [t.action for t in detector.update(1_060, signal)] == ["start"]
+    assert [t.action for t in detector.update(1_010, signal)] == ["start"]
 
 
 def test_the_microphone_reading_is_sticky_across_ticks() -> None:
     """One empty registry read must not restart the countdown."""
     from time_tracker.core.meeting_detect import MeetingSignal
 
-    detector = MeetingDetector(min_seconds=60, grace_seconds=120)
+    detector = MeetingDetector(min_seconds=60, grace_seconds=120, mic_min_seconds=30)
     with_mic = MeetingSignal(
         provider="Google Meet", app_name="chrome.exe", surface="browser", mic_confirmed=True
     )
@@ -208,7 +208,7 @@ def test_the_microphone_reading_is_sticky_across_ticks() -> None:
 
     detector.update(1_000, with_mic)
     detector.update(1_005, without_mic)
-    transitions = detector.update(1_015, without_mic)
+    transitions = detector.update(1_030, without_mic)
     assert [t.action for t in transitions] == ["start"]
     assert transitions[0].ts == 1_000
 

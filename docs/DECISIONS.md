@@ -4538,3 +4538,41 @@ without permission and pause, the grey error case, the image swap and its
 idempotence, a missing tray icon, the asset's hue (guards against a return to
 orange), that every icon in the map exists, and the wiring — an eligibility
 evaluation must redraw the icon. Full suite: **1262 passed**.
+
+## 91. Meeting detection at the speed of joining (2026-12-13)
+
+### Report
+
+*"لا كدا تمام بس انا عايز اول ما اخش الميتنج او اطلع منة يتلقط علطول ميستناش
+كل دا عايز دقة كمان في اكتشاف الميتنج او اغلافة عايز سرعة ودقة"* — the windows
+were still a compromise, not "immediately".
+
+### Change
+
+- `MIC_CONFIRMED_MIN_SECONDS` 10 → **0** (the detector clamps it to one tick): a
+  meeting title plus a live microphone is proof of the call, so joining
+  registers on the very next pass. Still backdated to the first sighting.
+- `meeting_min_seconds` default 20 → **10** (one title-only sighting plus one
+  confirming tick).
+- `meeting_end_grace_seconds` default 20 → **10**: the "meeting ended" prompt
+  arrives within a tick or two of the call actually ending.
+- `load_config` normalises every stored value that was a default rather than a
+  choice (60, then 20 for the start window; 120, then 20 for the grace) — the
+  keys were never exposed in Settings, so nobody picked them.
+
+### Accuracy, unchanged on purpose
+
+The fast path did not weaken the evidence: the Google Meet landing page still
+needs the microphone, a native Zoom/Teams home screen still matches nothing, and
+while the call runs an open microphone keeps it alive — muting inside the call
+does not end it (Meet keeps capturing while muted) and neither does alt-tabbing,
+because every visible window is inspected.
+
+### Tests
+
+`test_meeting_detect.py`: the microphone-confirmed start now fires on the second
+tick and the title-only start after 10 s; the stickiness test pins its own
+`mic_min_seconds` so it still exercises the flap it was written for.
+`test_database.py`: the migration accepts both stored defaults (60 and 20) and
+keeps a chosen value.
+Full suite: 1262 passed.
