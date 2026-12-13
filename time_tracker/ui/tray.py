@@ -164,9 +164,18 @@ TODAY_TOTAL_SYNC_MIN_GAP_SECONDS = 30
 #: absence; the rest refresh on a later Hello.
 MAX_HELLO_DAY_REFRESHES = 3
 
+#: The tray icon answers exactly one question — *is my time being recorded right
+#: now?* (owner, 2026-12-13: *"as long as TTS is not recording, the red corner
+#: is the one showing, so I know whether it is recording or not"*). Red is the
+#: only "no": a manual pause, the end of the shift, no open Remote session,
+#: tracking switched off, a project that refuses the tracker, an offline device.
+#: Green and yellow both mean yes (yellow = recording, but the employee is idle).
+NOT_RECORDING_STATE = "Paused"
+
 ICON_COLOR_MAP = {
     "Active": ("icon_active.png", "#28a745"),
     "Idle": ("icon_idle.png", "#ffc107"),
+    # Red, not the old orange: one colour, one meaning.
     "Paused": ("icon_paused.png", "#dc3545"),
     "Error": ("icon_error.png", "#343a40"),
 }
@@ -609,6 +618,64 @@ class TrayApp:
     def _get_icon_image(self, state: str) -> Image.Image:
         return self._icons.get(state, self._icons["Active"])
 
+    def _is_recording_now(self) -> bool:
+        """Is activity being collected at this instant?
+
+        The recorder's own gate (``capture_allowed``) plus the manual pause —
+        the two things that actually stop the tick from writing an input event.
+        Deliberately *not* the tracker's status string: "Active" and "Idle"
+        describe the employee, not the permission, so a paused session, a shift
+        that ended or a closed Remote session all still read "Active" while
+        nothing is being counted.
+        """
+        tracker = self.tracker
+        try:
+            if not tracker.capture_allowed:
+                return False
+            return not tracker.is_paused()
+        except Exception:
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
+            return False
+
+    def _display_icon_state(self) -> str:
+        """The state whose icon the tray shows: red whenever nothing records.
+
+        "Error" keeps its grey badge, but only while the permission says the
+        employee *should* be recording — a crashed tick under a live session.
+        When recording is off, red wins: that is the question the icon answers.
+        """
+        status = self.tracker.current_status
+        if not self._is_recording_now():
+            return NOT_RECORDING_STATE
+        if status == "Error":
+            return "Error"
+        return status
+
+    def _refresh_tray_icon(self) -> None:
+        """Re-apply icon and tooltip from the current recording state.
+
+        Cheap and idempotent: the image is only swapped when the state changes,
+        so a poll that changes nothing costs one string comparison. Called both
+        when the tracker's status changes and when the Server's permission does
+        — the second one moves no status string, and used to leave the icon
+        saying "recording" after the shift had ended.
+        """
+        icon = getattr(self, "_icon", None)
+        if icon is None:
+            return
+        try:
+            icon.title = self._format_tooltip()
+        except Exception:
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
+        state = self._display_icon_state()
+        if state == getattr(self, "_current_icon_state", None):
+            return
+        self._current_icon_state = state
+        try:
+            icon.icon = self._get_icon_image(state)
+        except Exception:
+            logger.debug("Ignored exception on a best-effort path", exc_info=True)
+
     def _format_tooltip(self) -> str:
         status = self.tracker.current_status
         lang = self.config.language
@@ -908,20 +975,7 @@ class TrayApp:
         if not self._icon:
             return
 
-        status = self.tracker.current_status
-        tooltip = self._format_tooltip()
-
-        try:
-            self._icon.title = tooltip
-        except Exception:
-            logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-        if status != self._current_icon_state:
-            self._current_icon_state = status
-            try:
-                self._icon.icon = self._get_icon_image(status)
-            except Exception:
-                logger.debug("Ignored exception on a best-effort path", exc_info=True)
+        self._refresh_tray_icon()
 
         # If a popup context menu is currently displayed, do NOT rebuild or destroy
         # the native Win32 menu handle! Destroying hmenu while TrackPopupMenuEx is
@@ -2536,6 +2590,11 @@ class TrayApp:
         self.tracker.set_server_eligible(policy.capture_allowed)
         self.tracker.set_server_tracking_enabled(policy.tracking_enabled)
         self.tracker.set_server_app_tracking_enabled(policy.app_tracking_enabled)
+        # The permission moving is a recording change even when no status string
+        # moves: the shift ending, a clock-out on the phone or the device going
+        # offline all leave the status at "Active". Redraw the icon here, or the
+        # tray keeps a green badge on a session that stopped being counted.
+        self._refresh_tray_icon()
         self._notify_shift_end(
             shift_end=end,
             capture_allowed=policy.capture_allowed,
@@ -4944,7 +5003,10 @@ class TrayApp:
             )
 
     def run(self) -> None:
-        initial_img = self._get_icon_image("Active")
+        # Start on the truth: until the first Server evaluation arrives nothing
+        # is being recorded, and a green badge for those seconds would be a lie.
+        self._current_icon_state = self._display_icon_state()
+        initial_img = self._get_icon_image(self._current_icon_state)
         initial_menu = self._build_menu()
         initial_tooltip = self._format_tooltip()
 

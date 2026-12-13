@@ -4479,3 +4479,62 @@ returns.
 `test_remote_meeting_flow.py` (new, 3): the same attendance is asked once, a new
 attendance is asked again, and no remote session means no question.
 Full suite: **1245 passed**.
+
+## 91. The tray icon is red whenever nothing is being recorded (2026-12-13)
+
+### Report
+
+*"طول ما الـ TTS مش بيسجل يبقى الشعار اللي بالأحمر هو اللي ظاهر، علشان أبقا عارف
+بيسجل ولا لأ"* — the owner wants the tray icon to be the one answer to "is my
+time being counted?", with red meaning no.
+
+### Cause
+
+The icon followed `tracker.current_status` and nothing else. That string
+describes the *employee* (Active / Idle / In Meeting), not the permission, so
+every way recording actually stops — the shift ending, a clock-out on the phone,
+no open Remote session, `trackerAllowed: false`, tracking switched off, an
+offline device — left the badge green while the employee believed their time was
+being counted. The one thing that did turn it red was a manual Pause, and only
+because "Paused" happened to be a status.
+
+The permission also moves without moving any status string: `_evaluate_capture_eligibility`
+writes `set_server_eligible(...)` on every poll, and `_on_tracker_state_change`
+was never called for that, so even a correct mapping would have kept the old
+image until the employee went idle.
+
+### Change
+
+- `TrayApp._is_recording_now()` — the recorder's own gate: `capture_allowed`
+  and not `is_paused()`. Not the status string.
+- `TrayApp._display_icon_state()` — `NOT_RECORDING_STATE` (the red `Paused`
+  icon) whenever nothing records; the status icon otherwise. `Error` keeps its
+  grey badge, but only while the permission says the employee *should* be
+  recording (a crashed tick under a live session) — red wins when recording is
+  off, because that is the question the icon answers.
+- `_refresh_tray_icon()` — one idempotent path that re-applies icon and tooltip,
+  called from `_on_tracker_state_change` **and** from the end of
+  `_evaluate_capture_eligibility`, so the permission moving redraws the badge by
+  itself.
+- `run()` starts on `_display_icon_state()`: nothing is recorded before the
+  first Server evaluation, and a green badge for those seconds is a lie.
+- `assets/icon_paused.png` badge hue moved from orange `#fa7c13` (27°) to the
+  danger red the fallback colour always claimed (`#dc3545`). One colour, one
+  meaning: manual pause and every Server-side stop look the same, and the menu's
+  "Recording: …" line says which one it is.
+
+### Consequences
+
+- Red = not recording, green/yellow = recording. Nothing else to learn.
+- `In Meeting` / `In Break` / `Overtime` still have no badge of their own (they
+  never did — the map only ever held four), so they show the recording colour.
+- The tooltip's first line still names the status; the reason is its second line
+  and the menu's "Recording: …" row. No new strings.
+
+### Tests
+
+`test_tray_recording_icon.py` (new, 17): the mapping for every status with and
+without permission and pause, the grey error case, the image swap and its
+idempotence, a missing tray icon, the asset's hue (guards against a return to
+orange), that every icon in the map exists, and the wiring — an eligibility
+evaluation must redraw the icon. Full suite: **1262 passed**.
