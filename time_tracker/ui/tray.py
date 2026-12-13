@@ -4352,6 +4352,21 @@ class TrayApp:
         orig_pname = str(active_remote.get("project_name") or "")
 
         with self._remote_meeting_lock:
+            tracked = self._remote_meeting_state
+            if tracked is not None and str(
+                tracked.get("curr_attendance_id") or tracked.get("orig_attendance_id") or ""
+            ) == orig_att_id:
+                # A start for the session we are already tracking is the same
+                # call coming back after a capture gap (the Server clocked
+                # session 174 out and handed it straight back on 2026-12-13).
+                # The employee was asked once already; asking again in the
+                # middle of the call is what made the prompt feel broken. A new
+                # attendance is a new call and is still asked about.
+                logger.info(
+                    "Meeting start ignored: attendance %s is already tracked for this call.",
+                    orig_att_id,
+                )
+                return
             self._remote_meeting_state = {
                 "mode": "same",
                 "orig_attendance_id": orig_att_id,

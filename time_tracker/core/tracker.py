@@ -1540,7 +1540,18 @@ class ActivityTracker:
     def _evaluate_meeting_detection(self, now_ts: int) -> None:
         """Feed the detector and persist the resulting start/end transitions."""
         if not self._meeting_capture_allowed():
-            self._close_auto_meeting(now_ts)
+            # Capture permission is not the same question as "is the call still
+            # running". It disappears for a pause, a locked workstation, and for
+            # a Server clock-out — and the Server can clock a session out and
+            # hand it straight back (a seven-second bounce on 2026-12-13, seen
+            # in the log as `Server closed remote session 174
+            # (reason=employeeClockOut)` followed by the same 174 active again).
+            #
+            # The stored meeting is still closed here, so no unauthorised minute
+            # is credited, but it is closed *silently*: announcing "the meeting
+            # ended" and asking which project to return to while the employee is
+            # sitting in the call is what the owner called stupid that day.
+            self._close_auto_meeting(now_ts, announce=False)
             self._meeting_detector.reset()
             return
 
@@ -1606,8 +1617,13 @@ class ActivityTracker:
             except Exception as exc:
                 logger.debug("on_meeting_started callback failed: %s", exc)
 
-    def _close_auto_meeting(self, now_ts: int) -> None:
-        """Close an auto-detected meeting, leaving a manual one untouched."""
+    def _close_auto_meeting(self, now_ts: int, *, announce: bool = True) -> None:
+        """Close an auto-detected meeting, leaving a manual one untouched.
+
+        ``announce=False`` closes the row without telling anyone: the caller
+        knows the meeting may still be running and only lost the permission to
+        watch it (pause, lock, a Server clock-out that bounces straight back).
+        """
         try:
             open_meeting = self.db.get_open_session("meeting")
         except Exception as exc:
@@ -1619,9 +1635,15 @@ class ActivityTracker:
         # the tick that noticed it: a lock or a pause must not credit meeting
         # time for the gap.
         end_ts = self._meeting_detector.last_seen_ts or int(now_ts)
-        self._end_auto_meeting(end_ts)
+        self._end_auto_meeting(end_ts, announce=announce)
 
-    def _end_auto_meeting(self, end_ts: int, signal: MeetingSignal | None = None) -> None:
+    def _end_auto_meeting(
+        self,
+        end_ts: int,
+        signal: MeetingSignal | None = None,
+        *,
+        announce: bool = True,
+    ) -> None:
         """Close the open auto meeting at ``end_ts`` and announce the duration."""
         try:
             closed = self.db.end_session("meeting", int(end_ts))
@@ -1632,11 +1654,18 @@ class ActivityTracker:
             if row.get("source") != "auto":
                 continue
             duration = format_duration_hm(int(row.get("duration") or 0))
-            logger.info("Detected meeting ended after %s.", duration)
-            self._notify("notif_meeting_auto_ended", duration=duration)
+            if announce:
+                logger.info("Detected meeting ended after %s.", duration)
+                self._notify("notif_meeting_auto_ended", duration=duration)
+            else:
+                logger.info(
+                    "Detected meeting closed after %s without announcing it: "
+                    "capture permission was lost, the call was not reported as ended.",
+                    duration,
+                )
         if closed:
             self._refresh_metrics(force=True)
-            if self.on_meeting_ended:
+            if announce and self.on_meeting_ended:
                 try:
                     self.on_meeting_ended(signal, int(end_ts))
                 except Exception as exc:

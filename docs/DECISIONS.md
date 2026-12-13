@@ -4419,3 +4419,63 @@ Also fixed while here:
   presence popup, which is the §83/§84 flakiness for the third time. Tests that
   need windows or a microphone inject their own.
 Full suite: **1240 passed**.
+
+## 90. Losing the session is not the meeting ending (2026-12-13)
+
+### Report
+
+*"انا مقفلتش الميتنج وبيقولي ان الميتنج خلص دا غبي"* — the owner was sitting in
+a Google Meet call (three participants, microphone open, 4:20 on the clock) when
+the "meeting ended — return to the previous project?" prompt appeared, with its
+120-second countdown to a clock-out.
+
+### Cause
+
+The log of that minute:
+
+```
+16:19:34  Meeting detected: Google Meet on chrome.exe (since …, microphone=open).
+16:20:01  MC State: REMOTE_ACTIVE -> NON_REMOTE_ACTIVE (project=None)
+16:20:01  Server closed remote session 174 (reason=employeeClockOut, source=manual)
+16:20:03  MC State: NON_REMOTE_ACTIVE -> CLOCKED_OUT
+16:20:04  Detected meeting ended after 0h 01m.
+16:20:08  MC State: CLOCKED_OUT -> REMOTE_ACTIVE (project=ai model)
+16:20:24  Meeting detected: Google Meet on chrome.exe (since …, microphone=open).
+```
+
+The Server clocked session **174** out with `reason=employeeClockOut` and handed
+the same 174 back seven seconds later. Nothing was wrong with the detector: the
+call was on screen and the microphone open the whole time. What ended the
+meeting was `_meeting_capture_allowed()` turning false — and
+`_evaluate_meeting_detection` treated that as "the meeting ended", announcing it
+and firing `on_meeting_ended`, which is the remote prompt.
+
+### Change
+
+- `_evaluate_meeting_detection` still closes the stored meeting when capture is
+  no longer allowed (no unauthorised minute may be credited) but closes it with
+  `announce=False`: no "meeting ended" toast, no `on_meeting_ended`, no project
+  prompt. Losing the permission to watch is not the call ending.
+  `_close_auto_meeting` / `_end_auto_meeting` take the flag; the detector's own
+  end transition still announces.
+- `TrayApp._on_meeting_started` ignores a start whose attendance is already
+  tracked (`_remote_meeting_state`), so the same call resuming after a bounce
+  does not re-ask "same project or another?" — the employee already answered.
+  A different attendance is a new call and is still asked about.
+
+### Consequences
+
+- The call continues: the meeting row is closed at the last sighting, a new one
+  starts ~15 s after capture returns (the microphone window), and the employee
+  sees nothing in between.
+- A real end — the window and the microphone gone for `meeting_end_grace_seconds`
+  — still announces the duration and asks the question.
+
+### Tests
+
+`test_meeting_detect.py` (+2): a lost session closes the meeting with no
+`on_meeting_ended` and no notification, and the meeting resumes when the session
+returns.
+`test_remote_meeting_flow.py` (new, 3): the same attendance is asked once, a new
+attendance is asked again, and no remote session means no question.
+Full suite: **1245 passed**.

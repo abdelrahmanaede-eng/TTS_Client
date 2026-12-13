@@ -505,6 +505,72 @@ def test_no_meeting_is_recorded_without_an_authorised_session(tmp_path) -> None:
     assert db.get_open_session("meeting") is None
 
 
+def test_a_lost_session_closes_the_meeting_without_saying_it_ended(tmp_path) -> None:
+    """The Server clocked the session out mid-call: no "meeting ended" prompt.
+
+    Seen on 2026-12-13: the Server closed session 174 with
+    ``reason=employeeClockOut`` and handed the same 174 back seven seconds
+    later. The stored meeting was closed (correct — no unauthorised minute is
+    credited) but the employee, still sitting in the call, was asked which
+    project to return to. Losing capture permission is not the call ending.
+    """
+    clock = Clock()
+    clock.app = "chrome.exe"
+    clock.title = "Meet - sbk-xxav-xru - Google Chrome"
+    tracker, db = _tracker(tmp_path, clock)
+    started: list[int] = []
+    ended: list[int] = []
+    tracker.on_meeting_started = lambda _sig, ts: started.append(ts)
+    tracker.on_meeting_ended = lambda _sig, ts: ended.append(ts)
+
+    _run(tracker, clock, 70)
+    assert db.get_open_session("meeting") is not None
+    assert len(started) == 1
+
+    # The Server drops the session; the call itself is untouched.
+    tracker.set_remote_work_snapshot(
+        attendance_id=None,
+        project_id=None,
+        project_name=None,
+        active=False,
+    )
+    tracker.set_server_eligible(False)
+    _run(tracker, clock, 10)
+
+    assert db.get_open_session("meeting") is None, "no minute is credited while unauthorised"
+    assert ended == [], "the call did not end, so nothing may be announced"
+
+
+def test_a_lost_session_does_not_stop_the_meeting_from_resuming(tmp_path) -> None:
+    clock = Clock()
+    clock.app = "chrome.exe"
+    clock.title = "Meet - sbk-xxav-xru - Google Chrome"
+    tracker, db = _tracker(tmp_path, clock)
+    ended: list[int] = []
+    tracker.on_meeting_ended = lambda _sig, ts: ended.append(ts)
+
+    _run(tracker, clock, 70)
+    assert db.get_open_session("meeting") is not None
+
+    tracker.set_server_eligible(False)
+    _run(tracker, clock, 10)
+    assert db.get_open_session("meeting") is None
+
+    # The session comes back (the Server's seven-second bounce).
+    tracker.set_server_eligible(True)
+    tracker.set_remote_work_snapshot(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        active=True,
+        tracker_allowed=True,
+    )
+    _run(tracker, clock, 70)
+
+    assert db.get_open_session("meeting") is not None, "the same call is still running"
+    assert ended == []
+
+
 def test_browser_events_carry_the_tab_label(tmp_path) -> None:
     clock = Clock()
     clock.app = "chrome.exe"
