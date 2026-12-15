@@ -569,6 +569,18 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         # The Server comparison still backs the year view (payload is ~90 days).
         self.assertIn("if (kind !== 'week' && kind !== 'month') return serverData[kind] || null;", template)
 
+    def test_trend_excludes_meetings_and_overtime_from_worked(self) -> None:
+        """14-day trend Worked must exclude meetings and overtime, with Meeting shown underneath."""
+        template = self._html()
+        self.assertIn("function dayNetSplit", template)
+        self.assertIn("const split = dayNetSplit(day);", template)
+        self.assertIn(".bar-meeting { background: var(--meeting); }", template)
+        self.assertIn('data-i18n="legend.meeting"', template)
+        self.assertIn("barMeeting.className = 'bar-meeting';", template)
+        self.assertIn("esc(t('tip.meeting')) + ': '", template)
+        # Official overtime arrival refreshes the 14-day trend alongside the KPI cards.
+        self.assertIn("applySegmentKpis();\n    renderHistory();", template)
+
 
 if __name__ == "__main__":
     unittest.main()

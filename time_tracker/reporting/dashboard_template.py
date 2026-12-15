@@ -375,7 +375,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     justify-content: flex-start;
     gap: 2px;
   }
-  .bar-fill, .bar-ot {
+  .bar-fill, .bar-ot, .bar-meeting {
     width: 100%; max-width: 44px;
     flex: none;
     border-radius: 4px;
@@ -383,6 +383,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     transition: height 0.35s ease;
   }
   .bar-ot { background: var(--overtime); }
+  .bar-meeting { background: var(--meeting); }
   .history-col.is-empty .bar-fill {
     background: var(--track);
   }
@@ -1027,6 +1028,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <span class="legend">
         <span><i style="background:var(--work)"></i><span data-i18n="legend.worked">Worked</span></span>
         <span><i style="background:var(--overtime)"></i><span data-i18n="legend.overtime">Overtime</span></span>
+        <span><i style="background:var(--meeting)"></i><span data-i18n="legend.meeting">Meeting</span></span>
         <span class="card-hint" id="history-scope-sub" data-i18n="trend.sub">Authoritative TTS Server totals</span>
       </span>
     </div>
@@ -2043,18 +2045,29 @@ function trendTotals() {
   const map = {};
   (ROOT_DATA.history_14 || []).forEach(row => {
     if (row && row.date) {
+      const otH = Number(row.overtime_hours) || 0;
+      const meetH = Number(row.meeting_hours) || 0;
+      const outsideH = Number(row.unclassified_meeting_hours) || 0;
+      const meetExcludedH = Math.max(0, meetH - outsideH);
+      const rawWorkedH = Number(row.worked_hours) || 0;
       map[row.date] = {
-        worked: Number(row.worked_hours) || 0,
-        overtime: Number(row.overtime_hours) || 0
+        worked: Math.max(0, rawWorkedH - meetExcludedH),
+        overtime: otH,
+        meeting: meetH
       };
     }
   });
   Object.keys(DAYS || {}).forEach(key => {
     const day = DAYS[key];
     if (!day) return;
+    const split = dayNetSplit(day);
     map[key] = {
-      worked: Number(day.worked_hours) || 0,
-      overtime: Number(day.overtime_hours) || 0
+      worked: split.workedSec / 3600,
+      overtime: split.overtimeSec / 3600,
+      meeting: split.meetingSec / 3600,
+      workedSec: split.workedSec,
+      overtimeSec: split.overtimeSec,
+      meetingSec: split.meetingSec
     };
   });
   return map;
@@ -2081,7 +2094,7 @@ function renderHistory() {
 
   const maxHours = Math.max(8.0, ...windowDates.map(key => {
     const rec = totals[key];
-    return rec ? rec.worked + rec.overtime : 0;
+    return rec ? rec.worked + rec.overtime + (rec.meeting || 0) : 0;
   }));
 
   windowDates.slice().reverse().forEach(key => {
@@ -2089,7 +2102,8 @@ function renderHistory() {
     const known = Boolean(rec);
     const workedH = rec ? rec.worked : 0;
     const otH = rec ? rec.overtime : 0;
-    const totalH = workedH + otH;
+    const meetingH = rec ? (rec.meeting || 0) : 0;
+    const totalH = workedH + otH + meetingH;
     const isSelected = (key === ACTIVE_DATE);
     const isEmpty = totalH <= 0;
 
@@ -2106,17 +2120,27 @@ function renderHistory() {
     track.className = 'bar-track';
 
     const workedPct = Math.min(100, Math.round((workedH / maxHours) * 100));
-    const otPct = Math.min(100 - workedPct, Math.round((otH / maxHours) * 100));
+    const meetingPct = Math.min(100 - workedPct, Math.round((meetingH / maxHours) * 100));
+    const otPct = Math.min(100 - workedPct - meetingPct, Math.round((otH / maxHours) * 100));
 
-    const barWorked = document.createElement('div');
-    barWorked.className = 'bar-fill';
-    barWorked.style.height = (isEmpty ? 6 : Math.max(7, workedPct)) + '%';
-    track.appendChild(barWorked);
+    if (isEmpty || workedH > 0) {
+      const barWorked = document.createElement('div');
+      barWorked.className = 'bar-fill';
+      barWorked.style.height = (isEmpty ? 6 : Math.max(7, workedPct)) + '%';
+      track.appendChild(barWorked);
+    }
 
-    if (otPct > 0) {
+    if (meetingH > 0) {
+      const barMeeting = document.createElement('div');
+      barMeeting.className = 'bar-meeting';
+      barMeeting.style.height = Math.max(workedH <= 0 ? 7 : 3, meetingPct) + '%';
+      track.appendChild(barMeeting);
+    }
+
+    if (otH > 0) {
       const barOt = document.createElement('div');
       barOt.className = 'bar-ot';
-      barOt.style.height = otPct + '%';
+      barOt.style.height = Math.max(workedH <= 0 && meetingH <= 0 ? 7 : 3, otPct) + '%';
       track.appendChild(barOt);
     }
 
@@ -2138,9 +2162,11 @@ function renderHistory() {
       if (ev.key === 'Enter' || ev.key === ' ') { ev.preventDefault(); open(); }
     });
     col.addEventListener('mouseenter', e => {
+      const fmtTip = (hrs, sec) => esc(fmtDur(sec !== undefined ? hmString(sec) : hoursToHM(hrs)));
       const detail = known
-        ? esc(t('tip.worked')) + ': ' + esc(fmtDur(hoursToHM(workedH))) + '<br>' +
-          esc(t('tip.overtime')) + ': ' + esc(fmtDur(hoursToHM(otH))) + '<br>' +
+        ? esc(t('tip.worked')) + ': ' + fmtTip(workedH, rec && rec.workedSec) + '<br>' +
+          esc(t('tip.overtime')) + ': ' + fmtTip(otH, rec && rec.overtimeSec) + '<br>' +
+          esc(t('tip.meeting')) + ': ' + fmtTip(meetingH, rec && rec.meetingSec) + '<br>' +
           '<span style="color:var(--accent);font-size:11px">👉 ' +
           esc(t('tip.clickDay', { date: '' })).replace(/\s+$/, '') + '</span>'
         : '<span style="color:var(--text-faint)">' + esc(t('trend.unknown')) + '</span>';
@@ -2931,26 +2957,33 @@ function durToSec(text) {
    including a meeting still in progress), so the two cards can never disagree.
    The Server's day total is only the fallback for a day that carries no
    blocks at all. */
-function meetingSecondsForWorked() {
-  const fromSegments = segmentMeetingSeconds();
-  if (fromSegments > 0) return fromSegments;
-  return durToSec(CURRENT_DATA.meeting_formatted)
-    || Math.round((Number(CURRENT_DATA.meeting_hours) || 0) * 3600);
+function meetingSecondsForWorked(day) {
+  if (!day) {
+    const fromSegments = segmentMeetingSeconds();
+    if (fromSegments > 0) return fromSegments;
+  } else {
+    const fromDaySegments = segmentMeetingSeconds(day);
+    if (fromDaySegments > 0) return fromDaySegments;
+  }
+  const src = day || CURRENT_DATA;
+  return durToSec(src.meeting_formatted)
+    || Math.round((Number(src.meeting_hours) || 0) * 3600);
 }
 
-function workedNetOfMeetings() {
-  const workedSec = durToSec(CURRENT_DATA.worked_formatted)
-    || Math.round((Number(CURRENT_DATA.worked_hours) || 0) * 3600);
-  const approvedOtSec = durToSec(CURRENT_DATA.overtime_formatted)
-    || Math.round((Number(CURRENT_DATA.overtime_hours) || 0) * 3600);
+function workedNetOfMeetings(day) {
+  const src = day || CURRENT_DATA;
+  const workedSec = durToSec(src.worked_formatted)
+    || Math.round((Number(src.worked_hours) || 0) * 3600);
+  const approvedOtSec = durToSec(src.overtime_formatted)
+    || Math.round((Number(src.overtime_hours) || 0) * 3600);
   // The Server's worked total holds activity + meetings + any overtime that is
   // not approved yet; approved overtime sits on its own card. Add the approved
   // figure back so this is the day's gross active time, then take meetings and
   // overtime off once — each on its own card, never inside Worked.
   const grossSec = workedSec + approvedOtSec;
-  const meetingSec = meetingSecondsForWorked();
-  const outsideSec = durToSec(CURRENT_DATA.unclassified_meeting_formatted)
-    || Math.round((Number(CURRENT_DATA.unclassified_meeting_hours) || 0) * 3600);
+  const meetingSec = meetingSecondsForWorked(src);
+  const outsideSec = durToSec(src.unclassified_meeting_formatted)
+    || Math.round((Number(src.unclassified_meeting_hours) || 0) * 3600);
   const meetingExcluded = Math.max(0, Math.min(meetingSec - outsideSec, grossSec));
   return { workedSec: workedSec, grossSec: grossSec, meetingExcluded: meetingExcluded };
 }
@@ -2964,9 +2997,10 @@ function workedNetOfMeetings() {
    day off. ``official_overtime_sec`` is what the Official tab's own sessions
    say (active minutes of the overtime-typed sessions), so the Summary can move
    exactly that time and leave the approved figure alone. */
-function segmentOvertimeSeconds() {
+function segmentOvertimeSeconds(day) {
+  const src = day || CURRENT_DATA;
   let ot = 0;
-  (CURRENT_DATA.status_blocks || []).forEach(b => {
+  (src.status_blocks || []).forEach(b => {
     const sec = Number(b && b.duration_sec)
       || (Number(b && b.end_ts) - Number(b && b.start_ts))
       || 0;
@@ -2975,15 +3009,34 @@ function segmentOvertimeSeconds() {
   return ot;
 }
 
-function overtimeSplit() {
-  const approvedSec = durToSec(CURRENT_DATA.overtime_formatted)
-    || Math.round((Number(CURRENT_DATA.overtime_hours) || 0) * 3600);
-  const hasOfficial = CURRENT_DATA.official_overtime_sec !== undefined && CURRENT_DATA.official_overtime_sec !== null;
+function overtimeSplit(day) {
+  const src = day || CURRENT_DATA;
+  const approvedSec = durToSec(src.overtime_formatted)
+    || Math.round((Number(src.overtime_hours) || 0) * 3600);
+  const hasOfficial = src.official_overtime_sec !== undefined && src.official_overtime_sec !== null;
   const trackedSec = hasOfficial
-    ? Math.max(0, Number(CURRENT_DATA.official_overtime_sec) || 0)
-    : segmentOvertimeSeconds();
+    ? Math.max(0, Number(src.official_overtime_sec) || 0)
+    : segmentOvertimeSeconds(src);
   const totalSec = Math.max(approvedSec, trackedSec);
   return { approvedSec: approvedSec, totalSec: totalSec, pendingSec: Math.max(0, totalSec - approvedSec) };
+}
+
+function dayNetSplit(day) {
+  const src = day || CURRENT_DATA;
+  const net = workedNetOfMeetings(src);
+  const ot = overtimeSplit(src);
+  // Meetings and overtime each stand on their own: both come off the
+  // gross active time, so Worked Time never contains either of them.
+  const otTotal = Math.max(ot.approvedSec, Math.min(ot.totalSec, net.grossSec));
+  const movedSec = Math.max(0, otTotal - ot.approvedSec);
+  const workedOut = Math.max(0, net.grossSec - net.meetingExcluded - otTotal);
+  const meetingOut = meetingSecondsForWorked(src);
+  return {
+    workedSec: workedOut,
+    overtimeSec: ot.approvedSec + movedSec,
+    meetingSec: meetingOut,
+    movedSec: movedSec
+  };
 }
 
 function updateWorkedKpi() {
@@ -2991,19 +3044,13 @@ function updateWorkedKpi() {
   const chip = document.getElementById('date-display-hours');
   const otVal = document.getElementById('kpi-val-ot');
   const otSub = document.getElementById('kpi-sub-ot');
-  const net = workedNetOfMeetings();
-  const ot = overtimeSplit();
-  // Meetings and overtime each stand on their own card: both come off the
-  // gross active time, so Worked Time never contains either of them.
-  const otTotal = Math.max(ot.approvedSec, Math.min(ot.totalSec, net.grossSec));
-  const movedSec = Math.max(0, otTotal - ot.approvedSec);
-  const workedOut = Math.max(0, net.grossSec - net.meetingExcluded - otTotal);
+  const split = dayNetSplit(CURRENT_DATA);
 
-  if (val) val.textContent = fmtDur(hmString(workedOut));
-  if (chip) chip.textContent = fmtDur(hmString(workedOut));
-  if (otVal) otVal.textContent = fmtDur(hmString(ot.approvedSec + movedSec));
+  if (val) val.textContent = fmtDur(hmString(split.workedSec));
+  if (chip) chip.textContent = fmtDur(hmString(split.workedSec));
+  if (otVal) otVal.textContent = fmtDur(hmString(split.overtimeSec));
   if (otSub) {
-    otSub.textContent = movedSec > 0 ? t('kpi.overtime.sub.pending') : t('kpi.overtime.sub');
+    otSub.textContent = split.movedSec > 0 ? t('kpi.overtime.sub.pending') : t('kpi.overtime.sub');
   }
 }
 
@@ -3021,9 +3068,10 @@ function updateWorkedKpi() {
    Break / Idle used to live beside it and is gone: this build records and
    uploads active work only, so there is no break or idle figure to print.
    --------------------------------------------------------------------- */
-function segmentMeetingSeconds() {
+function segmentMeetingSeconds(day) {
+  const src = day || CURRENT_DATA;
   let meeting = 0;
-  (CURRENT_DATA.status_blocks || []).forEach(b => {
+  (src.status_blocks || []).forEach(b => {
     const sec = Number(b && b.duration_sec)
       || (Number(b && b.end_ts) - Number(b && b.start_ts))
       || 0;
@@ -4098,6 +4146,7 @@ async function fetchOfficialDashboardData(showLoading) {
     // The KPI cards read the same segments the timeline draws, so they have to
     // be refreshed the moment a richer set of segments arrives.
     applySegmentKpis();
+    renderHistory();
     renderPendingApprovals();
 
     if (state) state.style.display = 'none';
