@@ -256,5 +256,155 @@ class TestOnlineUpdateSource(unittest.TestCase):
             self.assertIn("_nocache=", fallback_req.full_url)
 
 
+class TestAutoRelaunchAndSilentUpdate(unittest.TestCase):
+    def test_launch_installer_auto_relaunch_cleans_only_temp_installer(self) -> None:
+        with tempfile.TemporaryDirectory() as share_dir:
+            share_installer = Path(share_dir) / "TimeTracker_Setup.exe"
+            share_installer.write_bytes(b"installer-bytes")
+            digest = sha256_file(share_installer)
+            proc = mock.Mock(pid=4321)
+
+            with (
+                mock.patch.object(updater.subprocess, "Popen", return_value=proc),
+                mock.patch.object(updater, "_launch_post_update_prompt", return_value=True) as prompt,
+            ):
+                # share_dir is inside tempfile.gettempdir(), so mock gettempdir to a different dir
+                with mock.patch.object(updater.tempfile, "gettempdir", return_value=str(Path(share_dir) / "other_temp")):
+                    self.assertTrue(
+                        launch_installer(
+                            share_installer,
+                            sha256=digest,
+                            auto_relaunch=True,
+                            cleanup_temp_installer=True,
+                            language="ar",
+                        )
+                    )
+            prompt.assert_called_once_with(
+                4321,
+                Path(updater.sys.executable).resolve(),
+                "ar",
+                auto_relaunch=True,
+                cleanup_installer_path=None,
+            )
+
+    def test_launch_installer_auto_relaunch_passes_temp_cleanup_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            temp_installer = Path(tmp_dir) / "TimeTracker_Setup_1_9_0.exe"
+            temp_installer.write_bytes(b"installer-bytes")
+            digest = sha256_file(temp_installer)
+            proc = mock.Mock(pid=5678)
+
+            with (
+                mock.patch.object(updater.subprocess, "Popen", return_value=proc),
+                mock.patch.object(updater, "_launch_post_update_prompt", return_value=True) as prompt,
+                mock.patch.object(updater.tempfile, "gettempdir", return_value=tmp_dir),
+            ):
+                self.assertTrue(
+                    launch_installer(
+                        temp_installer,
+                        sha256=digest,
+                        auto_relaunch=True,
+                        cleanup_temp_installer=True,
+                        language="en",
+                    )
+                )
+            prompt.assert_called_once_with(
+                5678,
+                Path(updater.sys.executable).resolve(),
+                "en",
+                auto_relaunch=True,
+                cleanup_installer_path=temp_installer.resolve(),
+            )
+
+    def test_post_update_prompt_passes_auto_relaunch_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "post_update_prompt.ps1").write_text("Write-Output 'ok'", encoding="utf-8")
+            cleanup_path = root / "TimeTracker_Setup.exe"
+
+            with (
+                mock.patch.object(updater, "get_app_root", return_value=root),
+                mock.patch.object(updater.subprocess, "Popen") as popen,
+            ):
+                ok = updater._launch_post_update_prompt(
+                    999,
+                    root / "TimeTracker.exe",
+                    "ar",
+                    auto_relaunch=True,
+                    cleanup_installer_path=cleanup_path,
+                )
+            self.assertTrue(ok)
+            cmd = popen.call_args[0][0]
+            self.assertIn("-AutoRelaunch", cmd)
+            self.assertIn("-CleanupInstallerPath", cmd)
+            self.assertIn(str(cleanup_path), cmd)
+
+    def test_tray_auto_update_runs_silently_even_in_autostart(self) -> None:
+        from time_tracker.core.config import Config
+        from time_tracker.ui import tray as tray_mod
+
+        fake_tray = mock.MagicMock()
+        fake_tray.config = Config(auto_update_enabled=True, language="ar")
+        fake_tray.launch_mode = "autostart"
+        fake_tray._quit_in_progress = False
+        fake_tray._update_in_progress = False
+        fake_tray._update_in_progress_lock = __import__("threading").Lock()
+
+        info = updater.UpdateInfo(
+            version="9.9.9",
+            download_url="https://example.com/TimeTracker_Setup.exe",
+            sha256="a" * 64,
+        )
+
+        with (
+            mock.patch.object(tray_mod, "download_installer", return_value=True) as dl_mock,
+            mock.patch.object(tray_mod, "launch_installer", return_value=True) as launch_mock,
+            mock.patch.object(tray_mod, "show_update_dialog_async") as dialog_mock,
+        ):
+            # Run worker synchronously by patching Thread
+            class SyncThread:
+                def __init__(self, target=None, **_kwargs):
+                    self._target = target
+
+                def start(self):
+                    self._target()
+
+            with mock.patch.object(tray_mod.threading, "Thread", SyncThread):
+                tray_mod.TrayApp._on_update_available(fake_tray, info, is_manual=False)
+                # _start_silent_auto_update was called on fake_tray? No, call real method:
+                fake_tray._start_silent_auto_update.assert_called_once_with(info)
+                tray_mod.TrayApp._start_silent_auto_update(fake_tray, info)
+
+        dl_mock.assert_called_once()
+        launch_mock.assert_called_once()
+        self.assertTrue(launch_mock.call_args.kwargs.get("auto_relaunch"))
+        self.assertFalse(launch_mock.call_args.kwargs.get("prompt_after_install"))
+        self.assertTrue(launch_mock.call_args.kwargs.get("cleanup_temp_installer"))
+        fake_tray._quit_for_update.assert_called_once()
+        dialog_mock.assert_not_called()
+
+    def test_tray_manual_update_preserves_dialog_flow(self) -> None:
+        from time_tracker.core.config import Config
+        from time_tracker.ui import tray as tray_mod
+
+        fake_tray = mock.MagicMock()
+        fake_tray.config = Config(auto_update_enabled=True, language="en")
+        fake_tray.launch_mode = "manual"
+
+        info = updater.UpdateInfo(
+            version="9.9.9",
+            download_url="https://example.com/TimeTracker_Setup.exe",
+            sha256="a" * 64,
+        )
+
+        with mock.patch.object(tray_mod, "show_update_dialog_async") as dialog_mock:
+            tray_mod.TrayApp._on_update_available(fake_tray, info, is_manual=True)
+
+        dialog_mock.assert_called_once()
+        fake_tray._start_silent_auto_update.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

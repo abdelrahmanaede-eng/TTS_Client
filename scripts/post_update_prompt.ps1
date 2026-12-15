@@ -1,14 +1,45 @@
-param(
+﻿param(
     [Parameter(Mandatory = $true)]
     [int]$InstallerProcessId,
     [Parameter(Mandatory = $true)]
     [string]$ApplicationPath,
     [ValidateSet("en", "ar")]
-    [string]$Language = "en"
+    [string]$Language = "en",
+    [switch]$AutoRelaunch,
+    [string]$CleanupInstallerPath = ""
 )
 
 while (Get-Process -Id $InstallerProcessId -ErrorAction SilentlyContinue) {
     Start-Sleep -Milliseconds 500
+}
+
+# Wait for any lingering TimeTracker.exe in this Windows logon session to finish
+# exiting so the single-instance mutex (Local\TimeTrackerSingleton) is released.
+$currentSessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
+$appExeName = [System.IO.Path]::GetFileNameWithoutExtension($ApplicationPath)
+if ($appExeName) {
+    $waitDeadline = (Get-Date).AddSeconds(15)
+    while ((Get-Date) -lt $waitDeadline) {
+        $lingering = Get-Process -Name $appExeName -ErrorAction SilentlyContinue |
+            Where-Object { $_.SessionId -eq $currentSessionId }
+        if (-not $lingering) { break }
+        Start-Sleep -Milliseconds 300
+    }
+}
+
+if ($CleanupInstallerPath -and (Test-Path -LiteralPath $CleanupInstallerPath)) {
+    Remove-Item -LiteralPath $CleanupInstallerPath -Force -ErrorAction SilentlyContinue
+}
+
+if ($AutoRelaunch) {
+    try {
+        Start-Process -FilePath $ApplicationPath -ErrorAction Stop
+    } catch {
+        # Best-effort relaunch; nothing to show in silent background mode.
+    } finally {
+        Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue
+    }
+    exit 0
 }
 
 Add-Type -AssemblyName System.Windows.Forms

@@ -277,8 +277,15 @@ def verify_manifest_signature(manifest: dict, expected_publisher: str = "") -> b
     return True
 
 
-def _launch_post_update_prompt(installer_pid: int, application_path: Path, language: str) -> bool:
-    """Show an out-of-process prompt after the silent installer exits."""
+def _launch_post_update_prompt(
+    installer_pid: int,
+    application_path: Path,
+    language: str,
+    *,
+    auto_relaunch: bool = False,
+    cleanup_installer_path: Path | None = None,
+) -> bool:
+    """Show an out-of-process prompt (or auto-relaunch) after the silent installer exits."""
     bundle_root = get_app_root()
     prompt_source = bundle_root / "scripts" / "post_update_prompt.ps1"
     if not prompt_source.is_file():
@@ -291,28 +298,38 @@ def _launch_post_update_prompt(installer_pid: int, application_path: Path, langu
             prompt_file.write(b"\xef\xbb\xbf" + prompt_source.read_bytes())
             prompt_path = Path(prompt_file.name)
 
+        cmd = [
+            "powershell.exe",
+            "-NoProfile",
+            "-STA",
+            "-WindowStyle",
+            "Hidden",
+            "-ExecutionPolicy",
+            "RemoteSigned",
+            "-File",
+            str(prompt_path),
+            "-InstallerProcessId",
+            str(installer_pid),
+            "-ApplicationPath",
+            str(application_path),
+            "-Language",
+            language if language in ("en", "ar") else "en",
+        ]
+        if auto_relaunch:
+            cmd.append("-AutoRelaunch")
+        if cleanup_installer_path is not None:
+            cmd.extend(["-CleanupInstallerPath", str(cleanup_installer_path)])
+
         subprocess.Popen(
-            [
-                "powershell.exe",
-                "-NoProfile",
-                "-STA",
-                "-WindowStyle",
-                "Hidden",
-                "-ExecutionPolicy",
-                "RemoteSigned",
-                "-File",
-                str(prompt_path),
-                "-InstallerProcessId",
-                str(installer_pid),
-                "-ApplicationPath",
-                str(application_path),
-                "-Language",
-                language if language in ("en", "ar") else "en",
-            ],
+            cmd,
             close_fds=True,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        logger.info("Started post-update prompt for installer process %s", installer_pid)
+        logger.info(
+            "Started post-update %s for installer process %s",
+            "auto-relaunch" if auto_relaunch else "prompt",
+            installer_pid,
+        )
         return True
     except OSError as exc:
         logger.error("Could not start post-update prompt: %s", exc)
@@ -713,6 +730,8 @@ def launch_installer(
     required_publisher: str = "",
     prompt_after_install: bool = False,
     language: str = "en",
+    auto_relaunch: bool = False,
+    cleanup_temp_installer: bool = False,
 ) -> bool:
     """Re-verify checksum (and optionally Authenticode) then launch silently."""
     if isinstance(target, UpdateInfo):
@@ -735,13 +754,31 @@ def launch_installer(
         logger.error("Installer publisher verification failed; aborting update.")
         return False
 
+    cleanup_path: Path | None = None
+    if cleanup_temp_installer:
+        try:
+            temp_root = Path(tempfile.gettempdir()).resolve()
+            resolved_installer = installer_path.resolve()
+            if resolved_installer.is_relative_to(temp_root):
+                cleanup_path = resolved_installer
+        except OSError:
+            cleanup_path = None
+
     try:
         installer_process = subprocess.Popen(
             [str(installer_path), *SILENT_INSTALL_ARGS],
             close_fds=True,
         )
         logger.info("Launched silent installer: %s", installer_path)
-        if prompt_after_install:
+        if auto_relaunch:
+            _launch_post_update_prompt(
+                installer_process.pid,
+                Path(sys.executable).resolve(),
+                language,
+                auto_relaunch=True,
+                cleanup_installer_path=cleanup_path,
+            )
+        elif prompt_after_install:
             _launch_post_update_prompt(
                 installer_process.pid,
                 Path(sys.executable).resolve(),

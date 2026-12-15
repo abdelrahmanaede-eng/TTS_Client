@@ -7,8 +7,10 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
+import uuid
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -90,7 +92,13 @@ from time_tracker.system.logging_setup import (
 from time_tracker.core.tracker import ActivityTracker
 from time_tracker.ui.banner import SNOOZE_MINUTES, MissingClockinBanner
 from time_tracker.ui.theme import set_active_theme
-from time_tracker.system.updater import UpdateInfo, check_for_update, launch_installer
+from time_tracker.system.updater import (
+    UpdateInfo,
+    check_for_update,
+    download_installer,
+    launch_installer,
+    safe_version_slug,
+)
 from time_tracker.reporting.visualizer import clear_dashboard_cache, open_dashboard
 from time_tracker.paths import get_app_root
 from time_tracker.system.tts_auth import (
@@ -162,7 +170,7 @@ QUIT_CLOCKOUT_REASON = "Auto clock-out: TTS Desktop closed"
 #: ends a running meeting when a tracker device clocks out its ``attendanceId``
 #: (``clockOutSource: meeting``), which is a different row from the remote
 #: session on the project. Naming the project's id instead leaves the meeting
-#: open on the phone -- so Quit asks the Server which meeting is running first.
+#: open on the phone — so Quit asks the Server which meeting is running first.
 QUIT_CLOCKOUT_MEETING_REASON = "Auto clock-out: TTS Desktop closed during a meeting"
 #: How long Quit may wait for that clock-out before exiting anyway. A quit is
 #: the employee's decision; it may never hang on the network.
@@ -463,6 +471,10 @@ class TrayApp:
         self._today_total_sync_in_progress = False
         self._today_total_sync_last_monotonic = 0.0
         self._today_total_sync_day: date | None = None
+        self._auto_update_stop_event = threading.Event()
+        self._auto_update_thread: threading.Thread | None = None
+        self._update_in_progress_lock = threading.Lock()
+        self._update_in_progress = False
         self._remote_collector = RemoteSegmentCollector(
             db, grace_seconds=int(getattr(config, "grace_period_seconds", 180) or 180)
         )
@@ -4724,6 +4736,125 @@ class TrayApp:
             if self._icon:
                 self._icon.notify(f"Could not open dashboard: {exc}", "BUSSMA_TTS")
 
+    def _resolve_update_source(self) -> str:
+        source = (getattr(self.config, "update_source_path", "") or "").strip()
+        if not source:
+            from time_tracker.core.config import DEFAULT_CONFIG
+            source = DEFAULT_CONFIG.get("update_source_path", "")
+        return str(source or "").strip()
+
+    def _start_auto_update_watch(self) -> None:
+        if not getattr(self.config, "auto_update_enabled", True):
+            return
+        if self._auto_update_thread is not None and self._auto_update_thread.is_alive():
+            return
+        self._auto_update_stop_event.clear()
+        self._auto_update_thread = threading.Thread(
+            target=self._auto_update_loop,
+            name="AutoUpdateWatch",
+            daemon=True,
+        )
+        self._auto_update_thread.start()
+
+    def _auto_update_loop(self) -> None:
+        # Wait briefly so startup authentication and initial UI settle first.
+        if self._auto_update_stop_event.wait(30.0):
+            return
+        while not self._auto_update_stop_event.is_set():
+            try:
+                self._run_background_update_check()
+            except Exception as exc:
+                logger.warning("Background auto-update check error: %s", exc)
+            if self._auto_update_stop_event.wait(1800.0):
+                return
+
+    def _run_background_update_check(self) -> None:
+        if not getattr(self.config, "auto_update_enabled", True):
+            return
+        with self._update_in_progress_lock:
+            if self._update_in_progress or self._quit_in_progress:
+                return
+        source = self._resolve_update_source()
+        if not source:
+            return
+        info = check_for_update(
+            source,
+            APP_VERSION,
+            required_publisher=getattr(self.config, "required_update_publisher", ""),
+        )
+        if info:
+            self._on_update_available(info, is_manual=False)
+
+    def _start_silent_auto_update(self, info: UpdateInfo) -> None:
+        """Download, verify, silently install, and relaunch in the background."""
+        with self._update_in_progress_lock:
+            if self._update_in_progress or self._quit_in_progress:
+                return
+            self._update_in_progress = True
+
+        def _worker() -> None:
+            launched = False
+            try:
+                lang = self.config.language
+                installer_path: Path | None = None
+                is_temp_download = False
+
+                if info.download_url:
+                    dest_path = (
+                        Path(tempfile.gettempdir())
+                        / f"TimeTracker_Setup_{safe_version_slug(info.version)}_{uuid.uuid4().hex[:8]}.exe"
+                    )
+                    logger.info("Auto-updating to v%s: downloading installer...", info.version)
+                    ok = download_installer(
+                        download_url=info.download_url,
+                        dest_path=dest_path,
+                        expected_sha256=info.sha256,
+                    )
+                    if not ok:
+                        logger.warning("Silent auto-update download failed for v%s.", info.version)
+                        return
+                    installer_path = dest_path
+                    is_temp_download = True
+                elif info.installer_path:
+                    installer_path = info.installer_path
+
+                if installer_path is None:
+                    return
+
+                launched = launch_installer(
+                    installer_path,
+                    info.sha256,
+                    required_publisher=getattr(self.config, "required_update_publisher", ""),
+                    prompt_after_install=False,
+                    language=lang,
+                    auto_relaunch=True,
+                    cleanup_temp_installer=is_temp_download,
+                )
+                if not launched:
+                    logger.warning("Silent auto-update failed to launch installer for v%s.", info.version)
+                    if is_temp_download:
+                        installer_path.unlink(missing_ok=True)
+                    return
+
+                logger.info("Silent auto-update launched installer for v%s; exiting for relaunch.", info.version)
+                self._quit_for_update()
+            except Exception as exc:
+                logger.error("Silent auto-update failed for v%s: %s", info.version, exc)
+            finally:
+                if not launched:
+                    with self._update_in_progress_lock:
+                        self._update_in_progress = False
+
+        threading.Thread(target=_worker, name="SilentAutoUpdate", daemon=True).start()
+
+    def _quit_for_update(self) -> None:
+        """Exit cleanly for an in-place update without clocking out on the server."""
+        with self._server_state_lock:
+            if self._quit_in_progress:
+                return
+            self._quit_in_progress = True
+        self._finish_quit()
+
     def _check_update_manual(self) -> None:
         """Triggered when the user clicks 'Check for Updates' in tray menu."""
         lang = self.config.language
@@ -4734,10 +4865,7 @@ class TrayApp:
                 logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
         def _worker() -> None:
-            source = (getattr(self.config, "update_source_path", "") or "").strip()
-            if not source:
-                from time_tracker.core.config import DEFAULT_CONFIG
-                source = DEFAULT_CONFIG.get("update_source_path", "")
+            source = self._resolve_update_source()
 
             error_reason: list[str | None] = [None]
 
@@ -4776,12 +4904,15 @@ class TrayApp:
         threading.Thread(target=_worker, daemon=True).start()
 
     def _on_update_available(self, info: UpdateInfo, is_manual: bool = False) -> None:
-        """Offer to run or download the newer installer."""
-        if self.launch_mode == "autostart" and not is_manual:
-            # A hidden watcher must not open a dialog just because Windows
-            # started it; the offer stays available from the tray menu.
-            logger.info("Autostart launch: deferring the update offer for version %s.", info.version)
-            return
+        """Install silently in the background, or prompt when triggered manually."""
+        if not is_manual:
+            if not getattr(self.config, "auto_update_enabled", True):
+                if self.launch_mode == "autostart":
+                    logger.info("Autostart launch: deferring the update offer for version %s.", info.version)
+                    return
+            else:
+                self._start_silent_auto_update(info)
+                return
         lang = self.config.language
         today_str = datetime.now().date().isoformat()
 
@@ -4981,6 +5112,24 @@ class TrayApp:
         self._clock_out_before_quit()
         self._finish_quit()
 
+    def _stop_tracker_for_quit(self) -> None:
+        """Stop the tracker loop and close its open sessions before any network call.
+
+        The quit path used to clock out on the network first. During an in-app
+        update the installer terminated the process while that call was in
+        flight, so ``tracker.stop()`` never ran: the meeting session stayed
+        open in SQLite and the next start closed it as an orphan at its last
+        heartbeat, splitting one call in two. Closing locally first makes the
+        quit safe even when the process is killed mid-exit.
+        """
+        if self._tracker_stopped:
+            return
+        self._tracker_stopped = True
+        try:
+            self.tracker.stop()
+        except Exception as exc:
+            logger.warning("Quit: could not stop the tracker cleanly: %s", exc)
+
     def _clock_out_live_meeting_before_quit(self) -> None:
         """End a meeting the phone left open before the ordinary clock-out.
 
@@ -5060,24 +5209,6 @@ class TrayApp:
                 self._remote_uploader.upload_pending(force=True)
         except Exception as exc:
             logger.warning("Quit: could not upload segments after the meeting clock-out: %s", exc)
-
-    def _stop_tracker_for_quit(self) -> None:
-        """Stop the tracker loop and close its open sessions before any network call.
-
-        The quit path used to clock out on the network first. During an in-app
-        update the installer terminated the process while that call was in
-        flight, so ``tracker.stop()`` never ran: the meeting session stayed
-        open in SQLite and the next start closed it as an orphan at its last
-        heartbeat, splitting one call in two. Closing locally first makes the
-        quit safe even when the process is killed mid-exit.
-        """
-        if self._tracker_stopped:
-            return
-        self._tracker_stopped = True
-        try:
-            self.tracker.stop()
-        except Exception as exc:
-            logger.warning("Quit: could not stop the tracker cleanly: %s", exc)
 
     def _clock_out_before_quit(self) -> None:
         """Close the open attendance, then let the process go.
@@ -5201,6 +5332,7 @@ class TrayApp:
     def _finish_quit(self) -> None:
         self._server_poll_stop_event.set()
         self._away_watch_stop_event.set()
+        self._auto_update_stop_event.set()
         self._stop_tracker_for_quit()
         # Release the cached SQLite handle (PERF-02) so the WAL is checkpointed
         # and the file is not left open while the process exits.
@@ -5273,6 +5405,7 @@ class TrayApp:
         self._start_remote_sync()
         self._start_today_total_sync()
         self._start_away_watch()
+        self._start_auto_update_watch()
         if self.api_client is not None:
             self._start_server_request(load_hello=True)
         try:
@@ -5283,5 +5416,6 @@ class TrayApp:
             self._eligibility_watch_stop_event.set()
             self._today_total_sync_stop_event.set()
             self._away_watch_stop_event.set()
+            self._auto_update_stop_event.set()
             if self.signalr_client is not None:
                 self.signalr_client.stop()

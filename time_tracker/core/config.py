@@ -77,6 +77,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     #: employee sooner (never later, see ``tracker.presence_check_minutes``).
     "presence_check_override_min": 0,
     "update_source_path": DEFAULT_UPDATE_SOURCE,
+    "auto_update_enabled": True,
     # SEC-02: when set, the updater requires a valid Authenticode signature
     # whose subject contains this publisher string. Empty = hash-only trust
     # (kept for the opt-in signing builds).
@@ -199,6 +200,7 @@ class Config:
     #: Server credits at most ``presenceCheckMinutes`` per confirmation.
     presence_check_override_min: int = 0
     update_source_path: str = DEFAULT_UPDATE_SOURCE
+    auto_update_enabled: bool = True
     required_update_publisher: str = ""
     backup_keep_count: int = 8
     enable_dashboard_server: bool = True
@@ -361,6 +363,7 @@ def load_config(path: Path | None = None) -> Config:
             merged, "presence_check_override_min", 0, minimum=0, maximum=60
         ),
         update_source_path=str(merged.get("update_source_path") or DEFAULT_UPDATE_SOURCE).strip(),
+        auto_update_enabled=_coerce_bool(merged, "auto_update_enabled", True),
         required_update_publisher=str(merged.get("required_update_publisher") or "").strip(),
         backup_keep_count=_coerce_int(merged, "backup_keep_count", 8, minimum=1, maximum=52),
         enable_dashboard_server=_coerce_bool(merged, "enable_dashboard_server", True),
