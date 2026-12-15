@@ -138,6 +138,29 @@ class TrackerWorkSession:
 
 
 @dataclass(frozen=True)
+class TrackerLiveMeeting:
+    """The employee's running meeting from ``GET api/Attendance/live-meeting``.
+
+    The hub reports a TTS-tracked meeting as the current session, but it does
+    not say it is a meeting: the desktop cannot tell it from a remote session
+    on the project. A running meeting has its own ``attendanceId`` on the
+    Server, and a tracker-device clock-out naming that id ends the meeting
+    (``clockOutSource: meeting``) instead of the project's remote session.
+    Only the fields needed for that decision are parsed; everything else is
+    ignored so an additive Server field cannot break the client.
+    """
+
+    attendance_id: int
+    project_id: int | None = None
+    project_name: str | None = None
+    tracking_method: str | None = None
+    remote_attendance_id: int | None = None
+    meeting_name: str | None = None
+    start_utc: str | None = None
+    running: bool = True
+
+
+@dataclass(frozen=True)
 class TrackerServerSettings:
     tracking_enabled: bool
     app_tracking: bool
@@ -621,6 +644,18 @@ class TrackerApiClient:
     def get_current_session(self) -> TrackerWorkSession | None:
         payload = self._authorized_request("GET", "/api/Attendance/tracker/current")
         return parse_session(payload)
+
+    def get_live_meeting(self, *, timeout: int | None = None) -> TrackerLiveMeeting | None:
+        """The phone-started meeting still running, or ``None`` (HTTP 204).
+
+        Used at shutdown, where the hub's current session may still name the
+        remote session on another project even though the meeting is open: a
+        clock-out of that id would close the project, not the meeting.
+        """
+        payload = self._authorized_request(
+            "GET", "/api/Attendance/live-meeting", timeout=timeout
+        )
+        return parse_live_meeting(payload)
 
     def get_attendance_state(self) -> TrackerAttendanceState:
         payload = self._authorized_request("GET", "/api/Attendance/state")
@@ -1345,6 +1380,37 @@ def parse_session(value: Any) -> TrackerWorkSession | None:
         is_open=is_open,
         tracker_allowed=tracker_allowed,
         close_reason=_optional_string(data.get("closeReason")),
+    )
+
+
+def parse_live_meeting(value: Any) -> TrackerLiveMeeting | None:
+    """Parse one ``LiveMeetingDto``; ``None`` (204) or a bad row means no meeting.
+
+    Deliberately lenient: the endpoint is additive and a half-written or old
+    Server row must never stop the desktop from closing the session it does
+    know about.
+    """
+    if value is None:
+        return None
+    data = _require_object(value, "live meeting")
+    attendance_id = _optional_int(data.get("attendanceId"))
+    if attendance_id is None or attendance_id <= 0:
+        # A meeting under a minute has no attendance session; there is nothing
+        # for a desktop clock-out to close.
+        return None
+    running = data.get("running")
+    if running is not None and not isinstance(running, bool):
+        return None
+    check_in = _optional_utc(data.get("startUtc"), "live meeting startUtc")
+    return TrackerLiveMeeting(
+        attendance_id=attendance_id,
+        project_id=_optional_int(data.get("projectId")),
+        project_name=_optional_string(data.get("projectName")),
+        tracking_method=_optional_string(data.get("trackingMethod")),
+        remote_attendance_id=_optional_int(data.get("remoteAttendanceId")),
+        meeting_name=_optional_string(data.get("meetingName")),
+        start_utc=check_in,
+        running=True if running is None else running,
     )
 
 

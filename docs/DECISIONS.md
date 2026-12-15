@@ -4877,3 +4877,43 @@ asserts the helpers and the Sunday/calendar-month boundaries; verified with a
 Node harness (Tuesday 15 Dec 2026 → 13–19 Dec vs 6–12 Dec; month 1–31 Dec vs
 1–30 Nov; January, March and leap-year February rollovers). Full suite: 1367
 passed, 4 subtests.
+
+## 97. Quit ends the meeting opened on the phone (2026-12-15)
+
+### Report
+
+A meeting started from the phone ("Click here" → Meeting, `tracking: tts`)
+is the Server's current session, but the hub's session DTO carries no
+`isMeeting` flag. After the desktop's project-switch prompt the hub can still
+name the remote session on the project; Quit then clocked out that project's
+`attendanceId` and left the meeting open on the phone. The backend already
+supports this: a tracker-device `POST api/Attendance/clock-out` naming a
+running meeting's `attendanceId` returns `clockOutSource: meeting` and ends it
+(`AttendanceController.UnifiedClockOut` → `EndFromDesktopAsync`).
+
+### Decision
+
+- `TrackerApiClient.get_live_meeting()` reads `GET api/Attendance/live-meeting`
+  (204 → `None`), parsed leniently into `TrackerLiveMeeting`; only the
+  meeting's own `attendanceId` is needed.
+- `TrayApp._clock_out_live_meeting_before_quit()` runs once per quit, before
+  the ordinary clock-out. When the running meeting's id differs from the hub's
+  current attendance, it flushes that id's segments and calls
+  `clock_out_remote()` with the quit's reason/timeout and **no** `departure`
+  (a meeting is not an early leave). The normal remote clock-out still runs
+  afterwards. When the hub already points at the meeting, the ordinary path
+  closes that id and no second call is made.
+- A failed/204/absent meeting read, or a refused meeting clock-out, is only
+  logged: the Server's own sweep still closes an abandoned session and a quit
+  may never hang on the network.
+
+### Consequences
+
+- Closing the app ends the phone-started meeting as well as the project's
+  remote session; the phone no longer has to close the meeting by hand.
+- Existing clock-out rules are unchanged for sessions the hub already names:
+  the id from the hub still wins (INT-001), and on-site/mission/approval-only
+  sessions are still never closed by a device token.
+- Tests: `tests/test_meeting_quit_clockout.py` (10) — DTO parsing, meeting
+  then project order, no double close, no/absent/failed meeting read, refused
+  clock-out, overtime quit, single read. Full suite: 1381 passed, 4 subtests.

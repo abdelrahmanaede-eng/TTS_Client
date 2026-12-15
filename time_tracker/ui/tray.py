@@ -158,6 +158,12 @@ SERVER_AUTHORITY_MAX_AGE_SECONDS = 150
 #: Desktop close is stored as ``manual``, so ``clockOutSource`` carries the part
 #: the report needs (F3).
 QUIT_CLOCKOUT_REASON = "Auto clock-out: TTS Desktop closed"
+#: Same close, on the meeting the employee started from the phone. The Server
+#: ends a running meeting when a tracker device clocks out its ``attendanceId``
+#: (``clockOutSource: meeting``), which is a different row from the remote
+#: session on the project. Naming the project's id instead leaves the meeting
+#: open on the phone -- so Quit asks the Server which meeting is running first.
+QUIT_CLOCKOUT_MEETING_REASON = "Auto clock-out: TTS Desktop closed during a meeting"
 #: How long Quit may wait for that clock-out before exiting anyway. A quit is
 #: the employee's decision; it may never hang on the network.
 QUIT_CLOCKOUT_TIMEOUT_SECONDS = 6
@@ -559,6 +565,11 @@ class TrayApp:
         self._reauth_lock = threading.Lock()
         self._reauth_in_progress = False
         self._quit_in_progress = False
+        #: Quit reads the running meeting once from the Server, even when both
+        #: quit paths (plain and quit-during-overtime) run. The ids it closed
+        #: are kept so a stale hub snapshot cannot close the same row twice.
+        self._quit_meeting_checked = False
+        self._quit_closed_attendance_ids: set[str] = set()
         # One overtime flow at a time. A double click on the menu used to open
         # two pickers, and a double click on the dialog's Start button filed two
         # requests: neither endpoint carries an idempotency key (FR-09).
@@ -4967,6 +4978,86 @@ class TrayApp:
         self._clock_out_before_quit()
         self._finish_quit()
 
+    def _clock_out_live_meeting_before_quit(self) -> None:
+        """End a meeting the phone left open before the ordinary clock-out.
+
+        A TTS-tracked meeting is the hub's current session, but it carries no
+        ``isMeeting`` flag: after the local project-switch flow the hub can
+        still name the remote session on the project, and a clock-out of that
+        id closes the project while the meeting stays open on the phone. The
+        Server owns the running meetings, so ask it directly and clock out the
+        meeting's own ``attendanceId`` — the same call that ends a meeting
+        from the call-ended prompt, just with the quit's bounded timeout.
+
+        When the hub already points at the meeting, the ordinary quit path
+        below closes that id, so no second call is made here.
+        """
+        if self._quit_meeting_checked or self.api_client is None:
+            return
+        self._quit_meeting_checked = True
+        getter = getattr(self.api_client, "get_live_meeting", None)
+        if not callable(getter):
+            return
+        try:
+            meeting = getter(timeout=QUIT_CLOCKOUT_TIMEOUT_SECONDS)
+        except Exception as exc:
+            # A read failure must never hold the quit: the Server's own sweep
+            # still closes an abandoned meeting.
+            logger.warning("Quit: could not read the running meeting: %s", exc)
+            return
+        if meeting is None or not isinstance(getattr(meeting, "running", None), bool):
+            return
+        if not meeting.running:
+            return
+        raw_id = getattr(meeting, "attendance_id", None)
+        try:
+            meeting_id = int(raw_id)
+        except (TypeError, ValueError):
+            if raw_id is not None:
+                logger.warning("Quit: meeting id %r is not numeric; not closing it.", raw_id)
+            return
+        if meeting_id <= 0:
+            return
+        attendance_id = str(meeting_id)
+        if attendance_id in self._quit_closed_attendance_ids:
+            return
+        current_id = self._active_attendance_id()
+        if current_id is not None and str(current_id) == attendance_id:
+            return
+
+        self._quit_closed_attendance_ids.add(attendance_id)
+        try:
+            self._remote_collector.flush(int(time.time()), attendance_id)
+        except Exception as exc:
+            logger.warning("Could not flush segments before the meeting quit clock-out: %s", exc)
+        logger.info("Quit: closing meeting %s before exit.", attendance_id)
+        try:
+            result = self.api_client.clock_out_remote(
+                meeting_id,
+                reason=QUIT_CLOCKOUT_MEETING_REASON,
+                clock_out_source=DESKTOP_QUIT_CLOCKOUT_SOURCE,
+                timeout=QUIT_CLOCKOUT_TIMEOUT_SECONDS,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Quit: meeting clock-out failed (%s): %s",
+                getattr(exc, "code", type(exc).__name__),
+                getattr(exc, "message", str(exc)),
+            )
+            return
+        if not result.success:
+            logger.warning(
+                "Quit: the Server did not confirm the meeting clock-out: %s",
+                result.message or "no reason given",
+            )
+            return
+        self._record_quit_clockout(attendance_id)
+        try:
+            if self._remote_uploader is not None:
+                self._remote_uploader.upload_pending(force=True)
+        except Exception as exc:
+            logger.warning("Quit: could not upload segments after the meeting clock-out: %s", exc)
+
     def _clock_out_before_quit(self) -> None:
         """Close the open attendance, then let the process go.
 
@@ -4986,10 +5077,11 @@ class TrayApp:
         the next start explains it — "You were clocked out when TTS closed" and
         the way back to a clock-in — instead of looking like a finished day.
         """
+        self._clock_out_live_meeting_before_quit()
         if self.api_client is None:
             return
         attendance_id = self._active_attendance_id()
-        if not attendance_id:
+        if not attendance_id or attendance_id in self._quit_closed_attendance_ids:
             return
         try:
             numeric_attendance_id = int(attendance_id)
@@ -5060,6 +5152,7 @@ class TrayApp:
         """
         closed = False
         try:
+            self._clock_out_live_meeting_before_quit()
             active = self._active_overtime()
             if active is not None:
                 # Same line the plain quit writes, so the log reads the same
