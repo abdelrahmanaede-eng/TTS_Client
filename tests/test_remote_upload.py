@@ -161,7 +161,13 @@ def test_refused_is_final_and_not_retried(tmp_path: Path) -> None:
     assert db.get_due_remote_segment_outbox() == []
 
 
-def test_revoked_snapshot_discards_segment_before_upload(tmp_path: Path) -> None:
+def test_stored_tracker_allowed_false_does_not_discard_segment(tmp_path: Path) -> None:
+    """Decision 1a (audit F1): a recorded session is uploaded, never deleted.
+
+    The stored ``tracker_allowed`` snapshot is informational only. Collection
+    ignores it, so the uploader must not silently drop the evidence that was
+    just recorded; the Server remains the only authority that can refuse it.
+    """
     db = _db(tmp_path)
     segment_id = _queue_segment(db)
     db.save_remote_work_session(
@@ -175,6 +181,59 @@ def test_revoked_snapshot_discards_segment_before_upload(tmp_path: Path) -> None
     )
     api = FakeApi(segment_results=[_result(segment_id, "saved")])
 
+    assert _uploader(db, api).send_segments() == 1
+    assert len(api.segment_calls) == 1
+    assert api.segment_calls[0][1][0]["segmentId"] == segment_id
+    assert db.get_remote_segment(segment_id) is None
+
+
+def test_stored_tracker_allowed_false_does_not_discard_events(tmp_path: Path) -> None:
+    """Decision 1a (audit F1): the raw-event path follows the same policy."""
+    db = _db(tmp_path)
+    _queue_event(db, BASE)
+    db.save_remote_work_session(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        check_in_utc=_iso(BASE),
+        is_open=True,
+        tracker_allowed=False,
+        source="test",
+    )
+    api = FakeApi(event_results=[TrackerEventResult(ts=BASE, status="saved", code=None)])
+
+    assert _uploader(db, api).send_events() == 1
+    assert len(api.event_calls) == 1
+    assert api.event_calls[0][1][0]["ts"] == BASE
+    assert db.get_due_remote_event_outbox() == []
+
+
+def test_the_tracker_allowed_gate_still_works_when_policy_switch_is_on(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The single policy helper keeps the old gate available, in one place."""
+    from time_tracker.core import remote_eligibility
+
+    assert remote_eligibility.evidence_upload_allowed(False) is True
+    assert remote_eligibility.evidence_upload_allowed(None) is True
+    assert remote_eligibility.evidence_upload_allowed(True) is True
+
+    monkeypatch.setattr(remote_eligibility, "TRACKER_ALLOWED_GATES_EVIDENCE", True)
+    assert remote_eligibility.evidence_upload_allowed(False) is False
+    assert remote_eligibility.evidence_upload_allowed(None) is True
+
+    db = _db(tmp_path)
+    segment_id = _queue_segment(db)
+    db.save_remote_work_session(
+        attendance_id="900",
+        project_id="25",
+        project_name="ERP Project",
+        check_in_utc=_iso(BASE),
+        is_open=True,
+        tracker_allowed=False,
+        source="test",
+    )
+    api = FakeApi(segment_results=[_result(segment_id, "saved")])
     assert _uploader(db, api).send_segments() == 0
     assert api.segment_calls == []
     assert db.get_remote_segment(segment_id) is None

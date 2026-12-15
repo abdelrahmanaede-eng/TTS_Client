@@ -38,6 +38,7 @@ from typing import Any, Callable
 from time_tracker.core.database import Database
 from time_tracker.core.meeting_detect import meeting_provider_for
 from time_tracker.core.remote_capture import segment_wire_payload, split_segment_window
+from time_tracker.core.remote_eligibility import evidence_upload_allowed
 from time_tracker.system.tts_api import TrackerApiError
 
 logger = logging.getLogger(__name__)
@@ -270,10 +271,13 @@ class RemoteUploader:
                 if attendance_id
                 else None
             )
-            if snapshot_allowed is False:
+            # Decision 1a: the uploader follows the same policy as collection
+            # (``evidence_upload_allowed``). A session that was recorded locally
+            # is uploaded; the stored flag no longer deletes it (audit F1).
+            if not evidence_upload_allowed(snapshot_allowed):
                 self.db.discard_remote_activity(attendance_id)
                 logger.info(
-                    "Discarded revoked Remote Work Segment %s before upload.",
+                    "Discarded prohibited Remote Work Segment %s before upload.",
                     row.get("segment_id"),
                 )
                 continue
@@ -505,7 +509,8 @@ class RemoteUploader:
                 if attendance_id
                 else None
             )
-            if snapshot_allowed is False:
+            # Decision 1a: same policy as collection (audit F1).
+            if not evidence_upload_allowed(snapshot_allowed):
                 self.db.discard_remote_activity(attendance_id)
                 continue
             try:

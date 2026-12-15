@@ -177,6 +177,31 @@ class CapturePolicy:
         return "offline"
 
 
+#: Decision 1a (2026-12-12): the Server's open remote session is the only
+#: authority for evidence. ``Project.TrackerAllowed`` / the hub's
+#: ``trackerAllowed`` flag no longer gates **collection** (``tracker.py``) or
+#: **upload** (``RemoteUploader``). It stays as one named switch so a future
+#: policy change has a single place to flip instead of two components that
+#: disagree (audit F1: collection ignored the flag while the uploader deleted
+#: the evidence it had just collected).
+TRACKER_ALLOWED_GATES_EVIDENCE = False
+
+
+def evidence_upload_allowed(tracker_allowed: bool | None) -> bool:
+    """Single source of truth: may evidence of this session be uploaded?
+
+    ``tracker_allowed`` is the flag stored with the session snapshot (``None``
+    when the Server did not say). Under decision 1a the answer is always
+    ``True``: a session that was recorded locally is uploaded, and the Server
+    remains the only authority that can refuse an item (``refused`` /
+    ``tracker_disabled``). The parameter is kept so callers still pass the
+    stored value and a future gate has one place to live.
+    """
+    if not TRACKER_ALLOWED_GATES_EVIDENCE:
+        return True
+    return tracker_allowed is not False
+
+
 def evaluate_capture_policy(
     now_utc: datetime,
     *,
