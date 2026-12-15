@@ -289,6 +289,36 @@ def test_retry_success_moves_to_remote_active(
     assert app._mc_state_machine.state == MCState.REMOTE_ACTIVE
 
 
+def test_banner_prefers_the_live_hub_attendance_over_stale_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The 2026-12-14 log showed the *previous* attendance id on the banner.
+
+    ``/state`` lags one poll behind SessionChanged; when the hub has an open
+    session, its id is the live one (188, not the already-closed 187).
+    """
+    app, _notifications, ui_calls = _make_tray(tmp_path, monkeypatch)
+    snapshot = _active_shift_snapshot(session=_remote_session("188"))
+    ui_calls.clear()
+
+    app._sync_missing_clockin_state(
+        result=SimpleNamespace(shift_active=True, attendance_active=True, overtime_active=False),
+        hello_is_authoritative=True,
+        attendance_is_authoritative=True,
+        snapshot=snapshot,
+        attendance_state=SimpleNamespace(attendance_id="187", clock_out_at_utc=None),
+        remote_session_active=True,
+    )
+    for call in ui_calls:
+        if callable(call):
+            call()
+
+    assert app._mc_state_machine.state == MCState.REMOTE_ACTIVE
+    info = app._mc_state_machine.remote_active_info
+    assert info is not None
+    assert info.attendance_id == "188"
+
+
 def test_on_site_clock_in_does_not_claim_remote_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -31,6 +31,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -47,6 +48,10 @@ AWAY_WATCH_INTERVAL_SECONDS = 5
 #: Minimum gap between two clock-out attempts for the same attendance, so a
 #: Server outage does not turn into a request every five seconds.
 AUTO_CLOCKOUT_RETRY_SECONDS = 60
+
+#: Total attempts for one attendance when the Server keeps failing with a
+#: transient error. A permanent rejection (validation / 4xx) is never retried.
+AUTO_CLOCKOUT_MAX_ATTEMPTS = 3
 
 #: The reason stored on the Server's attendance record. Deliberately explicit:
 #: the employee will see it in the day's timeline and must understand it was
@@ -65,6 +70,11 @@ class AwaySnapshot:
     idle_seconds: float
     workstation_locked: bool
     now_wall: float
+    #: When the Server says this attendance started (Unix wall time). The OS
+    #: idle counter may predate the clock-in by hours — the employee punched in
+    #: from the phone while the PC was untouched — so away time is capped to
+    #: the age of the attendance. ``None`` falls back to the first observation.
+    attendance_started_wall: float | None = None
 
 
 class AwayClockOutGuard:
@@ -82,6 +92,8 @@ class AwayClockOutGuard:
         self._locked_since_wall: float | None = None
         self._last_seen_wall: float | None = None
         self._last_attendance_id: str | None = None
+        self._attendance_first_seen_wall: float | None = None
+        self._presence_floor_wall: float | None = None
         self._fired_for: str | None = None
         self._away_seconds: float = 0.0
 
@@ -116,6 +128,24 @@ class AwayClockOutGuard:
                 self._last_seen_wall = None
                 self._away_seconds = 0.0
                 self._last_attendance_id = snapshot.attendance_id
+                self._attendance_first_seen_wall = snapshot.now_wall
+                self._presence_floor_wall = None
+
+            # How long this attendance has existed at all. The OS idle counter
+            # measures from the last keyboard/mouse event on the PC, which can
+            # be long before a clock-in made from the phone; capping the away
+            # time to the attendance's age stops a brand-new session from
+            # being closed two seconds after it opened (field report
+            # 2026-12-14, attendances 188 and 190).
+            started_wall = snapshot.attendance_started_wall
+            if started_wall is None or started_wall > snapshot.now_wall:
+                started_wall = self._attendance_first_seen_wall or snapshot.now_wall
+            elapsed = max(0.0, snapshot.now_wall - started_wall)
+            if self._presence_floor_wall is not None:
+                elapsed = min(
+                    elapsed,
+                    max(0.0, snapshot.now_wall - self._presence_floor_wall),
+                )
 
             # The gap between two consecutive observations, whatever the lock
             # state: the watch runs every few seconds, so a large gap means the
@@ -145,6 +175,7 @@ class AwayClockOutGuard:
                     )
                     away = max(away, gap)
 
+            away = min(away, elapsed)
             self._away_seconds = away
 
             if away < self._grace_seconds:
@@ -164,17 +195,20 @@ class AwayClockOutGuard:
         with self._lock:
             self._fired_for = None
 
-    def note_present(self) -> None:
+    def note_present(self, now_wall: float | None = None) -> None:
         """Restart the timer because the employee is provably here.
 
         Used for an active meeting: a Teams or Zoom call produces no input for
         half an hour, but nobody left the machine. The already-reported
-        attendance is kept, so this can never cause a second clock-out.
+        attendance is kept, so this can never cause a second clock-out. The
+        presence floor also caps away time so the call's idle counter cannot
+        close the session the moment the call ends.
         """
         with self._lock:
             self._locked_since_wall = None
             self._last_seen_wall = None
             self._away_seconds = 0.0
+            self._presence_floor_wall = time.time() if now_wall is None else float(now_wall)
 
     def reset(self) -> None:
         """Forget everything (new shift, clock-out, or shutdown)."""
@@ -185,5 +219,7 @@ class AwayClockOutGuard:
         self._locked_since_wall = None
         self._last_seen_wall = None
         self._last_attendance_id = None
+        self._attendance_first_seen_wall = None
+        self._presence_floor_wall = None
         self._fired_for = None
         self._away_seconds = 0.0

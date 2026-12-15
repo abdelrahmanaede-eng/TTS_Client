@@ -29,6 +29,7 @@ from time_tracker.core.config import (
 from time_tracker.core.database import Database
 from time_tracker.core.away_clockout import (
     AUTO_CLOCKOUT_GRACE_SECONDS,
+    AUTO_CLOCKOUT_MAX_ATTEMPTS,
     AUTO_CLOCKOUT_REASON,
     AUTO_CLOCKOUT_RETRY_SECONDS,
     AWAY_WATCH_INTERVAL_SECONDS,
@@ -48,7 +49,7 @@ from time_tracker.core.overtime_policy import (
     utc_now,
     working_window,
 )
-from time_tracker.core.remote_capture import RemoteSegmentCollector
+from time_tracker.core.remote_capture import RemoteSegmentCollector, epoch_from_utc
 from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
@@ -526,6 +527,8 @@ class TrayApp:
         #: Attendances already reported as "the automatic clock-out failed",
         #: so a Server outage does not notify every retry.
         self._auto_clockout_failure_notified: set[str] = set()
+        #: Failed clock-out attempts per attendance, to bound transient retries.
+        self._auto_clockout_attempts: dict[str, int] = {}
         self._outside_shift_notified: bool = False
         #: The shift window whose end we already announced (its ``end`` in ISO
         #: form), so a 60 s poll does not repeat "your work time is over" all
@@ -2130,8 +2133,14 @@ class TrayApp:
             and getattr(session, "attendance_id", None)
         )
         state_attendance_id = str(getattr(attendance_state, "attendance_id", None) or "")
-        attendance_id = state_attendance_id or (
-            str(session.attendance_id) if hub_session_open else ""
+        # The hub session is the live truth for a remote clock-in. ``/state``
+        # lags one poll behind, and preferring its id painted the *previous*
+        # attendance on the banner (and in the logs) right after a new
+        # clock-in — the 2026-12-14 log showed 187 on the session that was
+        # actually 188. Fall back to ``/state`` only when the hub has no open
+        # session (on-site, mission, or a closed remote session).
+        attendance_id = (
+            str(session.attendance_id) if hub_session_open else state_attendance_id
         )
         # Only the hub may claim a remote session; /state can only say that
         # something is open. The policy has already applied the remote-only
@@ -2929,8 +2938,8 @@ class TrayApp:
         session = snapshot.session if snapshot is not None else None
         return bool(session is not None and getattr(session, "is_open", False))
 
-    def _active_attendance_id(self) -> str | None:
-        """The attendance this Desktop may close on its own (INT-001).
+    def _active_attendance(self) -> tuple[str | None, float | None]:
+        """The attendance this Desktop may close on its own, and its start time.
 
         Only the hub's open session qualifies, and only when the project allows
         the tracker and this device is recording it. ``GET api/Attendance/state``
@@ -2941,20 +2950,38 @@ class TrayApp:
         five minutes without input, on a locked screen, on sleep, or on update.
         A clock-out must therefore never name an id that did not come from the
         hub's own session.
+
+        The second element is ``checkInUtc`` as a Unix wall timestamp, or
+        ``None`` when the Server did not send it. The away guard needs it to
+        cap OS idle time that predates the clock-in.
         """
         with self._server_state_lock:
             snapshot = self._server_snapshot
         session = snapshot.session if snapshot is not None else None
         if session is None or not getattr(session, "is_open", False):
-            return None
+            return None, None
         attendance_id = str(getattr(session, "attendance_id", None) or "")
         if not attendance_id:
-            return None
+            return None, None
         if not self.tracker.remote_work_session_active:
-            return None
+            return None, None
         if not self.tracker.remote_session_collection_allowed:
-            return None
-        return attendance_id
+            return None, None
+        started_epoch = epoch_from_utc(getattr(session, "check_in_utc", None))
+        return attendance_id, (
+            float(started_epoch) if started_epoch is not None else None
+        )
+
+    def _active_attendance_id(self) -> str | None:
+        """The attendance this Desktop may close on its own (INT-001)."""
+        return self._active_attendance()[0]
+
+    def _record_auto_clockout_attempt(self, attendance_id: str) -> int:
+        """Count a failed auto clock-out attempt for one attendance."""
+        with self._server_state_lock:
+            attempts = self._auto_clockout_attempts.get(attendance_id, 0) + 1
+            self._auto_clockout_attempts[attendance_id] = attempts
+        return attempts
 
     def _evaluate_away_clockout(self) -> None:
         """Close the attendance once the employee has been away long enough."""
@@ -2971,13 +2998,14 @@ class TrayApp:
             self._away_clockout_guard.note_present()
             return
 
-        attendance_id = self._active_attendance_id()
+        attendance_id, attendance_started_wall = self._active_attendance()
         snapshot = AwaySnapshot(
             clocked_in=bool(self.tracker.clocked_in),
             attendance_id=attendance_id,
             idle_seconds=self.tracker.idle_seconds,
             workstation_locked=self.tracker.workstation_locked,
             now_wall=time.time(),
+            attendance_started_wall=attendance_started_wall,
         )
         if not self._away_clockout_guard.observe(snapshot):
             return
@@ -3070,12 +3098,38 @@ class TrayApp:
                         t("notif_auto_clockout_failed", lang),
                         t("notif_auto_clockout_title", lang),
                     )
-                # Still away, still clocked in: let the backoff try again.
-                self._away_clockout_guard.allow_retry()
+                if not exc.is_temporary:
+                    # Validation / 4xx: retrying the same body can never
+                    # succeed and only spams the Server (2026-12-08 log:
+                    # ~40 minutes of "One or more validation errors").
+                    logger.warning(
+                        "AwayClockOut: attendance %s rejected permanently (%s); not retrying.",
+                        attendance_id,
+                        exc.code,
+                    )
+                    return
+                attempts = self._record_auto_clockout_attempt(attendance_id)
+                if attempts < AUTO_CLOCKOUT_MAX_ATTEMPTS:
+                    # Still away, still clocked in: let the backoff try again.
+                    self._away_clockout_guard.allow_retry()
+                else:
+                    logger.warning(
+                        "AwayClockOut: giving up on attendance %s after %d failed attempts.",
+                        attendance_id,
+                        attempts,
+                    )
                 return
             except Exception:
                 logger.exception("AwayClockOut: unexpected failure during the clock-out.")
-                self._away_clockout_guard.allow_retry()
+                attempts = self._record_auto_clockout_attempt(attendance_id)
+                if attempts < AUTO_CLOCKOUT_MAX_ATTEMPTS:
+                    self._away_clockout_guard.allow_retry()
+                else:
+                    logger.warning(
+                        "AwayClockOut: giving up on attendance %s after %d failed attempts.",
+                        attendance_id,
+                        attempts,
+                    )
                 return
 
             # The Server confirmed it. Record the close as ours *before* the
@@ -3089,6 +3143,7 @@ class TrayApp:
             with self._server_state_lock:
                 self._clockout_notifications_seen.add(attendance_id)
                 self._auto_clockout_failure_notified.discard(attendance_id)
+                self._auto_clockout_attempts.pop(attendance_id, None)
             logger.info(
                 "AwayClockOut: attendance %s closed after %ss away.", attendance_id, away_seconds
             )

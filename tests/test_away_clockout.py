@@ -8,7 +8,8 @@ after the away grace (ten minutes) — through the same endpoint the phone uses.
 from __future__ import annotations
 
 import threading
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -17,6 +18,7 @@ import pytest
 
 from time_tracker.core.away_clockout import (
     AUTO_CLOCKOUT_GRACE_SECONDS,
+    AUTO_CLOCKOUT_MAX_ATTEMPTS,
     AUTO_CLOCKOUT_REASON,
     AwayClockOutGuard,
     AwaySnapshot,
@@ -42,13 +44,18 @@ def _snap(
     locked: bool = False,
     clocked_in: bool = True,
     attendance_id: str | None = "900",
+    started: float | None = None,
 ) -> AwaySnapshot:
+    # Unless a test says otherwise the attendance already existed an hour ago,
+    # so OS idle time is free to count from before it.
+    started_wall = (now - 3600.0) if started is None else started
     return AwaySnapshot(
         clocked_in=clocked_in,
         attendance_id=attendance_id,
         idle_seconds=idle,
         workstation_locked=locked,
         now_wall=now,
+        attendance_started_wall=started_wall,
     )
 
 
@@ -146,6 +153,57 @@ class TestAwayGuard:
         # The attendance was already reported: still no second clock-out.
         assert guard.observe(_snap(GRACE + 100)) is False
 
+    def test_a_new_attendance_cannot_be_closed_before_it_existed(self) -> None:
+        # Field report 2026-12-14: the employee clocked in from the phone while
+        # the PC had been untouched for 38 minutes; the guard closed attendance
+        # 188 two seconds after it opened. Idle time that predates the clock-in
+        # must not count as away time for the new session.
+        guard = AwayClockOutGuard()
+        assert guard.observe(_snap(2311, now=BASE, attendance_id="188", started=BASE - 2)) is False
+        assert guard.away_seconds == 2
+        assert (
+            guard.observe(_snap(2316, now=BASE + 5, attendance_id="188", started=BASE - 2))
+            is False
+        )
+        # Ten minutes after the clock-in with no input, it closes normally.
+        assert (
+            guard.observe(
+                _snap(2311 + GRACE, now=BASE - 2 + GRACE, attendance_id="188", started=BASE - 2)
+            )
+            is True
+        )
+
+    def test_missing_start_time_falls_back_to_the_first_observation(self) -> None:
+        # No checkInUtc from the Server: still never close on the very first
+        # tick from idle time accumulated before the clock-in.
+        guard = AwayClockOutGuard()
+        first = AwaySnapshot(
+            clocked_in=True,
+            attendance_id="900",
+            idle_seconds=GRACE + 100,
+            workstation_locked=False,
+            now_wall=BASE,
+        )
+        assert guard.observe(first) is False
+        assert guard.away_seconds == 0
+        later = AwaySnapshot(
+            clocked_in=True,
+            attendance_id="900",
+            idle_seconds=GRACE + 100 + GRACE,
+            workstation_locked=False,
+            now_wall=BASE + GRACE,
+        )
+        assert guard.observe(later) is True
+
+    def test_note_present_caps_idle_time_accumulated_during_a_meeting(self) -> None:
+        # A 30-minute call leaves GetLastInputInfo at 1800s; the first tick
+        # after the call must not treat the whole call as an absence.
+        guard = AwayClockOutGuard()
+        assert guard.observe(_snap(0, now=BASE)) is False
+        guard.note_present(BASE + GRACE * 3 - 5)
+        assert guard.observe(_snap(1800, now=BASE + GRACE * 3)) is False
+        assert guard.away_seconds == 5
+
 
 def _make_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TrayApp, list[tuple[str, str]]]:
     monkeypatch.setattr(tray_module, "get_opt_out_state_path", lambda: tmp_path / "opt.json")
@@ -167,7 +225,11 @@ def _make_tray(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[TrayApp
 
 
 def _open_hub_session(
-    app: TrayApp, attendance_id: str = "900", *, tracker_allowed: bool = True
+    app: TrayApp,
+    attendance_id: str = "900",
+    *,
+    tracker_allowed: bool = True,
+    check_in_utc: str | None = "2026-01-01T00:00:00Z",
 ) -> None:
     """Make the hub report an open remote session this Desktop records.
 
@@ -178,7 +240,7 @@ def _open_hub_session(
         attendance_id=attendance_id,
         project_id="123",
         project_name="Remote Project",
-        check_in_utc=None,
+        check_in_utc=check_in_utc,
         is_open=True,
         tracker_allowed=tracker_allowed,
     )
@@ -335,6 +397,78 @@ class TestTrayAutoClockOut:
 
         assert called == []
         assert app._away_clockout_guard.away_seconds == 0
+
+    def test_a_fresh_clock_in_with_old_pc_idle_is_not_closed(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Field report 2026-12-14: clock-in from the phone, then a clock-out
+        # 2-4 seconds later because the PC had been idle for 38/13 minutes.
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.tracker._clocked_in = True
+        app.tracker._idle_seconds = 2311.0
+        app.tracker._workstation_locked = False
+        app._attendance_state = SimpleNamespace(attendance_id="187", attendance_active=True)
+        check_in = (datetime.now(timezone.utc) - timedelta(seconds=2)).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+        _open_hub_session(app, "188", check_in_utc=check_in)
+
+        called: list[object] = []
+        app._auto_clockout_worker = lambda *a, **k: called.append(a)  # type: ignore[method-assign]
+
+        app._evaluate_away_clockout()
+
+        assert called == []
+        assert app._away_clockout_guard.away_seconds <= 5
+
+    def test_a_permanent_rejection_is_not_retried(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # 2026-12-08 log: "One or more validation errors occurred" retried every
+        # minute for ~40 minutes. A 4xx will never succeed with the same body.
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.api_client.clock_out_remote.side_effect = tts_api.TrackerApiError(
+            400, "http_error", "One or more validation errors occurred."
+        )
+        now = time.time()
+        snapshot = _snap(
+            AUTO_CLOCKOUT_GRACE_SECONDS + 1,
+            now=now,
+            attendance_id="900",
+            started=now - 3600,
+        )
+        assert app._away_clockout_guard.observe(snapshot) is True
+
+        app._auto_clockout_worker("900", AUTO_CLOCKOUT_GRACE_SECONDS)
+
+        app.api_client.clock_out_remote.assert_called_once()
+        assert app._away_clockout_guard.observe(snapshot) is False
+        assert app._auto_clockout_attempts.get("900") is None
+
+    def test_transient_failures_are_capped(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, _notifications = _make_tray(tmp_path, monkeypatch)
+        app.api_client.clock_out_remote.side_effect = tts_api.TrackerApiError(
+            None, "network_error", "offline"
+        )
+        now = time.time()
+        snapshot = _snap(
+            AUTO_CLOCKOUT_GRACE_SECONDS + 1,
+            now=now,
+            attendance_id="900",
+            started=now - 3600,
+        )
+        assert app._away_clockout_guard.observe(snapshot) is True
+
+        for _ in range(AUTO_CLOCKOUT_MAX_ATTEMPTS - 1):
+            app._auto_clockout_worker("900", AUTO_CLOCKOUT_GRACE_SECONDS)
+            # A transient failure re-arms the guard for the next attempt.
+            assert app._away_clockout_guard.observe(snapshot) is True
+        app._auto_clockout_worker("900", AUTO_CLOCKOUT_GRACE_SECONDS)
+
+        assert app._away_clockout_guard.observe(snapshot) is False
+        assert app.api_client.clock_out_remote.call_count == AUTO_CLOCKOUT_MAX_ATTEMPTS
 
     def test_an_auto_close_raises_the_prompt_for_the_return(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
