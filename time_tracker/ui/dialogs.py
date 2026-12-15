@@ -3981,8 +3981,30 @@ def show_remote_meeting_start_dialog_async(
                         return
                 _finish("unlisted", None, None)
 
+            picker_btn_frame = tk.Frame(picker_frame, bg=UI.bg)
+            picker_btn_frame.pack(fill="x")
+
+            btn_frame = tk.Frame(frame, bg=UI.bg)
+            btn_frame.pack(fill="x", pady=(4, 0))
+
+            def _show_main() -> None:
+                picker_frame.pack_forget()
+                btn_frame.pack(fill="x", pady=(4, 0))
+                root.update_idletasks()
+                req_h = root.winfo_reqheight()
+                if req_h != root.winfo_height():
+                    root.geometry(f"{root.winfo_width()}x{max(220, req_h + 8)}")
+
+            def _show_other() -> None:
+                btn_frame.pack_forget()
+                picker_frame.pack(fill="x", pady=(0, 4))
+                root.update_idletasks()
+                req_h = root.winfo_reqheight()
+                if req_h > root.winfo_height():
+                    root.geometry(f"{root.winfo_width()}x{req_h + 10}")
+
             confirm_btn = tk.Button(
-                picker_frame,
+                picker_btn_frame,
                 text=t("remote_meeting_confirm", lang),
                 font=("Segoe UI", 9, "bold"),
                 bg=UI.accent,
@@ -3993,18 +4015,21 @@ def show_remote_meeting_start_dialog_async(
                 cursor="hand2",
                 command=_on_confirm_other,
             )
-            confirm_btn.pack(anchor="e" if lang != "ar" else "w")
+            confirm_btn.pack(side="right" if lang != "ar" else "left", padx=4)
 
-            btn_frame = tk.Frame(frame, bg=UI.bg)
-            btn_frame.pack(fill="x", pady=(4, 0))
-
-            def _show_other() -> None:
-                btn_frame.pack_forget()
-                picker_frame.pack(fill="x", pady=(0, 4))
-                root.update_idletasks()
-                req_h = root.winfo_reqheight()
-                if req_h > root.winfo_height():
-                    root.geometry(f"{root.winfo_width()}x{req_h + 10}")
+            back_btn = tk.Button(
+                picker_btn_frame,
+                text=t("remote_meeting_back", lang),
+                font=("Segoe UI", 9),
+                bg=UI.surface_3,
+                fg=UI.text,
+                relief="flat",
+                padx=12,
+                pady=5,
+                cursor="hand2",
+                command=_show_main,
+            )
+            back_btn.pack(side="left" if lang != "ar" else "right", padx=4)
 
             same_btn = tk.Button(
                 btn_frame,

@@ -16,7 +16,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "1.7.9"
+APP_VERSION = "1.8.1"
 DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/abdelrahmanaede-eng/TimeTracker-Updates/main/version.json"
 
 #: Levels accepted by ``logging_setup`` / ``log_level`` in config.json.
@@ -41,12 +41,13 @@ DEFAULT_MEETING_MIN_SECONDS = 10
 #: Values the owner never chose through Settings (the pre-1.7.7 60 s and the
 #: 1.7.7 20 s) are normalised on load to the current default.
 LEGACY_MEETING_MIN_SECONDS = (20, 60)
-#: How long the meeting may be unseen before it is closed. Ten seconds: the
-#: owner asked for the "meeting ended" prompt at the moment the call ends, not
-#: two minutes later. Alt-tabbing no longer needs a long grace, because every
-#: visible window is inspected and an open microphone keeps the call alive.
-DEFAULT_MEETING_END_GRACE_SECONDS = 10
-LEGACY_MEETING_END_GRACE_SECONDS = (20, 120)
+#: How long the meeting may be unseen before it is closed. Three seconds:
+#: on a 5 s tick, the first tick after the meeting closes ends the call
+#: immediately (~0-5 s) instead of waiting 10-15 s. Alt-tabbing no longer
+#: needs a long grace, because every visible window is inspected and an open
+#: microphone keeps the call alive.
+DEFAULT_MEETING_END_GRACE_SECONDS = 3
+LEGACY_MEETING_END_GRACE_SECONDS = (10, 20, 120)
 
 DEFAULT_DASHBOARD_THEME = "light"
 DASHBOARD_THEMES: tuple[str, ...] = ("light", "dark", "warm")
