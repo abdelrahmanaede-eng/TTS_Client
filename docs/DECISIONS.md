@@ -4682,3 +4682,62 @@ so a newly started meeting shows the full span.
 front marks every Segment with `isMeeting: true` and `meetingProvider: Google
 Meet` while keeping both applications; no meeting means no flag; a Server
 without `activityContextEnabled` gets neither field. Full suite: 1267 passed.
+
+---
+
+## 93. A free self-signed certificate for the pilot, installed by the employees (2026-12-15)
+
+*"عايز أبدأ بـ Self-Signed Certificate مع تثبيت الـ .cer على أجهزة الموظفين في Trusted Root +
+Trusted Publishers، وأربط signing.py يوقّع الـ manifest والـ Setup.exe في خطوة واحدة، وفي الآخر
+فولدر certificate أبعته للموظفين."* — the owner wants Windows to stop calling the
+installer "Unknown publisher" before paying for a CA certificate.
+
+### Decision
+
+- `python scripts/signing.py bootstrap` creates one self-signed Code Signing
+  certificate (`CN=Bussma EA, O=Bussma, C=EG`, 10 years) in `Cert:\CurrentUser\My`,
+  exports the **public half only** to `certificate/Bussma-CodeSigning.cer` and
+  writes `signing.json`. Re-running reuses the certificate; nothing private ever
+  enters `certificate/`.
+- `certificate/` is the employee kit: `Install-Certificate.cmd` (self-elevates,
+  `LocalMachine\Root` + `LocalMachine\TrustedPublisher`; falls back to the same
+  two stores under `CurrentUser` when admin is declined), an uninstaller, an
+  Arabic README and a ready-to-send zip.
+- `python scripts/signing.py sign` is the one step: `TimeTracker.exe`, then
+  `TimeTracker_Setup.exe`, then `dist/version.json`. Files already signed by the
+  same thumbprint are skipped, so it is safe after Inno Setup's own signing and
+  idempotent on re-runs. `build_installer.bat` calls it (`sign --no-manifest`,
+  then `manifest`) after compiling and before the publish guard; the manifest
+  hash is therefore always the hash of the signed installer.
+- `version.json` carries a detached RSA-SHA256 signature in a `signature` field
+  (`signtool` cannot sign JSON). When `required_update_publisher` is pinned,
+  `check_for_update` requires a manifest that is signed, chains to a root the
+  machine trusts and names the publisher — in addition to the installer's
+  Authenticode check. Empty (the default) changes nothing: hash-only trust.
+- `signtool` is also looked up in versioned SDK folders (`bin\10.0.26100.0\x64`),
+  and `Set-AuthenticodeSignature` is the fallback when the SDK is absent.
+
+### Consequence
+
+- After `Install-Certificate.cmd`, an employee's machine reports the installer as
+  `Valid` and names *Bussma EA* as publisher; the "Unknown publisher" text is
+  gone on that machine.
+- **Smart App Control is not satisfied** (docs/SIGNING.md §1–2): it only accepts
+  certificates from the Microsoft Trusted Root Program, so a fresh install on a
+  SAC machine still needs a CA certificate or SAC off. Self-signed buys trust
+  *inside the company*, not on the open internet.
+- `required_update_publisher` is deliberately left empty. Pin it (`"Bussma EA"`)
+  only after `backup-key` has produced a safe `.pfx`: once pinned, a lost
+  private key means no client ever updates again.
+- Two PowerShell 5.1 facts this relies on: `X509Certificate2.PrivateKey` is
+  `null` for the CNG key `New-SelfSignedCertificate` creates (use
+  `RSACertificateExtensions.GetRSAPrivateKey`), and an untrusted self-signed
+  root surfaces as `UnknownError`, not `NotTrusted`.
+
+### Tests
+
+`test_update_signing.py` (+31): canonical manifest payload shared by signer and
+client, the manifest gate in `check_for_update` (off when unpinned, rejects an
+unsigned manifest when pinned), `sign_release` ordering and idempotency, the
+manifest hash following the signed bytes, `find_signtool` version selection.
+Full suite: 1353 passed.

@@ -1851,7 +1851,12 @@ class ActivityTracker:
             self._notify("update_rejected", reason=reason)
 
         try:
-            info = check_for_update(source, APP_VERSION, on_reject=on_reject)
+            info = check_for_update(
+                source,
+                APP_VERSION,
+                on_reject=on_reject,
+                required_publisher=getattr(self.config, "required_update_publisher", ""),
+            )
         except Exception as exc:
             logger.warning("Update check failed: %s", exc)
             return

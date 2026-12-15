@@ -41,7 +41,7 @@ except Exception:  # store unavailable (e.g. non-Windows) -> simply skip it
 #: machine without PowerShell still builds and uploads, it just cannot report
 #: the signature state.
 try:
-    from signing import release_guard, required_publisher, signature_info
+    from signing import release_guard, required_publisher, signature_info, sign_manifest
 except Exception:  # pragma: no cover - only when the helper is missing
     def required_publisher() -> str:
         return ""
@@ -51,6 +51,9 @@ except Exception:  # pragma: no cover - only when the helper is missing
 
     def release_guard(path: Path) -> tuple[bool, str]:
         return True, "signing helper unavailable; guard skipped"
+
+    def sign_manifest(manifest: dict) -> dict | None:
+        return None
 
 DEFAULT_REPO = "abdelrahmanaede-eng/TimeTracker-Updates"
 
@@ -438,6 +441,15 @@ def main() -> None:
         "publisher": info["subject"],
         "notes": notes,
     }
+
+    # Sign the manifest itself when this machine has a certificate. The
+    # signature covers every field above (the hash included), so a client
+    # that pins required_update_publisher can tell this manifest from one
+    # an attacker rewrote -- which the installer's own signature cannot prove.
+    manifest_signature = sign_manifest(manifest_data)
+    if manifest_signature:
+        manifest_data["signature"] = manifest_signature
+        print("[+] Manifest signature added (version.json is signed).")
 
     # Save local dist/version.json
     local_manifest = dist_dir / "version.json"

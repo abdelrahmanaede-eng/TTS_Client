@@ -218,7 +218,43 @@ if errorlevel 1 (
 )
 
 :: ------------------------------------------------------------------
-:: 4b. Refuse to ship an installer the updater will reject.
+:: 4a. Sign the whole release in one step.
+::
+::     scripts\signing.py sign signs dist\TimeTracker\TimeTracker.exe and
+::     dist\TimeTracker_Setup.exe with the certificate resolved from
+::     signing.json (python scripts\signing.py bootstrap creates a free
+::     self-signed one). Files that step 3 or Inno Setup already signed are
+::     left alone, so this is also what signs the build on a machine that
+::     has no signtool (it falls back to Set-AuthenticodeSignature).
+::     Exit code 3 means "no certificate here", which is a normal unsigned
+::     build -- not a failure.
+:: ------------------------------------------------------------------
+%PY% scripts\signing.py sign --no-manifest
+if errorlevel 3 goto :sign_skipped
+if errorlevel 1 goto :sign_failed
+echo [4a] Release signed with the configured certificate.
+goto :write_manifest
+
+:sign_skipped
+echo [4a] Code signing skipped: no certificate on this machine.
+echo       Free setup: python scripts\signing.py bootstrap  (see docs\SIGNING.md)
+
+:write_manifest
+:: ------------------------------------------------------------------
+:: 4b. Write dist\version.json for the local/network update source.
+::
+::     Always after signing: the hash must describe the signed installer,
+::     and the manifest itself is signed too (its "signature" field).
+:: ------------------------------------------------------------------
+echo.
+echo Generating dist\version.json for the local update source...
+%PY% scripts\signing.py manifest
+if errorlevel 1 (
+    echo [WARN] Could not generate dist\version.json.
+)
+
+:: ------------------------------------------------------------------
+:: 4c. Refuse to ship an installer the updater will reject.
 ::
 ::     When required_update_publisher is set, every installed client checks
 ::     the signature before running an update. Publishing an unsigned (or
@@ -236,6 +272,7 @@ for /f "tokens=1,* delims==" %%a in ('%PY% scripts\signing.py verify "dist\TimeT
     if /i "%%a"=="REASON" set "SIGN_REASON=%%b"
 )
 echo     Signature: %SIGN_STATUS%
+if not defined SIGN_STATUS echo     Signature: unknown (signing.py verify produced no output)
 echo     %SIGN_REASON%
 if /i not "%SIGN_PUBLISHABLE%"=="yes" (
     echo.
@@ -246,23 +283,17 @@ if /i not "%SIGN_PUBLISHABLE%"=="yes" (
     exit /b 1
 )
 
-:: Publish a version.json next to the installer so the local/network update
-:: source (update_source_path) can detect and verify the new release offline.
-echo.
-echo Generating dist\version.json for the local update source...
-%PY% -c "import hashlib, json, pathlib, sys; sys.path.insert(0, '.'); from time_tracker.core.config import APP_VERSION; p = pathlib.Path('dist/TimeTracker_Setup.exe'); h = hashlib.sha256(p.read_bytes()).hexdigest(); pathlib.Path('dist/version.json').write_text(json.dumps({'version': APP_VERSION, 'installer': p.name, 'sha256': h, 'notes': ''}, indent=2), encoding='utf-8'); print('version.json ->', APP_VERSION)"
-if errorlevel 1 (
-    echo [WARN] Could not generate dist\version.json.
-)
-
 echo.
 echo ========================================================
 echo [SUCCESS] Setup Installer built successfully!
 echo.
 echo Installer file:
 echo %~dp0dist\TimeTracker_Setup.exe
-if defined SIGN_ARGS echo Signed: yes (signtool) - %SIGN_STATUS%
-if not defined SIGN_ARGS echo Signed: no - %SIGN_STATUS%
+if /i "%SIGN_STATUS%"=="NotSigned" (
+    echo Signed: no - no certificate on this machine
+) else (
+    echo Signed: yes - %SIGN_STATUS%
+)
 echo.
 echo You can now send TimeTracker_Setup.exe directly to employees,
 echo or copy it with version.json to your local update share.

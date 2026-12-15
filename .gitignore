@@ -24,6 +24,8 @@ __pycache__/
 github_token.bin
 # Build-machine signing choice (thumbprint + timestamp URL). Never portable.
 signing.json
+# Password-protected private-key backups written by scripts/signing.py backup-key.
+keys/
 
 # Ad-hoc test / debug capture files that must never be committed
 stdout.txt

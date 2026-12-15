@@ -173,7 +173,16 @@ The build disables UPX to reduce one common source of heuristic alerts, but this
 
 ## Code Signing (Optional)
 
-The build is unsigned by default, so Windows cannot verify the publisher and may block it under Smart App Control. To Authenticode-sign the executable, the setup and the uninstaller, set two environment variables before running `build_installer.bat`:
+**Free path for a pilot or a small company rollout (self-signed certificate):**
+
+```cmd
+python scripts\signing.py bootstrap
+python scripts\signing.py trust
+```
+
+`bootstrap` creates a self-signed Code Signing certificate at no cost, writes `signing.json` (git-ignored) so every later `build_installer.bat` signs `TimeTracker.exe`, `TimeTracker_Setup.exe` and `dist\version.json` automatically, and exports the public half into `certificate\`. Send `certificate\Bussma-Certificate-Install.zip` to employees: they double-click `Install-Certificate.cmd` once (the certificate goes into Trusted Root and Trusted Publishers), then run the installer normally and Windows shows *Bussma EA* instead of "Unknown publisher". `python scripts\signing.py backup-key` saves a password-protected copy of the private key — do it before pinning `required_update_publisher`. A self-signed certificate does **not** clear Smart App Control; see `docs\SIGNING.md`.
+
+The build is unsigned when no certificate is configured, so Windows cannot verify the publisher and may block it under Smart App Control. To Authenticode-sign the executable, the setup and the uninstaller with a purchased certificate, set two environment variables before running `build_installer.bat`:
 
 ```cmd
 set SIGN_CERT_PATH=C:\path\to\certificate.pfx
@@ -181,7 +190,7 @@ set SIGN_CERT_PASSWORD=your-certificate-password
 build_installer.bat
 ```
 
-- `signtool.exe` is located automatically (PATH or the Windows SDK). If it is missing, signing is skipped with a warning.
+- `signtool.exe` is located automatically (PATH or the Windows SDK, versioned folders included). If it is missing, `scripts\signing.py` falls back to `Set-AuthenticodeSignature`; if there is no certificate either, signing is skipped with a warning.
 - If both variables are set but signing fails, the build stops with an error instead of shipping a partially signed release.
 - Never commit the certificate or its password; the variables are read at build time only.
 - Preferred since 1.3.5: import the certificate into the CurrentUser store and set `SIGN_CERT_THUMBPRINT` instead — no password appears in argv or build logs. `SIGN_CERT_PATH` + `SIGN_CERT_PASSWORD` still work but are deprecated.

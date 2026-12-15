@@ -16,10 +16,16 @@ Manifest format (``version.json``)::
 
 The SHA-256 checksum is mandatory: an installer whose hash does not match the
 manifest is never executed.
+
+When ``required_update_publisher`` is set, the manifest itself must also be
+signed (its ``"signature"`` field, written by ``scripts/signing.py``) by a
+certificate the machine trusts and whose subject contains that publisher.
+Without the pin the signature is ignored and trust stays hash-only.
 """
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import logging
@@ -40,6 +46,8 @@ from time_tracker.paths import get_app_root
 logger = logging.getLogger(__name__)
 
 MANIFEST_FILENAME = "version.json"
+#: The manifest field that carries its signature (see ``manifest_signing_payload``).
+MANIFEST_SIGNATURE_KEY = "signature"
 SILENT_INSTALL_ARGS = ["/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CLOSEAPPLICATIONS"]
 
 # SEC-02: remote manifests and installers are HTTPS-only; a manifest hash is
@@ -166,6 +174,107 @@ def query_signature(path: Path) -> tuple[str, str]:
     status = lines[0] if lines else "Unavailable"
     subject = lines[1] if len(lines) > 1 else ""
     return status, subject
+
+
+def manifest_signing_payload(manifest: dict) -> bytes:
+    """The exact bytes a manifest's ``"signature"`` field covers.
+
+    Every field except ``signature``, sorted keys, no insignificant whitespace
+    -- byte-for-byte the same rule ``scripts/signing.py`` signs with
+    (``test_update_signing.py`` keeps the two in step).
+    """
+    body = {key: value for key, value in manifest.items() if key != MANIFEST_SIGNATURE_KEY}
+    return json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+#: Verifies the signature a manifest carries. The certificate comes from the
+#: manifest, so it proves nothing on its own: ``trusted`` is true only when
+#: that certificate chains to a root installed on *this* machine -- which, for
+#: the company's self-signed certificate, means the employee ran
+#: ``certificate/Install-Certificate.cmd``. Revocation is not checked (a
+#: self-signed certificate has no CRL) and the validity window is ignored: the
+#: manifest is fetched fresh every time, and installers are protected by their
+#: own RFC 3161 timestamps. Like ``_SIGNATURE_QUERY``, nothing is interpolated
+#: into this string; all inputs travel through the environment.
+_MANIFEST_VERIFY = (
+    "$c = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new("
+    "[Convert]::FromBase64String($env:TT_CERT)); "
+    "$chain = [System.Security.Cryptography.X509Certificates.X509Chain]::new(); "
+    "$chain.ChainPolicy.RevocationMode = "
+    "[System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck; "
+    "$chain.ChainPolicy.VerificationFlags = "
+    "[System.Security.Cryptography.X509Certificates.X509VerificationFlags]::IgnoreNotTimeValid; "
+    "$trusted = $chain.Build($c); "
+    "$rsa = [System.Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPublicKey($c); "
+    "$valid = $rsa.VerifyData([Convert]::FromBase64String($env:TT_PAYLOAD), "
+    "[Convert]::FromBase64String($env:TT_SIG), "
+    "[System.Security.Cryptography.HashAlgorithmName]::SHA256, "
+    "[System.Security.Cryptography.RSASignaturePadding]::Pkcs1); "
+    "ConvertTo-Json -Compress -InputObject ([pscustomobject]@{ "
+    "Trusted = $trusted; Valid = $valid; "
+    "Subject = if ($rsa) { $c.Subject } else { '' } })"
+)
+
+
+def verify_manifest_signature(manifest: dict, expected_publisher: str = "") -> bool:
+    """Return True when ``manifest`` is signed by the required, trusted publisher.
+
+    Returns True when no publisher is required (hash-only trust, the default).
+    Otherwise the manifest must carry an RSA-SHA256 signature that matches its
+    contents, chain to a root this machine trusts, and name the publisher.
+    """
+    expected = (expected_publisher or "").strip()
+    if not expected:
+        return True
+    if not isinstance(manifest, dict):
+        logger.warning("Update manifest is not an object; refusing update.")
+        return False
+    signature = manifest.get(MANIFEST_SIGNATURE_KEY)
+    if not isinstance(signature, dict) or not signature.get("value") or not signature.get("certificate"):
+        logger.warning("Update manifest carries no signature but %r is required.", expected)
+        return False
+    if sys.platform != "win32":
+        logger.warning("Manifest signature verification requested on a non-Windows host; refusing update.")
+        return False
+    env = dict(os.environ)
+    env["TT_CERT"] = str(signature["certificate"])
+    env["TT_SIG"] = str(signature["value"])
+    env["TT_PAYLOAD"] = base64.b64encode(manifest_signing_payload(manifest)).decode("ascii")
+    try:
+        result = subprocess.run(
+            [
+                "powershell.exe", "-NoProfile", "-NonInteractive",
+                "-Command", _MANIFEST_VERIFY,
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+            env=env,
+        )
+        answer = json.loads((result.stdout or "").strip() or "null")
+    except Exception as exc:
+        logger.warning("Manifest signature verification failed: %s", exc)
+        return False
+    if not isinstance(answer, dict):
+        logger.warning("Manifest signature verification returned no answer.")
+        return False
+    if not answer.get("Valid"):
+        logger.warning("Manifest signature does not match the manifest contents.")
+        return False
+    subject = str(answer.get("Subject") or "")
+    if not answer.get("Trusted"):
+        logger.warning(
+            "Manifest signer %r is not trusted on this machine; install the publisher's certificate.",
+            subject,
+        )
+        return False
+    if expected.lower() not in subject.lower():
+        logger.warning("Manifest publisher %r does not match %r", subject, expected)
+        return False
+    return True
 
 
 def _launch_post_update_prompt(installer_pid: int, application_path: Path, language: str) -> bool:
@@ -383,12 +492,15 @@ def check_for_update(
     source_path: str | Path,
     current_version: str,
     on_reject: Callable[[str], None] | None = None,
+    required_publisher: str = "",
 ) -> UpdateInfo | None:
     """Return an :class:`UpdateInfo` when the source holds a newer, valid release.
 
     Supports both online (GitHub / HTTP URL) and offline (local/UNC folder) sources.
     Returns ``None`` when the setting is empty, manifest is missing/invalid,
     the version is not newer, or the installer fails verification.
+    ``required_publisher`` (from ``required_update_publisher``) additionally
+    demands a signed, trusted manifest; empty keeps hash-only trust.
     """
 
     def _reject(reason: str) -> None:
@@ -405,6 +517,13 @@ def check_for_update(
 
     manifest = read_manifest(source_str)
     if not manifest:
+        return None
+
+    # SEC-02: a pinned publisher must have signed the manifest itself, not
+    # just the installer -- otherwise whoever can rewrite version.json can
+    # still choose which (validly signed) installer every employee runs.
+    if required_publisher and not verify_manifest_signature(manifest, required_publisher.strip()):
+        _reject("manifest is not signed by the required publisher")
         return None
 
     remote_version = str(manifest.get("version") or "").strip()

@@ -119,31 +119,64 @@ a SAC machine needs Path A or Path B.
 
 ### Creating and deploying it
 
-```powershell
-# 1. Create (once, on the build machine, as Administrator)
-$cert = New-SelfSignedCertificate `
-  -Type CodeSigningCert `
-  -Subject "CN=Bussma EA, O=Bussma, C=EG" `
-  -KeyUsage DigitalSignature `
-  -CertStoreLocation "Cert:\CurrentUser\My" `
-  -NotAfter (Get-Date).AddYears(10) `
-  -KeyExportPolicy Exportable
-$cert.Thumbprint
+The whole path is three commands on the build machine:
+
+```
+python scripts/signing.py bootstrap     # 1. create the certificate (free, once)
+python scripts/signing.py trust         # 2. this machine: needs one UAC "Yes"
+python scripts/signing.py sign          # 3. TimeTracker.exe + Setup.exe + version.json
 ```
 
+`bootstrap` generates a Code Signing certificate in `Cert:\CurrentUser\My`
+(private key never leaves that store), exports the **public half only** to
+`certificate/Bussma-CodeSigning.cer`, and writes `signing.json` so every later
+build signs automatically. Re-running it reuses the same certificate.
+
+**The `certificate/` folder is what you send to employees.** It contains only
+public files: the `.cer`, `Install-Certificate.cmd` (double-click), an
+uninstaller and an Arabic README. A ready-to-send copy is
+`certificate/Bussma-Certificate-Install.zip`.
+
+`Install-Certificate.cmd` asks for administrator permission once and installs
+the certificate into `LocalMachine\Root` **and** `LocalMachine\TrustedPublisher`
+for the whole computer. An employee without admin rights gets the same two
+stores under `CurrentUser`, which works identically for that user. After that
+they run `TimeTracker_Setup.exe` normally — Windows shows *Bussma EA* as the
+publisher instead of "Unknown publisher".
+
+`trust` does the same thing on the build machine. It matters there too:
+`Get-AuthenticodeSignature` answers `Valid` only when the root is trusted
+locally, and until then the build reports the signature as `UnknownError`
+("root certificate which is not trusted") — that message means *signed but not
+trusted here*, not *unsigned*. If the UAC prompt is declined, run
+`certificate\Install-Certificate.cmd` by hand.
+
+| `signing.py` command | Does |
+|---|---|
+| `bootstrap` | Create the self-signed certificate, export the `.cer`, write `signing.json` |
+| `trust` | Install the `.cer` on this machine (UAC) |
+| `sign` | Sign `TimeTracker.exe`, `TimeTracker_Setup.exe`, then `dist/version.json`; already-signed files are skipped |
+| `manifest` | Rewrite `dist/version.json` with the hash of the signed installer and a signature |
+| `backup-key` | Write a password-protected `.pfx` of the private key to `keys/` (git-ignored) |
+| `doctor` / `resolve` / `verify` | Report state / print the chosen certificate / check one file |
+
+**Back the key up.** The private key exists only on the build machine. If that
+machine is lost, no future build can produce an update that clients with a
+pinned publisher accept. `backup-key` is interactive (it asks for a password
+twice) and refuses to write inside `certificate/`.
+
+The manual equivalent, for a domain where Group Policy is preferred:
+
 ```powershell
-# 2. Export the PUBLIC half only (safe to distribute)
+$cert = New-SelfSignedCertificate -Type CodeSigningCert -Subject "CN=Bussma EA, O=Bussma, C=EG" `
+  -KeyUsage DigitalSignature -CertStoreLocation "Cert:\CurrentUser\My" `
+  -NotAfter (Get-Date).AddYears(10) -KeyExportPolicy Exportable
 Export-Certificate -Cert $cert -FilePath "Bussma-CodeSigning.cer" -Type CERT
-```
-
-```powershell
-# 3. Trust it on every company machine. Both stores matter:
-#    Root proves the chain; TrustedPublisher silences the UAC warning.
 Import-Certificate -FilePath .\Bussma-CodeSigning.cer -CertStoreLocation Cert:\LocalMachine\Root
 Import-Certificate -FilePath .\Bussma-CodeSigning.cer -CertStoreLocation Cert:\LocalMachine\TrustedPublisher
 ```
 
-For a domain, do step 3 with Group Policy instead of a script:
+For a domain, do the import with Group Policy instead of a script:
 `Computer Configuration → Policies → Windows Settings → Security Settings →
 Public Key Policies → Trusted Root Certification Authorities` (and the same under
 `Trusted Publishers`).
@@ -160,14 +193,29 @@ build_installer.bat          upload_release.py
        ├─ signing.py resolve ───────┤  (reads signing.json, then the store)
        ├─ signtool sign TimeTracker.exe   (/fd SHA256 /tr … /td SHA256)
        ├─ Inno Setup signs Setup.exe + uninstaller
+       ├─ signing.py sign ─────────┤  ← skips what is signed; signs the rest
+       ├─ signing.py manifest      │    ← version.json = hash of the SIGNED file + its own signature
        ├─ signing.py verify ────────┤  ← refuses to finish if unsafe to publish
-       └─ dist/version.json               └─ sha256 of the SIGNED file
+       └─ dist/version.json               └─ upload adds download_url, re-signs the manifest
 ```
 
 **Order matters.** `signtool` changes the file, so the hash must be computed
 after signing. `upload_release.py` hashes `dist/TimeTracker_Setup.exe` at upload
 time, which is after the build has finished signing — so the manifest always
 describes the bytes that were actually published.
+
+**The manifest is signed too.** `signtool` cannot sign a JSON file, so
+`version.json` carries a detached RSA-SHA256 signature in its `signature` field
+(over every other field, canonical JSON). `required_update_publisher` stays
+empty by default, in which case clients ignore it and trust the hash as before.
+Once it is pinned, the client requires both: an installer signed by the
+publisher *and* a manifest signed by it — so an attacker who can rewrite
+`version.json` can no longer choose which installer everyone runs. Pin it only
+after `backup-key` has produced a safe copy of the private key.
+
+`signing.py` falls back to `Set-AuthenticodeSignature` (built into Windows)
+when the Windows SDK is absent, and finds `signtool` in versioned SDK folders
+(`bin\10.0.26100.0\x64`), so a normal build needs no manual setup.
 
 ### `signing.json` (git-ignored)
 
@@ -226,7 +274,7 @@ python scripts/signing.py verify dist\TimeTracker_Setup.exe
 | `Valid` | Intact, chains to a trusted root, timestamp inside the certificate's lifetime. |
 | `NotSigned` | No signature at all. |
 | `HashMismatch` | The file changed after signing — treat as tampering. |
-| `NotTrusted` | Signed, but the root is not trusted on **this** machine. |
+| `NotTrusted` / `UnknownError` ("a root certificate which is not trusted") | Signed, but the root is not installed on **this** machine. Run `certificate\Install-Certificate.cmd` here. |
 | `NotTimeValid` | The certificate had expired when it was signed, or there is no timestamp. |
 | `UnknownError` | Usually a malformed signature. |
 
