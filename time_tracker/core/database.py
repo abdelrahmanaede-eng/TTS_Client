@@ -17,6 +17,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Mapping
+from contextlib import contextmanager
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
@@ -26,6 +27,32 @@ from time_tracker.core.config import get_app_dir, resolve_writable_dir
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
+
+
+@contextmanager
+def _atomic(conn: sqlite3.Connection):
+    """Run the block in one explicit transaction on an autocommit connection.
+
+    The connection is opened with ``isolation_level=None`` (autocommit), so a
+    multi-statement write is only atomic if it says ``BEGIN`` itself. Nested
+    use is safe: a block that finds a transaction already open joins it and
+    leaves the commit/rollback to the outer block.
+    """
+    started = not conn.in_transaction
+    if started:
+        conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+    except BaseException:
+        if started and conn.in_transaction:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:  # pragma: no cover - handle already gone
+                logger.debug("Rollback failed inside _atomic", exc_info=True)
+        raise
+    else:
+        if started:
+            conn.execute("COMMIT")
 
 # Schema version written to the schema_version table. Bump it whenever a
 # migration is added; migrations themselves stay idempotent.
@@ -816,72 +843,77 @@ class Database:
         """
         def op(conn: sqlite3.Connection) -> bool:
             cursor = conn.cursor()
-            cursor.execute(
-                """
-                INSERT INTO input_events (
-                    ts, app_name, source, project_id, day, context,
-                    remote_attendance_id, remote_project_id, remote_project_name
-                )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(ts) DO UPDATE SET
-                    app_name = COALESCE(excluded.app_name, input_events.app_name),
-                    context = COALESCE(excluded.context, input_events.context),
-                    project_id = COALESCE(excluded.project_id, input_events.project_id),
-                    remote_attendance_id = COALESCE(excluded.remote_attendance_id, input_events.remote_attendance_id),
-                    remote_project_id = COALESCE(excluded.remote_project_id, input_events.remote_project_id),
-                    remote_project_name = COALESCE(excluded.remote_project_name, input_events.remote_project_name),
-                    source = CASE WHEN excluded.source = 'confirm' THEN 'confirm' ELSE input_events.source END
-                """,
-                (
-                    int(ts),
-                    app_name or "Unknown",
-                    source,
-                    project_id,
-                    self._day_from_ts(int(ts)),
-                    (context or None),
-                    remote_attendance_id,
-                    remote_project_id,
-                    remote_project_name,
-                ),
-            )
-            recorded = cursor.rowcount > 0
-            self._bump_day_data_version(conn, self._day_from_ts(ts))
-            if remote_attendance_id:
-                # Durable raw-event Outbox: the event keeps its exact instant and
-                # is retried with identical bytes until the Server answers.
-                now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
-                payload = json.dumps(
-                    {"ts": int(ts), "app": app_name or "Unknown", "source": source},
-                    ensure_ascii=False,
-                    separators=(",", ":"),
-                )
+            # Audit F7: the event row, its raw-event Outbox row and the day's
+            # data-version bump are one write. Without an explicit transaction
+            # (autocommit connection) a crash between them left an event that
+            # was never queued for upload.
+            with _atomic(conn):
                 cursor.execute(
                     """
-                    INSERT INTO remote_event_outbox (
-                        event_ts, attendance_id, payload_json, state,
-                        attempt_count, tenant, user_id, created_at_utc, updated_at_utc
+                    INSERT INTO input_events (
+                        ts, app_name, source, project_id, day, context,
+                        remote_attendance_id, remote_project_id, remote_project_name
                     )
-                    VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
-                    ON CONFLICT(event_ts) DO UPDATE SET
-                        attendance_id = excluded.attendance_id,
-                        payload_json = excluded.payload_json,
-                        tenant = excluded.tenant,
-                        user_id = excluded.user_id,
-                        state = CASE WHEN remote_event_outbox.state = 'uploading'
-                                     THEN remote_event_outbox.state ELSE 'pending' END,
-                        next_attempt_at_utc = NULL,
-                        updated_at_utc = excluded.updated_at_utc
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(ts) DO UPDATE SET
+                        app_name = COALESCE(excluded.app_name, input_events.app_name),
+                        context = COALESCE(excluded.context, input_events.context),
+                        project_id = COALESCE(excluded.project_id, input_events.project_id),
+                        remote_attendance_id = COALESCE(excluded.remote_attendance_id, input_events.remote_attendance_id),
+                        remote_project_id = COALESCE(excluded.remote_project_id, input_events.remote_project_id),
+                        remote_project_name = COALESCE(excluded.remote_project_name, input_events.remote_project_name),
+                        source = CASE WHEN excluded.source = 'confirm' THEN 'confirm' ELSE input_events.source END
                     """,
                     (
                         int(ts),
-                        str(remote_attendance_id),
-                        payload,
-                        self._outbox_tenant,
-                        self._outbox_user_id,
-                        now_utc,
-                        now_utc,
+                        app_name or "Unknown",
+                        source,
+                        project_id,
+                        self._day_from_ts(int(ts)),
+                        (context or None),
+                        remote_attendance_id,
+                        remote_project_id,
+                        remote_project_name,
                     ),
                 )
+                recorded = cursor.rowcount > 0
+                self._bump_day_data_version(conn, self._day_from_ts(ts))
+                if remote_attendance_id:
+                    # Durable raw-event Outbox: the event keeps its exact instant and
+                    # is retried with identical bytes until the Server answers.
+                    now_utc = datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+                    payload = json.dumps(
+                        {"ts": int(ts), "app": app_name or "Unknown", "source": source},
+                        ensure_ascii=False,
+                        separators=(",", ":"),
+                    )
+                    cursor.execute(
+                        """
+                        INSERT INTO remote_event_outbox (
+                            event_ts, attendance_id, payload_json, state,
+                            attempt_count, tenant, user_id, created_at_utc, updated_at_utc
+                        )
+                        VALUES (?, ?, ?, 'pending', 0, ?, ?, ?, ?)
+                        ON CONFLICT(event_ts) DO UPDATE SET
+                            attendance_id = excluded.attendance_id,
+                            payload_json = excluded.payload_json,
+                            tenant = excluded.tenant,
+                            user_id = excluded.user_id,
+                            state = CASE WHEN remote_event_outbox.state = 'uploading'
+                                         THEN remote_event_outbox.state ELSE 'pending' END,
+                            next_attempt_at_utc = NULL,
+                            updated_at_utc = excluded.updated_at_utc
+                        """,
+                        (
+                            int(ts),
+                            str(remote_attendance_id),
+                            payload,
+                            self._outbox_tenant,
+                            self._outbox_user_id,
+                            now_utc,
+                            now_utc,
+                        ),
+                    )
             return recorded
 
         return self._execute_with_retry(op)
@@ -1408,50 +1440,51 @@ class Database:
         payload_json = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
 
         def op(conn: sqlite3.Connection) -> str:
-            conn.execute(
-                """
-                INSERT INTO remote_activity_segments (
-                    segment_id, attendance_id, project_id, project_name, application,
-                    context, start_utc, end_utc, original_start_epoch, original_end_epoch,
-                    payload_hash, created_at_utc, updated_at_utc
+            with _atomic(conn):
+                conn.execute(
+                    """
+                    INSERT INTO remote_activity_segments (
+                        segment_id, attendance_id, project_id, project_name, application,
+                        context, start_utc, end_utc, original_start_epoch, original_end_epoch,
+                        payload_hash, created_at_utc, updated_at_utc
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
+                    ON CONFLICT(segment_id) DO NOTHING
+                    """,
+                    (
+                        str(segment_id),
+                        str(attendance_id),
+                        project_id,
+                        project_name,
+                        application,
+                        context or None,
+                        start_utc,
+                        end_utc,
+                        int(original_start_epoch),
+                        int(original_end_epoch),
+                        now_utc,
+                        now_utc,
+                    ),
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)
-                ON CONFLICT(segment_id) DO NOTHING
-                """,
-                (
-                    str(segment_id),
-                    str(attendance_id),
-                    project_id,
-                    project_name,
-                    application,
-                    context or None,
-                    start_utc,
-                    end_utc,
-                    int(original_start_epoch),
-                    int(original_end_epoch),
-                    now_utc,
-                    now_utc,
-                ),
-            )
-            conn.execute(
-                """
-                INSERT INTO remote_segment_outbox (
-                    outbox_id, segment_id, batch_id, payload_json, state,
-                    attempt_count, tenant, user_id, created_at_utc, updated_at_utc
+                conn.execute(
+                    """
+                    INSERT INTO remote_segment_outbox (
+                        outbox_id, segment_id, batch_id, payload_json, state,
+                        attempt_count, tenant, user_id, created_at_utc, updated_at_utc
+                    )
+                    VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?, ?, ?)
+                    ON CONFLICT(segment_id) DO NOTHING
+                    """,
+                    (
+                        outbox_id,
+                        str(segment_id),
+                        payload_json,
+                        self._outbox_tenant,
+                        self._outbox_user_id,
+                        now_utc,
+                        now_utc,
+                    ),
                 )
-                VALUES (?, ?, NULL, ?, 'pending', 0, ?, ?, ?, ?)
-                ON CONFLICT(segment_id) DO NOTHING
-                """,
-                (
-                    outbox_id,
-                    str(segment_id),
-                    payload_json,
-                    self._outbox_tenant,
-                    self._outbox_user_id,
-                    now_utc,
-                    now_utc,
-                ),
-            )
             return str(segment_id)
 
         return self._execute_with_retry(op)
