@@ -26,6 +26,11 @@ from time_tracker.core.config import get_app_dir, resolve_writable_dir
 
 logger = logging.getLogger(__name__)
 
+#: Suffix ``cleanup_orphan_sessions`` appends to a row it had to close at
+#: startup. ``reopen_recent_meeting_session`` strips it again when the same
+#: meeting is resumed after a quick restart.
+ORPHAN_RECOVERY_NOTE_SUFFIX = " [Recovered after unexpected shutdown]"
+
 T = TypeVar("T")
 
 
@@ -2548,7 +2553,7 @@ class Database:
                 sts = int(row["start_ts"])
                 actual_end = max(sts, int(fallback_ts) if fallback_ts else sts)
                 existing_note = row["note"] or ""
-                recovery_note = f"{existing_note} [Recovered after unexpected shutdown]".strip()
+                recovery_note = f"{existing_note}{ORPHAN_RECOVERY_NOTE_SUFFIX}".strip()
                 cursor.execute(
                     "UPDATE sessions SET end_ts = ?, note = ?, change_day = ? WHERE id = ?",
                     (actual_end, recovery_note, self._day_from_ts(actual_end), sid),
@@ -2558,6 +2563,80 @@ class Database:
                 for _row in orphans:
                     self._bump_day_data_version(conn, self._day_from_ts(int(_row["start_ts"])))
             return closed_count
+
+        return self._execute_with_retry(op)
+
+    def reopen_recent_meeting_session(
+        self,
+        *,
+        provider: str,
+        now_ts: int,
+        max_gap_seconds: int,
+    ) -> dict[str, Any] | None:
+        """Re-open an auto meeting session that a quick restart closed.
+
+        A restart (update, reinstall, crash recovery) used to close the open
+        meeting as an orphan at its last heartbeat and then start a second row
+        seconds later, so one call appeared as several short meetings. When the
+        same provider is detected again within ``max_gap_seconds`` of the
+        closed row's ``end_ts``, this clears ``end_ts`` again — keeping the
+        original ``start_ts`` — and drops any queued closed-session upload for
+        it so the final closed row is what the Server receives.
+
+        Returns the re-opened row, or ``None`` when there is nothing to resume.
+        """
+        provider_text = str(provider or "").strip()
+        if not provider_text or max_gap_seconds <= 0:
+            return None
+        now = int(now_ts)
+        earliest = now - int(max_gap_seconds)
+
+        def op(conn: sqlite3.Connection) -> dict[str, Any] | None:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id, start_ts, end_ts, note, reason
+                FROM sessions
+                WHERE session_type = 'meeting' AND source = 'auto'
+                  AND end_ts IS NOT NULL AND end_ts >= ? AND end_ts <= ?
+                ORDER BY end_ts DESC
+                LIMIT 10
+                """,
+                (earliest, now),
+            )
+            rows = cursor.fetchall()
+            target = None
+            for row in rows:
+                if provider_text in str(row["note"] or ""):
+                    target = row
+                    break
+            if target is None:
+                return None
+            sid = int(target["id"])
+            start_ts = int(target["start_ts"])
+            end_ts = int(target["end_ts"])
+            if start_ts <= 0 or start_ts > now:
+                return None
+            note = str(target["note"] or "")
+            if ORPHAN_RECOVERY_NOTE_SUFFIX.strip() in note:
+                note = note.replace(ORPHAN_RECOVERY_NOTE_SUFFIX.strip(), "").strip()
+            cursor.execute(
+                "UPDATE sessions SET end_ts = NULL, note = ?, change_day = day WHERE id = ?",
+                (note, sid),
+            )
+            cursor.execute(
+                "DELETE FROM remote_client_session_outbox WHERE local_session_id = ?",
+                (sid,),
+            )
+            self._bump_day_data_version(conn, self._day_from_ts(start_ts))
+            self._bump_day_data_version(conn, self._day_from_ts(end_ts))
+            return {
+                "id": sid,
+                "start_ts": start_ts,
+                "note": note,
+                "reason": target["reason"],
+                "resumed_from_end_ts": end_ts,
+            }
 
         return self._execute_with_retry(op)
 

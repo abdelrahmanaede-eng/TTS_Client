@@ -4838,45 +4838,53 @@ Node harness (Tuesday 15 Dec 2026 → 13–19 Dec vs 6–12 Dec; month 1–31 De
 1–30 Nov; January, March and leap-year February rollovers). Full suite: 1367
 passed, 4 subtests.
 
-## 95. Period comparison follows the calendar, not trailing windows (2026-12-15)
+## 96. A meeting survives a quick restart; quit closes local sessions first (2026-12-15)
 
 ### Report
 
-The owner looked at Summary → Period Comparison and asked for calendar
-periods: *"لو اخترت اسبوع يبقي الاسبوع مش اخر 7 ايام… الاسبوع من الاحد للسبت…
-و الشهر بيبقي من يوم 1 لحد اخر الشهر مش اخر 30 يوم"*. The Server's
-`BuildComparison.Range` used trailing windows: week = `today − 6 … today`,
-month = day 1 … today compared with the same day-of-month span of the previous
-month.
+Three app restarts during one call on 2026-12-15 (13:45, 13:50, 13:58 — two
+abrupt terminations and one in-app update) split a single Google Meet into four
+meeting sessions (3m07 + 28s + 8m04 + open). Each restart's startup cleanup
+closed the open meeting as an orphan at its last heartbeat
+(`[Recovered after unexpected shutdown]`) and the detector started a fresh row
+seconds later; the 13:58 update killed the process while
+`_clock_out_before_quit()` was still on the network clock-out, before
+`tracker.stop()` could close local sessions.
 
 ### Decision
 
-- `dashboard_template.py` computes `week` and `month` comparison periods on
-  the client from `ROOT_DATA.days` (the Server already sends ~90 days of daily
-  totals):
-  - **week** — current Sunday → Saturday (`getDay() === 0` start), previous
-    Sunday → Saturday;
-  - **month** — day 1 → last day of the anchor month (day 0 of the next month),
-    previous whole month.
-  The anchor is the selected day (`ACTIVE_DATE`), falling back to the Server's
-  today. `renderComparison()` now calls `comparisonPeriod(ACTIVE_PERIOD)`
-  instead of reading `ROOT_DATA.comparison` directly.
-- `year` keeps the Server's comparison: the client payload does not reach back
-  a whole year.
-- Totals sum `worked_hours`, `overtime_hours`, `meeting_hours` per day (falling
-  back to the `*_formatted` strings), deltas use the same percent formula as the
-  Server, and the top app is rolled up from `app_usage` where the day carries
-  it (older summarized days omit `app_usage`, so a period with none shows `—`).
-- The Server's `TtsClientDashboardService.Range` is left untouched; the
-  Official tab and the admin dashboard keep the Server's own comparison.
+- **Local close before network on quit.** `TrayApp._stop_tracker_for_quit()`
+  runs `tracker.stop()` (which finalizes open sessions) once, before the
+  network clock-out in `_clock_out_before_quit()` and
+  `_quit_after_overtime_stop()`; `_finish_quit()` calls the same guarded
+  helper instead of stopping twice. `ActivityTracker._finalize_stop()` now
+  closes an auto meeting at the detector's `last_seen_ts` (not the last
+  keyboard/mouse event) before closing the rest.
+- **Resume the same meeting after a quick restart.**
+  `Database.reopen_recent_meeting_session(provider, now_ts, max_gap_seconds)`
+  finds the most recent closed auto meeting row of the same provider whose
+  `end_ts` is within `MEETING_RESTART_RESUME_GRACE_SECONDS` (300 s), clears
+  `end_ts`, restores the original `start_ts`, strips the recovery marker and
+  deletes any queued client-session upload for it (a later close re-queues the
+  final payload under the same `clientSessionId`, which the Server overwrites).
+  `ActivityTracker._start_auto_meeting()` tries this first and logs
+  "Meeting resumed after restart" instead of creating a second row; no new
+  start notification/prompt is fired. A meeting not re-detected within the
+  grace keeps the old orphan behaviour (closed at its heartbeat), and a
+  detection later than 300 s starts a new row.
 
-### Tests
+### Consequences
 
-`test_timeline_window.py::TestSegmentDrivenKpis::test_period_comparison_uses_calendar_weeks_and_months`
-asserts the helpers and the Sunday/calendar-month boundaries; verified with a
-Node harness (Tuesday 15 Dec 2026 → 13–19 Dec vs 6–12 Dec; month 1–31 Dec vs
-1–30 Nov; January, March and leap-year February rollovers). Full suite: 1367
-passed, 4 subtests.
+- A restart/update mid-call keeps one session with the original start time;
+  the gaps between restarts are credited as meeting time and uploaded as one
+  claim. The day's meeting total is no longer split into several pieces.
+- A meeting rejoined more than 5 minutes after the last heartbeat is still a
+  new meeting; a meeting that ended during the restart is still closed at the
+  old heartbeat (no inflated downtime).
+- Tests: `tests/test_meeting_restart_resume.py` (5) — reopen same row/notes,
+  wrong provider / old gap ignored, tracker resumes or starts new, quit stops
+  the tracker before the network clock-out. Full suite: 1372 passed, 4
+  subtests.
 
 ## 97. Quit ends the meeting opened on the phone (2026-12-15)
 
@@ -4917,3 +4925,46 @@ running meeting's `attendanceId` returns `clockOutSource: meeting` and ends it
 - Tests: `tests/test_meeting_quit_clockout.py` (10) — DTO parsing, meeting
   then project order, no double close, no/absent/failed meeting read, refused
   clock-out, overtime quit, single read. Full suite: 1381 passed, 4 subtests.
+
+## 98. A browser meeting ends within seconds of closing its tab (2026-12-15)
+
+### Report
+
+The employee closed the Google Meet tab and the meeting stayed "active" in the
+app for two more minutes: the log showed session #76 running 14:27:33 →
+14:41:50 and "Detected meeting ended" only at 14:43:52. When the tab is closed
+the UI Automation tab reader answers with no matching tab, but that answer
+looked exactly like any other empty tick to `MeetingDetector`, so it waited the
+full `grace_seconds` (120 s) before closing the session.
+
+### Decision
+
+- `detect_background_meeting_state(...)` returns `(signal, confirmed_absent)`;
+  `detect_background_meeting(...)` stays as a wrapper returning only the
+  signal. `confirmed_absent` is `True` only when a browser meeting is active,
+  the tab reader answered with a list that has no matching provider tab, **and**
+  the browser executable no longer holds the microphone. A microphone still
+  held by the browser (another tab recording), an unreadable reader (`None`) or
+  a matching tab all keep the old behaviour.
+- `MeetingDetector` takes `absent_confirm_seconds`
+  (`MEETING_ABSENT_CONFIRM_SECONDS = 10`) and `update(now, signal, *,
+  confirmed_absent=False)`. On confirmed absence the meeting ends once
+  `now - absent_since >= absent_confirm_seconds` (the countdown starts at the
+  last sighting) or the normal grace has elapsed, whichever is first; it is
+  closed at `last_seen_ts` and announced as before. Any real sighting resets
+  the countdown, and without the flag the full `grace_seconds` applies.
+- `ActivityTracker._evaluate_meeting_detection()` passes the flag through.
+
+### Consequences
+
+- Closing the meeting tab ends the session on the next two 5-second ticks
+  (~10 s) instead of 120 s, and the "meeting ended" notification fires at the
+  same time.
+- Ambiguous evidence (browser still capturing audio, tab reader unavailable)
+  still waits the full grace, so a live call is never cut short by one empty
+  reading; a meeting whose tab is gone but whose browser kept the microphone
+  ends after the short confirmation too.
+- Tests: `tests/test_meeting_prompt_end.py` (5) — flag conditions, short
+  confirmation vs full grace, interrupted confirmation restarts the countdown,
+  end-to-end tracker closes within ~10 s of the tab closing. Full suite: 1386
+  passed, 4 subtests.

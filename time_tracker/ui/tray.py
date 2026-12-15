@@ -565,6 +565,9 @@ class TrayApp:
         self._reauth_lock = threading.Lock()
         self._reauth_in_progress = False
         self._quit_in_progress = False
+        #: Set once the tracker loop was stopped for a quit and its open
+        #: sessions were closed locally; ``_finish_quit`` must not stop it twice.
+        self._tracker_stopped = False
         #: Quit reads the running meeting once from the Server, even when both
         #: quit paths (plain and quit-during-overtime) run. The ids it closed
         #: are kept so a stale hub snapshot cannot close the same row twice.
@@ -5058,6 +5061,24 @@ class TrayApp:
         except Exception as exc:
             logger.warning("Quit: could not upload segments after the meeting clock-out: %s", exc)
 
+    def _stop_tracker_for_quit(self) -> None:
+        """Stop the tracker loop and close its open sessions before any network call.
+
+        The quit path used to clock out on the network first. During an in-app
+        update the installer terminated the process while that call was in
+        flight, so ``tracker.stop()`` never ran: the meeting session stayed
+        open in SQLite and the next start closed it as an orphan at its last
+        heartbeat, splitting one call in two. Closing locally first makes the
+        quit safe even when the process is killed mid-exit.
+        """
+        if self._tracker_stopped:
+            return
+        self._tracker_stopped = True
+        try:
+            self.tracker.stop()
+        except Exception as exc:
+            logger.warning("Quit: could not stop the tracker cleanly: %s", exc)
+
     def _clock_out_before_quit(self) -> None:
         """Close the open attendance, then let the process go.
 
@@ -5077,6 +5098,9 @@ class TrayApp:
         the next start explains it — "You were clocked out when TTS closed" and
         the way back to a clock-in — instead of looking like a finished day.
         """
+        # Close local sessions first: an installer can kill this process while
+        # the network clock-out below is still in flight.
+        self._stop_tracker_for_quit()
         self._clock_out_live_meeting_before_quit()
         if self.api_client is None:
             return
@@ -5152,6 +5176,9 @@ class TrayApp:
         """
         closed = False
         try:
+            # Local sessions close before the network stop below: the updater
+            # can terminate this process mid-exit.
+            self._stop_tracker_for_quit()
             self._clock_out_live_meeting_before_quit()
             active = self._active_overtime()
             if active is not None:
@@ -5174,7 +5201,7 @@ class TrayApp:
     def _finish_quit(self) -> None:
         self._server_poll_stop_event.set()
         self._away_watch_stop_event.set()
-        self.tracker.stop()
+        self._stop_tracker_for_quit()
         # Release the cached SQLite handle (PERF-02) so the WAL is checkpointed
         # and the file is not left open while the process exits.
         try:

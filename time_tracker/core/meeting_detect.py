@@ -78,6 +78,12 @@ MIC_CONFIRMED_MIN_SECONDS = 0
 #: search, a voice-note tab) still ends the meeting instead of running for
 #: ever (audit F3).
 BROWSER_MIC_HOLD_GRACE_SECONDS = 900
+#: How long a browser meeting must stay confirmed gone (tab reader answered
+#: with no matching tab and the browser no longer holds the microphone) before
+#: it is ended. Two consecutive ticks: fast enough that closing the meeting tab
+#: is noticed almost at once, long enough that one empty UI Automation reading
+#: cannot end a call that is still running.
+MEETING_ABSENT_CONFIRM_SECONDS = 10
 #: Native meeting clients (``surface == "app"``: zoom.exe, ms-teams.exe,
 #: discord.exe, slack.exe, …) do not hold a capture session outside an active
 #: call or meeting, so their microphone hold has **no time limit**: the meeting
@@ -674,6 +680,32 @@ def detect_background_meeting(
 ) -> MeetingSignal | None:
     """Detect a meeting from the foreground window, any open window, or mic usage.
 
+    Compatibility wrapper around :func:`detect_background_meeting_state` that
+    returns only the signal; the tracker also needs the "confirmed absent"
+    flag to end a browser meeting as soon as its tab is closed.
+    """
+    signal, _confirmed_absent = detect_background_meeting_state(
+        foreground_app,
+        foreground_title,
+        active_signal=active_signal,
+        windows=windows,
+        mic_apps=mic_apps,
+        browser_tabs=browser_tabs,
+    )
+    return signal
+
+
+def detect_background_meeting_state(
+    foreground_app: str,
+    foreground_title: str,
+    *,
+    active_signal: MeetingSignal | None = None,
+    windows: Sequence[tuple[str, str]] | None = None,
+    mic_apps: Sequence[str] | set[str] | Callable[[], set[str]] | None = None,
+    browser_tabs: Mapping[str, Sequence[str]] | Callable[[], Mapping[str, Sequence[str]] | None] | None = None,
+) -> tuple[MeetingSignal | None, bool]:
+    """Detect a meeting from the foreground window, any open window, or mic usage.
+
     1. Foreground window matches ``detect_meeting``.
     2. Any visible open window matches ``detect_meeting`` (covers Alt-Tab,
        second monitor, and screen sharing from another app).
@@ -694,6 +726,12 @@ def detect_background_meeting(
        ``title_seen=False`` for as long as it holds it (native meeting clients
        do not capture audio outside a call); the detector never expires it on
        time and ends it as soon as the microphone is released.
+
+    The second element of the return value is ``True`` only when a browser
+    meeting is **confirmed gone**: the tab reader answered with no matching
+    tab and the browser no longer holds the microphone. The detector uses it to
+    end the meeting after the short absent confirmation instead of waiting the
+    full ``grace_seconds``.
 
     ``mic_apps`` may be a collection of executables or a zero-argument
     callable. The callable is invoked lazily, only once a meeting-shaped
@@ -738,7 +776,7 @@ def detect_background_meeting(
     if fg_signal is not None:
         accepted = _with_mic(fg_signal)
         if accepted is not None:
-            return accepted
+            return accepted, False
 
     open_windows = enumerate_open_windows() if windows is None else windows
     for app, title in open_windows:
@@ -747,7 +785,7 @@ def detect_background_meeting(
             continue
         accepted = _with_mic(sig)
         if accepted is not None:
-            return accepted
+            return accepted, False
 
     if active_signal is not None:
         if active_signal.surface == "browser":
@@ -765,16 +803,21 @@ def detect_background_meeting(
                         continue
                     accepted = _with_mic(tab_signal)
                     if accepted is not None:
-                        return accepted
-                return None
+                        return accepted, False
+                # The tab reader answered and no meeting tab is open. If the
+                # browser still holds the microphone it may just be another
+                # tab recording, so keep the normal grace; if it does not, the
+                # call is confirmed gone and the detector may end it quickly.
+                still_holding = active_signal.app_name.lower() in _held_apps()
+                return None, not still_holding
             # The exact tab reader could not answer: fall back to the meeting
             # executable's own microphone, bounded by the detector.
         if active_signal.app_name.lower() in _held_apps():
             # Only the meeting's own executable (audit F3): another app holding
             # the microphone says nothing about this call.
-            return replace(active_signal, mic_confirmed=True, title_seen=False)
+            return replace(active_signal, mic_confirmed=True, title_seen=False), False
 
-    return None
+    return None, False
 
 
 def meeting_provider_for(context: str | None) -> str | None:
@@ -828,7 +871,10 @@ class MeetingDetector:
     * a browser meeting kept alive by an **open background tab** arrives with
       ``title_seen=True`` on every tick the tab exists, so it has no time limit
       and ends after ``grace_seconds`` the moment the tab is closed or
-      navigated away;
+      navigated away — unless the caller confirms the absence (tab reader
+      answered with no matching tab and the browser let go of the microphone),
+      in which case it ends after the short
+      :data:`MEETING_ABSENT_CONFIRM_SECONDS` instead of the full grace;
     * a different provider while one is already recorded does not start a second
       meeting — the first one simply keeps running until it disappears.
     """
@@ -839,11 +885,13 @@ class MeetingDetector:
         grace_seconds: int = 120,
         mic_min_seconds: int = MIC_CONFIRMED_MIN_SECONDS,
         mic_hold_seconds: int = BROWSER_MIC_HOLD_GRACE_SECONDS,
+        absent_confirm_seconds: int = MEETING_ABSENT_CONFIRM_SECONDS,
     ) -> None:
         self.min_seconds = max(1, int(min_seconds))
         self.grace_seconds = max(0, int(grace_seconds))
         self.mic_min_seconds = max(1, int(mic_min_seconds))
         self.mic_hold_seconds = max(0, int(mic_hold_seconds))
+        self.absent_confirm_seconds = max(0, int(absent_confirm_seconds))
         self._candidate: MeetingSignal | None = None
         self._candidate_since: int = 0
         self._candidate_mic: bool = False
@@ -852,6 +900,7 @@ class MeetingDetector:
         self._active_since: int = 0
         self._last_seen: int = 0
         self._last_title_seen: int = 0
+        self._absent_since: int = 0
 
     # -- read-only state -------------------------------------------------
     @property
@@ -896,9 +945,25 @@ class MeetingDetector:
         self._active_since = 0
         self._last_seen = 0
         self._last_title_seen = 0
+        self._absent_since = 0
 
-    def update(self, now_ts: int, signal: MeetingSignal | None) -> list[MeetingTransition]:
-        """Feed one observation; return at most one transition."""
+    def update(
+        self,
+        now_ts: int,
+        signal: MeetingSignal | None,
+        *,
+        confirmed_absent: bool = False,
+    ) -> list[MeetingTransition]:
+        """Feed one observation; return at most one transition.
+
+        ``confirmed_absent`` is the caller's confirmation that an active
+        browser meeting is really gone (the tab reader answered with no
+        matching tab and the browser no longer holds the microphone). After
+        :data:`MEETING_ABSENT_CONFIRM_SECONDS` of continuous confirmation the
+        meeting ends at its last sighting instead of waiting ``grace_seconds``.
+        Without it the full grace still applies, so an empty reading or a
+        microphone held by another tab cannot cut a live call short.
+        """
         now = int(now_ts)
 
         # A signal that is only the microphone holding an already-active meeting
@@ -919,6 +984,21 @@ class MeetingDetector:
 
         if signal is None:
             if self._active is not None:
+                if confirmed_absent:
+                    if self._absent_since == 0:
+                        # The absence started when the meeting was last seen,
+                        # not when the first empty tick happened to arrive.
+                        self._absent_since = self._last_seen or now
+                    if (
+                        now - self._absent_since >= self.absent_confirm_seconds
+                        or now - self._last_seen >= self.grace_seconds
+                    ):
+                        ended = self._active
+                        end_ts = max(self._active_since, self._last_seen)
+                        self.reset()
+                        return [MeetingTransition("end", ended, end_ts)]
+                    return []
+                self._absent_since = 0
                 if now - self._last_seen >= self.grace_seconds:
                     ended = self._active
                     end_ts = max(self._active_since, self._last_seen)
@@ -932,6 +1012,7 @@ class MeetingDetector:
             self._candidate_title_seen = 0
             return []
 
+        self._absent_since = 0
         self._last_seen = now
         if signal.title_seen:
             self._last_title_seen = now

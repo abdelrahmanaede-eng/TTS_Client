@@ -31,7 +31,7 @@ from time_tracker.core.meeting_detect import (
     MeetingTransition,
     active_microphone_apps,
     context_label,
-    detect_background_meeting,
+    detect_background_meeting_state,
     detect_meeting,
     enumerate_open_windows,
 )
@@ -56,6 +56,12 @@ SLEEP_WAKE_THRESHOLD_SECONDS = 300.0
 CLOCK_BACK_LOG_SECONDS = 2.0
 WORKSTATION_LOCK_IDLE_FLOOR_SECONDS = 1800.0
 ACTIVE_CHECK_TIMEOUT_SECONDS = 60
+#: A meeting detected again within this many seconds of an auto meeting session
+#: the previous run closed (restart/update) continues that same session instead
+#: of starting a second one. Bounded so a call rejoined much later is its own
+#: meeting, and the orphan row is still closed at its heartbeat when the call
+#: is gone on the next start.
+MEETING_RESTART_RESUME_GRACE_SECONDS = 300
 
 # Clock-in state derived from the authoritative Server attendance record.
 CLOCK_STATE_NOT_STARTED = "not_started"
@@ -1162,6 +1168,13 @@ class ActivityTracker:
     def _finalize_stop(self) -> None:
         """Close open sessions on the owner thread (P1-10)."""
         close_ts = int(self._time_fn())
+        # A meeting that was still on screen is closed at its last seen tick,
+        # not at the last keyboard/mouse event (listening in a call can be
+        # silent for a long time). The rest keep the old auto cut-off.
+        try:
+            self._close_auto_meeting(close_ts, announce=False)
+        except Exception as exc:
+            logger.debug("Could not close the auto meeting on stop: %s", exc)
         closed_count = self.db.close_all_open_sessions(close_ts, auto_end_ts=self._last_input_ts)
         logger.info("Tracker stopped. Closed %d open sessions.", closed_count)
 
@@ -1571,6 +1584,7 @@ class ActivityTracker:
 
         app_name, window_title = self.get_current_active_window_info()
         signal: MeetingSignal | None = None
+        confirmed_absent = False
         try:
             open_windows = self._enumerate_windows_fn()
         except Exception:
@@ -1583,7 +1597,7 @@ class ActivityTracker:
             # WASAPI enumeration no longer runs on every tick (audit F6). The
             # browser-tab reader is likewise only consulted for an active
             # browser meeting whose title is not on screen (audit F3).
-            signal = detect_background_meeting(
+            signal, confirmed_absent = detect_background_meeting_state(
                 fg_app,
                 window_title,
                 active_signal=self._meeting_detector.active_signal,
@@ -1594,8 +1608,11 @@ class ActivityTracker:
         except Exception as exc:  # pragma: no cover - pure function
             logger.debug("Meeting detection failed: %s", exc)
             signal = None
+            confirmed_absent = False
 
-        for transition in self._meeting_detector.update(now_ts, signal):
+        for transition in self._meeting_detector.update(
+            now_ts, signal, confirmed_absent=confirmed_absent
+        ):
             if transition.action == "start":
                 self._start_auto_meeting(transition)
             elif transition.action == "end":
@@ -1605,6 +1622,29 @@ class ActivityTracker:
         """Record the detected meeting as a local ``meeting`` session."""
         signal = transition.signal
         if signal is None:
+            return
+        # A quick restart (update, reinstall, crash recovery) closes the open
+        # meeting at its last heartbeat and the detector starts again from
+        # scratch; resuming the same row keeps one call as one session with
+        # its original start, instead of several short meetings with gaps.
+        try:
+            resumed = self.db.reopen_recent_meeting_session(
+                provider=signal.provider,
+                now_ts=int(transition.ts),
+                max_gap_seconds=MEETING_RESTART_RESUME_GRACE_SECONDS,
+            )
+        except Exception as exc:
+            logger.debug("Could not check for a resumable meeting session: %s", exc)
+            resumed = None
+        if resumed:
+            logger.info(
+                "Meeting resumed after restart: %s (session #%s since %s, closed at %s by the restart).",
+                signal.describe(),
+                resumed.get("id"),
+                resumed.get("start_ts"),
+                resumed.get("resumed_from_end_ts"),
+            )
+            self._refresh_metrics(force=True)
             return
         note = t(
             "meeting_note_auto",
