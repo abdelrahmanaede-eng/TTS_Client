@@ -642,26 +642,49 @@ def test_background_meeting_detected_during_alt_tab_and_mic_usage() -> None:
     assert sig is not None
     assert sig.provider == "Google Meet"
 
-    # User switched Chrome tab while still holding the mic in an active meeting
+    # User switched Chrome tab while still holding the mic in an active meeting;
+    # the Meet tab is still open in the background of the same window (audit F3:
+    # the tab list, read through UI Automation, is what keeps the call alive).
     kept = detect_background_meeting(
         "chrome.exe",
         "Jira Board - Google Chrome",
         active_signal=MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser"),
         windows=[("chrome.exe", "Jira Board - Google Chrome")],
         mic_apps={"chrome.exe"},
+        browser_tabs={
+            "chrome.exe": ["Jira Board - Google Chrome", "Meet - abc-defg-hij - Google Chrome"]
+        },
     )
     assert kept is not None
     assert kept.provider == "Google Meet"
+    assert kept.title_seen is True
 
-    # Mic released and no meeting window open -> None
-    ended = detect_background_meeting(
+    # The Meet tab is closed: the microphone held for another tab no longer
+    # keeps the meeting alive -> None (ends after grace).
+    closed = detect_background_meeting(
+        "chrome.exe",
+        "Jira Board - Google Chrome",
+        active_signal=MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser"),
+        windows=[("chrome.exe", "Jira Board - Google Chrome")],
+        mic_apps={"chrome.exe"},
+        browser_tabs={"chrome.exe": ["Jira Board - Google Chrome", "WhatsApp - Google Chrome"]},
+    )
+    assert closed is None
+
+    # Mic released but the Meet tab is still open -> still a sighting
+    tab_only = detect_background_meeting(
         "chrome.exe",
         "Jira Board - Google Chrome",
         active_signal=MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser"),
         windows=[("chrome.exe", "Jira Board - Google Chrome")],
         mic_apps=set(),
+        browser_tabs={
+            "chrome.exe": ["Jira Board - Google Chrome", "Meet - abc-defg-hij - Google Chrome"]
+        },
     )
-    assert ended is None
+    # The tab is still there even without the mic: a matching tab is a title
+    # sighting, exactly like a visible meeting window.
+    assert tab_only is not None and tab_only.title_seen is True
 
 
 def test_tracker_keeps_meeting_alive_during_screen_share_and_fires_callbacks(tmp_path) -> None:
@@ -674,6 +697,9 @@ def test_tracker_keeps_meeting_alive_during_screen_share_and_fires_callbacks(tmp
 
     open_windows: list[tuple[str, str]] = [("chrome.exe", "Meet - abc-defg-hij - Google Chrome")]
     mic_apps: set[str] = {"chrome.exe"}
+    browser_tabs: dict[str, list[str]] = {
+        "chrome.exe": ["Meet - abc-defg-hij - Google Chrome"]
+    }
     started_events: list[tuple[str, int]] = []
     ended_events: list[int] = []
 
@@ -697,6 +723,7 @@ def test_tracker_keeps_meeting_alive_during_screen_share_and_fires_callbacks(tmp
         get_window_title_fn=lambda _hwnd=None: clock.title,
         enumerate_windows_fn=lambda: list(open_windows),
         active_mic_apps_fn=lambda: set(mic_apps),
+        get_browser_tabs_fn=lambda: {exe: list(names) for exe, names in browser_tabs.items()},
     )
     tracker.set_remote_work_snapshot(
         attendance_id="900",
@@ -716,16 +743,20 @@ def test_tracker_keeps_meeting_alive_during_screen_share_and_fires_callbacks(tmp
     assert started_events[0][0] == "Google Meet"
     assert tracker.is_meeting_active()
 
-    # 2. User switches to VS Code to share screen; Chrome tab changed, but mic is still active
+    # 2. User switches to VS Code to share screen; Chrome's visible tab is no
+    #    longer Meet, but the Meet tab is still open in the background (tab list)
     clock.app = "Code.exe"
     clock.title = "main.py - Visual Studio Code"
     open_windows = [("Code.exe", "main.py - Visual Studio Code")]
+    browser_tabs["chrome.exe"] = ["Jira Board - Google Chrome", "Meet - abc-defg-hij - Google Chrome"]
     _run(tracker, clock, 30, step=5)
     assert tracker.is_meeting_active()
     assert not ended_events
 
-    # 3. User closes Meet (mic released) and stays away past grace_seconds (15s) -> meeting ends
+    # 3. User closes Meet (tab gone, mic released) and stays away past
+    #    grace_seconds (15s) -> meeting ends
     mic_apps.clear()
+    browser_tabs["chrome.exe"] = ["Jira Board - Google Chrome"]
     _run(tracker, clock, 25, step=5)
     assert not tracker.is_meeting_active()
     assert len(ended_events) == 1

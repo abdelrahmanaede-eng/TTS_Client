@@ -45,6 +45,15 @@ def _no_real_desktop(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         "time_tracker.core.tracker.active_microphone_apps", lambda: set(), raising=True
     )
+    # The background browser-tab reader talks to real browser windows through
+    # UI Automation; a meeting tab left open on the developer's machine would
+    # otherwise keep a test meeting alive. Tests that need tabs inject their
+    # own ``get_browser_tabs_fn`` / ``browser_tabs`` mapping.
+    monkeypatch.setattr(
+        "time_tracker.core.browser_tabs.get_browser_tab_titles",
+        lambda *_args, **_kwargs: {},
+        raising=True,
+    )
 
 
 class _ClosingTemporaryDirectory(tempfile.TemporaryDirectory):

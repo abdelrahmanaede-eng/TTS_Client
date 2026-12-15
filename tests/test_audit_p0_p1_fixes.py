@@ -7,9 +7,12 @@ Each test names the finding it guards:
 * F2  the foreground window title is re-read on every tick, even when the HWND
       did not change (browser tab switch inside the same window);
 * F3  an active meeting is kept alive by the microphone only when the meeting's
-      own executable holds it; a browser hold is bounded (15 minutes without a
-      matching title) and a native client's hold lasts while it holds the
-      microphone, with no time limit;
+      own executable holds it; a **browser** meeting is kept alive exactly as
+      long as its tab exists — visible in the window title or in the background
+      tab list read through UI Automation — and ends after ``grace_seconds``
+      when the tab is closed/navigated away (even if the browser still holds
+      the microphone); a **native** client's microphone hold lasts while it
+      holds the microphone, with no time limit;
 * F6  pre-join / lobby / sign-in pages never start a meeting, and the WASAPI
       probe runs lazily (only when a meeting-shaped window or an active meeting
       needs it);
@@ -84,6 +87,7 @@ def _make_tracker(
     windows_fn,
     mic_fn,
     app_fn=None,
+    browser_tabs_fn=None,
     meeting_min: int = 10,
     meeting_grace: int = 3,
 ) -> tuple[ActivityTracker, Database]:
@@ -112,6 +116,9 @@ def _make_tracker(
         get_window_title_fn=lambda _hwnd=None: clock.title,
         enumerate_windows_fn=windows_fn,
         active_mic_apps_fn=mic_fn,
+        # Never touch the real UI Automation reader in a test: the default is a
+        # successful scan that sees no browser tabs.
+        get_browser_tabs_fn=browser_tabs_fn or (lambda: {}),
     )
     tracker.set_remote_work_snapshot(
         attendance_id="900",
@@ -178,7 +185,8 @@ def test_active_meeting_is_not_kept_alive_by_another_apps_microphone() -> None:
     assert kept is None
 
 
-def test_active_meeting_is_kept_by_its_own_microphone_without_a_title() -> None:
+def test_active_browser_meeting_is_kept_alive_by_its_background_tab() -> None:
+    """F3: the meeting tab is still open in the window's tab list."""
     active = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
     kept = detect_background_meeting(
         "chrome.exe",
@@ -186,11 +194,72 @@ def test_active_meeting_is_kept_by_its_own_microphone_without_a_title() -> None:
         active_signal=active,
         windows=[("chrome.exe", "Jira Board - Google Chrome")],
         mic_apps={"chrome.exe"},
+        browser_tabs={
+            "chrome.exe": ["Jira Board - Google Chrome", "Meet - abc-defg-hij - Google Meet"]
+        },
+    )
+    assert kept is not None
+    assert kept.provider == "Google Meet"
+    assert kept.title_seen is True
+    assert kept.mic_confirmed is True
+
+
+def test_browser_meeting_ends_when_the_tab_list_has_no_meeting_tab() -> None:
+    """F3: tabs were read and none is the meeting -> no mic-only keep-alive."""
+    active = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
+    gone = detect_background_meeting(
+        "chrome.exe",
+        "Jira Board - Google Chrome",
+        active_signal=active,
+        windows=[("chrome.exe", "Jira Board - Google Chrome")],
+        mic_apps={"chrome.exe"},  # the browser still holds the mic (WhatsApp voice note)
+        browser_tabs={
+            "chrome.exe": ["Jira Board - Google Chrome", "WhatsApp - Google Chrome"]
+        },
+    )
+    assert gone is None
+
+
+def test_a_tab_of_another_provider_does_not_take_over_the_meeting() -> None:
+    """F3: a Zoom tab in the same browser is a different meeting, not this one."""
+    active = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
+    other = detect_background_meeting(
+        "chrome.exe",
+        "Jira Board - Google Chrome",
+        active_signal=active,
+        windows=[("chrome.exe", "Jira Board - Google Chrome")],
+        mic_apps={"chrome.exe"},
+        browser_tabs={"chrome.exe": ["Zoom Meeting", "Jira Board - Google Chrome"]},
+    )
+    assert other is None
+
+
+def test_browser_meeting_falls_back_to_the_bounded_mic_hold_when_tabs_are_unreadable() -> None:
+    """F3: reader unavailable (None) -> own-executable mic hold, title_seen=False."""
+    active = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
+    kept = detect_background_meeting(
+        "chrome.exe",
+        "Jira Board - Google Chrome",
+        active_signal=active,
+        windows=[("chrome.exe", "Jira Board - Google Chrome")],
+        mic_apps={"chrome.exe"},
+        browser_tabs=lambda: None,
     )
     assert kept is not None
     assert kept.provider == "Google Meet"
     assert kept.mic_confirmed is True
     assert kept.title_seen is False
+
+    # No microphone either -> nothing keeps it alive.
+    released = detect_background_meeting(
+        "chrome.exe",
+        "Jira Board - Google Chrome",
+        active_signal=active,
+        windows=[("chrome.exe", "Jira Board - Google Chrome")],
+        mic_apps=set(),
+        browser_tabs=lambda: None,
+    )
+    assert released is None
 
 
 def test_browser_mic_only_hold_expires_after_the_configured_bound() -> None:
@@ -219,12 +288,13 @@ def test_browser_mic_only_hold_expires_after_the_configured_bound() -> None:
     assert detector.active_signal is None
 
 
-def test_browser_mic_hold_survives_ten_minutes_and_resets_when_the_title_returns() -> None:
-    """F3, browser: a 10-minute screen-share / tab switch keeps the call alive.
+def test_browser_mic_fallback_hold_survives_ten_minutes_and_resets_when_the_title_returns() -> None:
+    """F3, fallback (tab reader unavailable): a 10-minute screen-share stays alive.
 
-    The hold is 15 minutes from the last matching title, and a title that
-    reappears restarts that 15 minutes (the timer resets, it does not expire
-    early from the first sighting).
+    This is the bounded hold the detector applies to a ``title_seen=False``
+    browser signal — the path used only when UI Automation could not read the
+    tabs. The hold is 15 minutes from the last matching title, and a title that
+    reappears restarts that 15 minutes.
     """
     detector = MeetingDetector(min_seconds=10, grace_seconds=3)
     assert detector.mic_hold_seconds == 900
@@ -269,7 +339,7 @@ def test_browser_mic_hold_survives_ten_minutes_and_resets_when_the_title_returns
     assert detector.active_signal is None
 
 
-def test_browser_meeting_ends_after_fifteen_minutes_without_a_title() -> None:
+def test_browser_mic_fallback_hold_ends_after_fifteen_minutes_without_a_title() -> None:
     detector = MeetingDetector(min_seconds=10, grace_seconds=3)
     title = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
     hold = MeetingSignal(
@@ -372,32 +442,100 @@ def test_tracker_keeps_a_minimised_native_meeting_alive_until_the_mic_is_release
     assert not tracker.is_meeting_active()
 
 
-def test_tracker_ends_a_meeting_when_a_browser_keeps_the_mic_for_another_reason(
+def test_tracker_keeps_a_browser_meeting_alive_while_its_tab_is_in_the_background(
     tmp_path: Path,
 ) -> None:
-    """F3 end to end: a lingering browser capture handle ends the meeting at 15 min."""
+    """F3: the user shares the screen / switches tabs for an hour; the tab is open."""
+    clock = _Clock()
+    clock.app = "chrome.exe"
+    clock.title = "Meet - abc-defg-hij - Google Chrome"
+    windows = [("chrome.exe", "Meet - abc-defg-hij - Google Chrome")]
+    mic = {"chrome.exe"}
+    tabs = {"chrome.exe": ["Meet - abc-defg-hij - Google Chrome"]}
+    tracker, _db = _make_tracker(
+        tmp_path,
+        clock,
+        windows_fn=lambda: list(windows),
+        mic_fn=lambda: set(mic),
+        browser_tabs_fn=lambda: {exe: list(names) for exe, names in tabs.items()},
+    )
+
+    _run(tracker, clock, 15)
+    assert tracker.is_meeting_active()
+
+    # Another tab becomes the visible one in the same browser window (screen
+    # share, checking Jira, ...). The meeting tab is still in the tab list, so
+    # the meeting stays alive for as long as it is open — no time limit.
+    clock.title = "Jira Board - Google Chrome"
+    windows[:] = [("chrome.exe", "Jira Board - Google Chrome")]
+    tabs["chrome.exe"] = ["Jira Board - Google Chrome", "Meet - abc-defg-hij - Google Meet"]
+    _run(tracker, clock, 3600)
+    assert tracker.is_meeting_active()
+
+
+def test_tracker_ends_a_browser_meeting_as_soon_as_the_meeting_tab_is_gone(
+    tmp_path: Path,
+) -> None:
+    """F3: tab closed / navigated away -> ends after grace even with the mic held."""
+    clock = _Clock()
+    clock.app = "chrome.exe"
+    clock.title = "Meet - abc-defg-hij - Google Chrome"
+    windows = [("chrome.exe", "Meet - abc-defg-hij - Google Chrome")]
+    mic = {"chrome.exe"}
+    tabs = {"chrome.exe": ["Meet - abc-defg-hij - Google Chrome"]}
+    ended: list[int] = []
+    tracker, _db = _make_tracker(
+        tmp_path,
+        clock,
+        windows_fn=lambda: list(windows),
+        mic_fn=lambda: set(mic),
+        browser_tabs_fn=lambda: {exe: list(names) for exe, names in tabs.items()},
+    )
+    tracker.on_meeting_ended = lambda _signal, ts: ended.append(ts)
+
+    _run(tracker, clock, 15)
+    assert tracker.is_meeting_active()
+
+    # The meeting tab is closed (or navigated away); the browser still holds
+    # the microphone for a WhatsApp voice note in another tab. No 60 s / 900 s
+    # hold: the meeting ends on the very next tick (grace 3 s < tick 5 s).
+    clock.title = "WhatsApp - Google Chrome"
+    windows[:] = [("chrome.exe", "WhatsApp - Google Chrome")]
+    tabs["chrome.exe"] = ["WhatsApp - Google Chrome", "Jira Board - Google Chrome"]
+    last_seen_wall = int(clock.wall)
+    _run(tracker, clock, 5)
+    assert not tracker.is_meeting_active()
+    assert ended == [last_seen_wall]
+
+
+def test_tracker_browser_fallback_hold_is_bounded_when_the_tab_reader_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    """F3: without the exact reader, the own-executable mic hold is capped at 15 min."""
     clock = _Clock()
     clock.app = "chrome.exe"
     clock.title = "Meet - abc-defg-hij - Google Chrome"
     windows = [("chrome.exe", "Meet - abc-defg-hij - Google Chrome")]
     mic = {"chrome.exe"}
     tracker, _db = _make_tracker(
-        tmp_path, clock, windows_fn=lambda: list(windows), mic_fn=lambda: set(mic)
+        tmp_path,
+        clock,
+        windows_fn=lambda: list(windows),
+        mic_fn=lambda: set(mic),
+        browser_tabs_fn=lambda: None,  # UI Automation could not answer
     )
 
     _run(tracker, clock, 15)
     assert tracker.is_meeting_active()
 
-    # The call ends; the tab switches to Jira, but the browser still holds the
-    # microphone (dictation / voice note). A 10-minute screen-share / tab switch
-    # is inside the browser hold, so the meeting is kept alive...
+    # Tab switched, browser still holds the mic, reader unavailable: the
+    # bounded fallback keeps the call alive for 10 minutes...
     clock.title = "Jira Board - Google Chrome"
     windows[:] = [("chrome.exe", "Jira Board - Google Chrome")]
     _run(tracker, clock, 600)
     assert tracker.is_meeting_active()
 
-    # ...but the hold is bounded: after 15 minutes without a meeting title the
-    # meeting ends even though the microphone is still held.
+    # ...and ends it once 15 minutes pass without a matching title.
     _run(tracker, clock, 330)
     assert not tracker.is_meeting_active()
 
@@ -676,3 +814,68 @@ def test_record_input_event_without_a_remote_session_is_still_atomic(tmp_path: P
     assert db.get_input_events_with_apps(0, 2_000_000_000) == [(1_700_000_200, "Code.exe")]
     conn = db._get_connection()
     assert conn.in_transaction is False
+
+
+# ---------------------------------------------------------------------------
+# browser_tabs — the UI Automation reader is lazy, bounded and never raises
+# ---------------------------------------------------------------------------
+
+from time_tracker.core import browser_tabs  # noqa: E402
+
+# Saved before the autouse fixture replaces the module attribute, so these
+# tests can exercise the real reader's safety paths.
+_REAL_GET_BROWSER_TAB_TITLES = browser_tabs.get_browser_tab_titles
+
+
+def test_browser_tab_reader_is_none_off_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(browser_tabs, "os", SimpleNamespace(name="posix"))
+    assert browser_tabs.visible_browser_windows(["chrome.exe"]) == []
+    assert browser_tabs._scan(["chrome.exe"]) is None
+    assert _REAL_GET_BROWSER_TAB_TITLES(["chrome.exe"]) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UI Automation")
+def test_browser_tab_reader_returns_none_when_com_is_unavailable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(browser_tabs, "_ensure_com", lambda: False)
+    assert browser_tabs._scan(["chrome.exe"]) is None
+    assert _REAL_GET_BROWSER_TAB_TITLES(["chrome.exe"], timeout_seconds=None) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UI Automation")
+def test_browser_tab_reader_returns_empty_mapping_without_browser_windows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(browser_tabs, "_ensure_com", lambda: True)
+    monkeypatch.setattr(
+        browser_tabs, "visible_browser_windows", lambda executables=None: []
+    )
+    # A successful scan with no browser windows is {} — distinct from None
+    # ("could not read"), which is what selects the bounded fallback.
+    assert browser_tabs._scan(["chrome.exe"]) == {}
+    assert _REAL_GET_BROWSER_TAB_TITLES(["chrome.exe"], timeout_seconds=None) == {}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows UI Automation")
+def test_browser_tab_reader_times_out_without_blocking_the_caller(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import time as _time
+
+    def _slow(_executables=None):
+        _time.sleep(0.6)
+        return {"chrome.exe": ["Meet - abc-defg-hij"]}
+
+    monkeypatch.setattr(browser_tabs, "_scan", _slow)
+    started = _time.monotonic()
+    result = _REAL_GET_BROWSER_TAB_TITLES(["chrome.exe"], timeout_seconds=0.05)
+    elapsed = _time.monotonic() - started
+    assert result is None
+    assert elapsed < 0.4  # the caller was not held for the hung scan
+    # Let the daemon worker finish before the next test uses the reader.
+    deadline = _time.monotonic() + 2.0
+    while browser_tabs._scan_thread is not None and browser_tabs._scan_thread.is_alive():
+        if _time.monotonic() > deadline:
+            break
+        _time.sleep(0.02)

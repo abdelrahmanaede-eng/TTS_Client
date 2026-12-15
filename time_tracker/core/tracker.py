@@ -15,7 +15,7 @@ import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Mapping, Sequence
 
 from time_tracker.core.calculator import (
     AppUsageItem,
@@ -368,6 +368,7 @@ class ActivityTracker:
         get_window_title_fn: Callable[[int | None], str] | None = None,
         enumerate_windows_fn: Callable[[], list[tuple[str, str]]] | None = None,
         active_mic_apps_fn: Callable[[], set[str]] | None = None,
+        get_browser_tabs_fn: Callable[[], Mapping[str, Sequence[str]] | None] | None = None,
     ) -> None:
         self.db = db
         self.config = config
@@ -388,6 +389,11 @@ class ActivityTracker:
         self._get_window_title_fn = get_window_title_fn or get_active_window_title
         self._enumerate_windows_fn = enumerate_windows_fn or enumerate_open_windows
         self._active_mic_apps_fn = active_mic_apps_fn or active_microphone_apps
+        # Lazy reader of open browser tab names (Windows UI Automation). None
+        # means "use the real reader inside detect_background_meeting"; it is
+        # only ever called while a browser meeting is active and its title is
+        # not visible (audit F3).
+        self._get_browser_tabs_fn = get_browser_tabs_fn
 
         # Smart meeting detection (local only). The state machine is pure; the
         # tracker owns the session it creates and closes.
@@ -1574,13 +1580,16 @@ class ActivityTracker:
         try:
             # The microphone is probed lazily inside the detector, only when a
             # meeting-shaped window/tab or an active meeting needs it: the
-            # WASAPI enumeration no longer runs on every tick (audit F6).
+            # WASAPI enumeration no longer runs on every tick (audit F6). The
+            # browser-tab reader is likewise only consulted for an active
+            # browser meeting whose title is not on screen (audit F3).
             signal = detect_background_meeting(
                 fg_app,
                 window_title,
                 active_signal=self._meeting_detector.active_signal,
                 windows=open_windows,
                 mic_apps=self._active_mic_apps_fn,
+                browser_tabs=self._get_browser_tabs_fn,
             )
         except Exception as exc:  # pragma: no cover - pure function
             logger.debug("Meeting detection failed: %s", exc)

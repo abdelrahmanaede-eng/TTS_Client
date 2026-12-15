@@ -31,7 +31,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, replace
-from typing import Any, Callable, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -67,12 +67,16 @@ MAX_CONTEXT_CHARS = 80
 MIC_CONFIRMED_MIN_SECONDS = 0
 
 #: Longest an already-recorded **browser** meeting is kept alive by the
-#: microphone alone, with no meeting window or tab matching its title. The
-#: microphone may keep the call going across an alt-tab, a tab switch inside the
-#: same window or a long screen-share (the meeting title is not visible), so the
-#: hold is generous — 15 minutes — while a capture handle held for another
-#: reason (dictation, voice search, a voice-note tab) still ends the meeting
-#: instead of letting it run for ever (audit F3).
+#: microphone alone, with no meeting window, tab or title matching it.
+#:
+#: This is a *fallback*, not the normal rule: a browser meeting whose tab is in
+#: the background of the same window is kept alive by its **open tab**
+#: (``browser_tabs`` / UI Automation, no time limit) and ends right after the
+#: tab is closed or navigated away. Only when that exact reader cannot answer
+#: does the meeting executable's own microphone hold it — and then for at most
+#: this long, so a capture handle held for another reason (dictation, voice
+#: search, a voice-note tab) still ends the meeting instead of running for
+#: ever (audit F3).
 BROWSER_MIC_HOLD_GRACE_SECONDS = 900
 #: Native meeting clients (``surface == "app"``: zoom.exe, ms-teams.exe,
 #: discord.exe, slack.exe, …) do not hold a capture session outside an active
@@ -626,6 +630,39 @@ def _consent_store_mic_apps() -> set[str]:
     return active
 
 
+def _browser_tabs_for(
+    app_name: str,
+    browser_tabs: Mapping[str, Sequence[str]] | Callable[[], Mapping[str, Sequence[str]] | None] | None,
+) -> list[str] | None:
+    """Tab names of ``app_name``'s open windows, or ``None`` when unreadable.
+
+    ``browser_tabs`` may be a mapping ``{exe_lower: [tab_name, ...]}``, a
+    zero-argument callable returning one (the tracker injects its own reader),
+    or ``None`` to use the Windows UI Automation reader for this one
+    executable. ``None`` as the *result* means "could not read" — distinct
+    from ``[]``, which means "read, and this browser has no matching tab".
+    """
+    try:
+        if browser_tabs is None:
+            from time_tracker.core.browser_tabs import get_browser_tab_titles
+
+            data = get_browser_tab_titles([app_name])
+        elif callable(browser_tabs):
+            data = browser_tabs()
+        else:
+            data = browser_tabs
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.debug("Browser tab scan unavailable: %s", exc)
+        return None
+    if data is None:
+        return None
+    try:
+        names = data.get(str(app_name).lower(), ())
+    except AttributeError:
+        return None
+    return [str(name) for name in names if name]
+
+
 def detect_background_meeting(
     foreground_app: str,
     foreground_title: str,
@@ -633,22 +670,30 @@ def detect_background_meeting(
     active_signal: MeetingSignal | None = None,
     windows: Sequence[tuple[str, str]] | None = None,
     mic_apps: Sequence[str] | set[str] | Callable[[], set[str]] | None = None,
+    browser_tabs: Mapping[str, Sequence[str]] | Callable[[], Mapping[str, Sequence[str]] | None] | None = None,
 ) -> MeetingSignal | None:
     """Detect a meeting from the foreground window, any open window, or mic usage.
 
     1. Foreground window matches ``detect_meeting``.
     2. Any visible open window matches ``detect_meeting`` (covers Alt-Tab,
-       second monitor, and screen sharing).
-    3. If a meeting is already active (``active_signal is not None``), the
-       microphone held by **that meeting's own executable** keeps it alive
-       while no window matches (an alt-tab, a tab switch or a screen-share
-       briefly hides the title). The returned signal carries
-       ``title_seen=False``: the detector expires it after
-       :data:`BROWSER_MIC_HOLD_GRACE_SECONDS` for a browser meeting, and never
-       expires it for a native client (``surface == "app"``) — native meeting
-       executables hold the microphone only during a call. A microphone held
-       by some other browser or app — dictation, voice search, a voice-note
-       tab — is not evidence about this meeting (audit F3).
+       second monitor, and screen sharing from another app).
+    3. If a **browser** meeting is already active (``active_signal`` with
+       ``surface == "browser"``) and no top-level title matched, the open
+       browser tabs are read through UI Automation (lazily — only here). A
+       tab whose name matches ``detect_meeting`` for the same provider keeps
+       the meeting alive with ``title_seen=True`` for as long as that tab
+       exists (hours, if need be). When the tabs were read and none matches —
+       the meeting tab was closed or navigated away — the answer is ``None``:
+       the browser holding the microphone for some other tab is not evidence
+       about this meeting, and the detector ends it after ``grace_seconds``.
+       If the tab reader itself is unavailable, the microphone of the meeting's
+       own executable is a bounded fallback
+       (:data:`BROWSER_MIC_HOLD_GRACE_SECONDS`).
+    4. If a **native** meeting is already active (``surface == "app"``), its
+       own executable holding the microphone keeps it alive with
+       ``title_seen=False`` for as long as it holds it (native meeting clients
+       do not capture audio outside a call); the detector never expires it on
+       time and ends it as soon as the microphone is released.
 
     ``mic_apps`` may be a collection of executables or a zero-argument
     callable. The callable is invoked lazily, only once a meeting-shaped
@@ -705,11 +750,28 @@ def detect_background_meeting(
             return accepted
 
     if active_signal is not None:
-        held_apps = _held_apps()
-        if active_signal.app_name.lower() in held_apps:
-            # Only the meeting's own executable, and only for a bounded time
-            # without a matching window (audit F3): another app holding the
-            # microphone says nothing about this call.
+        if active_signal.surface == "browser":
+            # The meeting runs in a browser tab that is not the one the window
+            # title shows (screen share, another tab in the same window). Ask
+            # for the window's open tabs: exact, so the meeting lives as long
+            # as its tab exists and ends right after the tab is closed or
+            # navigated away — the microphone held for some other tab is not
+            # evidence about this meeting (audit F3).
+            tabs = _browser_tabs_for(active_signal.app_name, browser_tabs)
+            if tabs is not None:
+                for tab_title in tabs:
+                    tab_signal = detect_meeting(active_signal.app_name, tab_title)
+                    if tab_signal is None or tab_signal.provider != active_signal.provider:
+                        continue
+                    accepted = _with_mic(tab_signal)
+                    if accepted is not None:
+                        return accepted
+                return None
+            # The exact tab reader could not answer: fall back to the meeting
+            # executable's own microphone, bounded by the detector.
+        if active_signal.app_name.lower() in _held_apps():
+            # Only the meeting's own executable (audit F3): another app holding
+            # the microphone says nothing about this call.
             return replace(active_signal, mic_confirmed=True, title_seen=False)
 
     return None
@@ -758,10 +820,15 @@ class MeetingDetector:
       message does not split one meeting in two);
     * a signal the microphone alone keeps alive (``title_seen=False``) expires
       after ``mic_hold_seconds`` without a matching meeting window or tab for a
-      **browser** meeting, and never expires for a native client
+      **browser** meeting — the fallback used only when the background-tab
+      reader could not answer — and never expires for a native client
       (``surface == "app"``): a capture handle held for another reason cannot
       create a ghost meeting, while a native call can be minimised or its
       screen shared for as long as the call lasts;
+    * a browser meeting kept alive by an **open background tab** arrives with
+      ``title_seen=True`` on every tick the tab exists, so it has no time limit
+      and ends after ``grace_seconds`` the moment the tab is closed or
+      navigated away;
     * a different provider while one is already recorded does not start a second
       meeting — the first one simply keeps running until it disappears.
     """
