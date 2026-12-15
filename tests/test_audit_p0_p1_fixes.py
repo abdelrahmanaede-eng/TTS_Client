@@ -7,7 +7,9 @@ Each test names the finding it guards:
 * F2  the foreground window title is re-read on every tick, even when the HWND
       did not change (browser tab switch inside the same window);
 * F3  an active meeting is kept alive by the microphone only when the meeting's
-      own executable holds it, and only for a bounded time without a title;
+      own executable holds it; a browser hold is bounded (15 minutes without a
+      matching title) and a native client's hold lasts while it holds the
+      microphone, with no time limit;
 * F6  pre-join / lobby / sign-in pages never start a meeting, and the WASAPI
       probe runs lazily (only when a meeting-shaped window or an active meeting
       needs it);
@@ -191,7 +193,7 @@ def test_active_meeting_is_kept_by_its_own_microphone_without_a_title() -> None:
     assert kept.title_seen is False
 
 
-def test_mic_only_hold_expires_after_the_bound() -> None:
+def test_browser_mic_only_hold_expires_after_the_configured_bound() -> None:
     detector = MeetingDetector(min_seconds=10, grace_seconds=3, mic_hold_seconds=60)
     title = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
     hold = MeetingSignal(
@@ -217,10 +219,163 @@ def test_mic_only_hold_expires_after_the_bound() -> None:
     assert detector.active_signal is None
 
 
+def test_browser_mic_hold_survives_ten_minutes_and_resets_when_the_title_returns() -> None:
+    """F3, browser: a 10-minute screen-share / tab switch keeps the call alive.
+
+    The hold is 15 minutes from the last matching title, and a title that
+    reappears restarts that 15 minutes (the timer resets, it does not expire
+    early from the first sighting).
+    """
+    detector = MeetingDetector(min_seconds=10, grace_seconds=3)
+    assert detector.mic_hold_seconds == 900
+    title = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
+    hold = MeetingSignal(
+        provider="Google Meet",
+        app_name="chrome.exe",
+        surface="browser",
+        mic_confirmed=True,
+        title_seen=False,
+    )
+
+    detector.update(1_000, title)
+    detector.update(1_005, title)
+    assert [t.action for t in detector.update(1_010, title)] == ["start"]
+
+    # 10 minutes of screen-share / tab switch: title hidden, microphone held.
+    for ts in range(1_015, 1_615, 5):
+        assert detector.update(ts, hold) == [], ts
+    assert detector.active_signal is not None
+
+    # The meeting title is visible again -> the hold timer restarts here.
+    assert detector.update(1_615, title) == []
+    assert detector.last_title_seen_ts == 1_615
+
+    # Another 10 minutes hidden would have expired from the first sighting
+    # (1_615 - 1_010 = 605 ... now 2_215 - 1_010 = 1_205 > 900), but the reset
+    # keeps it alive: only 600 s have passed since the title reappeared.
+    for ts in range(1_620, 2_216, 5):
+        assert detector.update(ts, hold) == [], ts
+    assert detector.active_signal is not None
+
+    # 15 minutes after the last title (2_515) is still inside the hold...
+    for ts in range(2_220, 2_516, 5):
+        assert detector.update(ts, hold) == [], ts
+    assert detector.active_signal is not None
+
+    # ...and one tick later the hold expires: the meeting ends at last_seen.
+    transitions = detector.update(2_520, hold)
+    assert [t.action for t in transitions] == ["end"]
+    assert transitions[0].ts == 2_515
+    assert detector.active_signal is None
+
+
+def test_browser_meeting_ends_after_fifteen_minutes_without_a_title() -> None:
+    detector = MeetingDetector(min_seconds=10, grace_seconds=3)
+    title = MeetingSignal(provider="Google Meet", app_name="chrome.exe", surface="browser")
+    hold = MeetingSignal(
+        provider="Google Meet",
+        app_name="chrome.exe",
+        surface="browser",
+        mic_confirmed=True,
+        title_seen=False,
+    )
+    detector.update(1_000, title)
+    detector.update(1_005, title)
+    assert [t.action for t in detector.update(1_010, title)] == ["start"]
+
+    for ts in range(1_015, 1_916, 5):  # up to 1_915 = 905 s after the title
+        transitions = detector.update(ts, hold)
+        if ts < 1_915:
+            assert transitions == [], ts
+            assert detector.active_signal is not None
+    # At 1_915 (905 s > 900 s) the hold expires; last_seen was 1_910, so the
+    # 3 s grace is already satisfied and the meeting ends on that tick.
+    assert [t.action for t in transitions] == ["end"]
+    assert transitions[0].ts == 1_910
+    assert detector.active_signal is None
+
+
+def test_native_app_mic_hold_never_expires_and_ends_when_the_mic_is_released() -> None:
+    """F3, native client: no time limit while the meeting executable holds the mic."""
+    active = MeetingSignal(provider="Zoom", app_name="zoom.exe", surface="app")
+    kept = detect_background_meeting(
+        "Code.exe",
+        "main.py - Visual Studio Code",
+        active_signal=active,
+        windows=[("Code.exe", "main.py - Visual Studio Code")],
+        mic_apps={"zoom.exe"},
+    )
+    assert kept is not None
+    assert kept.surface == "app"
+    assert kept.title_seen is False
+    assert kept.mic_confirmed is True
+
+    # Microphone released: no title and no capture -> the meeting is over.
+    released = detect_background_meeting(
+        "Code.exe",
+        "main.py - Visual Studio Code",
+        active_signal=active,
+        windows=[("Code.exe", "main.py - Visual Studio Code")],
+        mic_apps=set(),
+    )
+    assert released is None
+
+    detector = MeetingDetector(min_seconds=10, grace_seconds=3)
+    title = MeetingSignal(provider="Zoom", app_name="zoom.exe", surface="app")
+    hold = MeetingSignal(
+        provider="Zoom", app_name="zoom.exe", surface="app", mic_confirmed=True, title_seen=False
+    )
+    detector.update(1_000, title)
+    detector.update(1_005, title)
+    assert [t.action for t in detector.update(1_010, title)] == ["start"]
+
+    # 20 minutes without a matching title, microphone still held by zoom.exe:
+    # a native client never expires on time.
+    for ts in range(1_015, 2_216, 5):
+        assert detector.update(ts, hold) == [], ts
+    assert detector.active_signal is not None
+
+    # The microphone is released -> the meeting ends on the very next tick
+    # (the 3 s grace is already satisfied at a 5 s tick), closed at last_seen.
+    transitions = detector.update(2_220, None)
+    assert [t.action for t in transitions] == ["end"]
+    assert transitions[0].ts == 2_215
+    assert detector.active_signal is None
+
+
+def test_tracker_keeps_a_minimised_native_meeting_alive_until_the_mic_is_released(
+    tmp_path: Path,
+) -> None:
+    """F3, end to end: zoom.exe minimised / screen-sharing past 15 minutes."""
+    clock = _Clock()
+    clock.app = "zoom.exe"
+    clock.title = "Zoom Meeting"
+    windows = [("zoom.exe", "Zoom Meeting")]
+    mic = {"zoom.exe"}
+    tracker, _db = _make_tracker(
+        tmp_path, clock, windows_fn=lambda: list(windows), mic_fn=lambda: set(mic)
+    )
+
+    _run(tracker, clock, 15)
+    assert tracker.is_meeting_active()
+
+    # The Zoom window is minimised (no title match anywhere); zoom.exe still
+    # holds the microphone. 16 minutes later the meeting is still running.
+    clock.title = "Zoom Workplace"
+    windows[:] = []
+    _run(tracker, clock, 960)
+    assert tracker.is_meeting_active()
+
+    # The microphone is released -> the meeting ends on the next tick (grace 3 s).
+    mic.clear()
+    _run(tracker, clock, 5)
+    assert not tracker.is_meeting_active()
+
+
 def test_tracker_ends_a_meeting_when_a_browser_keeps_the_mic_for_another_reason(
     tmp_path: Path,
 ) -> None:
-    """F3 end to end: a lingering capture handle can no longer create a ghost meeting."""
+    """F3 end to end: a lingering browser capture handle ends the meeting at 15 min."""
     clock = _Clock()
     clock.app = "chrome.exe"
     clock.title = "Meet - abc-defg-hij - Google Chrome"
@@ -234,15 +389,16 @@ def test_tracker_ends_a_meeting_when_a_browser_keeps_the_mic_for_another_reason(
     assert tracker.is_meeting_active()
 
     # The call ends; the tab switches to Jira, but the browser still holds the
-    # microphone (dictation / voice note). The brief hold keeps the call alive...
+    # microphone (dictation / voice note). A 10-minute screen-share / tab switch
+    # is inside the browser hold, so the meeting is kept alive...
     clock.title = "Jira Board - Google Chrome"
     windows[:] = [("chrome.exe", "Jira Board - Google Chrome")]
-    _run(tracker, clock, 30)
+    _run(tracker, clock, 600)
     assert tracker.is_meeting_active()
 
-    # ...but only for the bounded hold: after 60 s without a meeting title the
+    # ...but the hold is bounded: after 15 minutes without a meeting title the
     # meeting ends even though the microphone is still held.
-    _run(tracker, clock, 40)
+    _run(tracker, clock, 330)
     assert not tracker.is_meeting_active()
 
 

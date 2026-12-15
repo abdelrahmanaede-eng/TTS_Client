@@ -66,13 +66,21 @@ MAX_CONTEXT_CHARS = 80
 #: one tick, so joining a call registers on the very next pass.
 MIC_CONFIRMED_MIN_SECONDS = 0
 
-#: Longest an already-recorded meeting is kept alive by the microphone alone,
-#: with no meeting window or tab matching its title. The microphone may keep
-#: the call going across an alt-tab (the title is briefly not visible), but a
-#: capture handle held for another reason — dictation, voice search, a voice
-#: note tab — must never turn one call into a multi-hour ghost meeting that
-#: counts as worked time and blocks the away clock-out (audit F3).
-MIC_HOLD_GRACE_SECONDS = 60
+#: Longest an already-recorded **browser** meeting is kept alive by the
+#: microphone alone, with no meeting window or tab matching its title. The
+#: microphone may keep the call going across an alt-tab, a tab switch inside the
+#: same window or a long screen-share (the meeting title is not visible), so the
+#: hold is generous — 15 minutes — while a capture handle held for another
+#: reason (dictation, voice search, a voice-note tab) still ends the meeting
+#: instead of letting it run for ever (audit F3).
+BROWSER_MIC_HOLD_GRACE_SECONDS = 900
+#: Native meeting clients (``surface == "app"``: zoom.exe, ms-teams.exe,
+#: discord.exe, slack.exe, …) do not hold a capture session outside an active
+#: call or meeting, so their microphone hold has **no time limit**: the meeting
+#: stays alive for as long as that executable holds the microphone and ends as
+#: soon as it lets go (after ``grace_seconds``). Kept under the old name for
+#: callers that still refer to the browser hold.
+MIC_HOLD_GRACE_SECONDS = BROWSER_MIC_HOLD_GRACE_SECONDS
 
 #: Pre-join, lobby and sign-in pages of a meeting product. They look like a
 #: meeting to the provider rules — ``Launch Meeting - Zoom`` ends in ``Zoom``,
@@ -175,8 +183,10 @@ class MeetingSignal:
 
     ``title_seen`` is ``True`` when this tick matched a real meeting window or
     tab. It is ``False`` for a signal that only carries an already-active
-    meeting forward because its executable still holds the microphone; the
-    detector lets that hold expire after :data:`MIC_HOLD_GRACE_SECONDS`.
+    meeting forward because its executable still holds the microphone: a
+    browser meeting then expires after :data:`BROWSER_MIC_HOLD_GRACE_SECONDS`
+    without a matching title, while a native client (``surface == "app"``)
+    stays alive for as long as it holds the microphone.
     """
 
     provider: str
@@ -631,11 +641,14 @@ def detect_background_meeting(
        second monitor, and screen sharing).
     3. If a meeting is already active (``active_signal is not None``), the
        microphone held by **that meeting's own executable** keeps it alive
-       while no window matches (an alt-tab briefly hides the title). The
-       returned signal carries ``title_seen=False`` and the detector expires
-       it after :data:`MIC_HOLD_GRACE_SECONDS`. A microphone held by some
-       other browser or app — dictation, voice search, a voice-note tab — is
-       not evidence about this meeting (audit F3).
+       while no window matches (an alt-tab, a tab switch or a screen-share
+       briefly hides the title). The returned signal carries
+       ``title_seen=False``: the detector expires it after
+       :data:`BROWSER_MIC_HOLD_GRACE_SECONDS` for a browser meeting, and never
+       expires it for a native client (``surface == "app"``) — native meeting
+       executables hold the microphone only during a call. A microphone held
+       by some other browser or app — dictation, voice search, a voice-note
+       tab — is not evidence about this meeting (audit F3).
 
     ``mic_apps`` may be a collection of executables or a zero-argument
     callable. The callable is invoked lazily, only once a meeting-shaped
@@ -744,8 +757,11 @@ class MeetingDetector:
       moment the meeting was actually on screen (alt-tabbing to answer a
       message does not split one meeting in two);
     * a signal the microphone alone keeps alive (``title_seen=False``) expires
-      after ``mic_hold_seconds`` without a matching meeting window or tab, so
-      a capture handle held for another reason cannot create a ghost meeting;
+      after ``mic_hold_seconds`` without a matching meeting window or tab for a
+      **browser** meeting, and never expires for a native client
+      (``surface == "app"``): a capture handle held for another reason cannot
+      create a ghost meeting, while a native call can be minimised or its
+      screen shared for as long as the call lasts;
     * a different provider while one is already recorded does not start a second
       meeting — the first one simply keeps running until it disappears.
     """
@@ -755,7 +771,7 @@ class MeetingDetector:
         min_seconds: int = 60,
         grace_seconds: int = 120,
         mic_min_seconds: int = MIC_CONFIRMED_MIN_SECONDS,
-        mic_hold_seconds: int = MIC_HOLD_GRACE_SECONDS,
+        mic_hold_seconds: int = BROWSER_MIC_HOLD_GRACE_SECONDS,
     ) -> None:
         self.min_seconds = max(1, int(min_seconds))
         self.grace_seconds = max(0, int(grace_seconds))
@@ -820,11 +836,16 @@ class MeetingDetector:
 
         # A signal that is only the microphone holding an already-active meeting
         # alive (no meeting window/tab matched this tick) expires after
-        # ``mic_hold_seconds`` without a real sighting (audit F3).
+        # ``mic_hold_seconds`` without a real sighting for a **browser**
+        # meeting. A native client (``surface == "app"``) never expires on
+        # time: its executable holds the microphone only while the call is
+        # running, and the meeting ends as soon as the microphone is released
+        # (audit F3).
         if (
             signal is not None
             and not signal.title_seen
             and self._active is not None
+            and self._active.surface != "app"
             and (now - (self._last_title_seen or self._active_since)) > self.mic_hold_seconds
         ):
             signal = None
