@@ -477,14 +477,21 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         template = self._html()
         self.assertIn("function workedNetOfMeetings", template)
         self.assertIn("function durToSec", template)
+        self.assertIn("function meetingSecondsForWorked", template)
+        # Meetings come off using the same figure the Meetings card prints
+        # (timeline blocks, including a live meeting), not a stale day total.
+        self.assertIn("const fromSegments = segmentMeetingSeconds();", template)
         # The card is written from the net figure, last, after the day's meeting
         # total is known — otherwise the subtraction runs on a stale meeting.
-        self.assertIn("updateWorkedKpiSub();\n}", template)
+        self.assertIn("updateWorkedKpi();\n}", template)
         self.assertIn("unclassified_meeting_formatted", template)
+        # The target/remaining sub-line and its progress bar are gone.
+        self.assertNotIn("kpi-sub-worked", template)
+        self.assertNotIn("kpi-worked-progress", template)
+        self.assertNotIn('"kpi.target"', template)
         # The meeting card no longer claims to be inside Worked.
         self.assertNotIn("Meetings (in Worked)", template)
         self.assertNotIn("اجتماعات (ضمن العمل)", template)
-        self.assertIn('"kpi.worked.sub.net"', template)
 
     def test_overtime_is_its_own_line(self) -> None:
         """Owner rule (2026-12-12): "الوقت الإضافي ملهوش دعوة بالإجمالي".
@@ -497,6 +504,10 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         template = self._html()
         self.assertIn("function officialOvertimeSeconds", template)
         self.assertIn("function overtimeSplit", template)
+        # Overtime is taken off the gross active total before Worked is
+        # printed, so it can never sit inside Worked Time.
+        self.assertIn("const grossSec = workedSec + approvedOtSec;", template)
+        self.assertIn("net.grossSec - net.meetingExcluded - otTotal", template)
         # Read from the Official timeline's own sessions, never from segments'
         # spans (a span carries the idle grace).
         self.assertIn("session.activeMinutes", template)
@@ -540,6 +551,23 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertIn("function fitBlockLabel", template)
         # The old width-percentage threshold printed "Meeting · Goo|".
         self.assertNotIn("b.width_pct > 3.5 ? label", template)
+
+    def test_period_comparison_uses_calendar_weeks_and_months(self) -> None:
+        """Owner rule (2026-12-15): week = Sunday → Saturday, month = day 1 →
+        last day — not trailing 7 / 30-day windows."""
+        template = self._html()
+        self.assertIn("function comparisonPeriod", template)
+        self.assertIn("function calendarPeriodRange", template)
+        self.assertIn("function periodTotalsFromDays", template)
+        self.assertIn("const period = comparisonPeriod(ACTIVE_PERIOD);", template)
+        # Week starts on Sunday (getDay() === 0) and ends on Saturday.
+        self.assertIn("-anchorDate.getDay()", template)
+        self.assertIn("addDaysLocal(curStart, 6)", template)
+        # Month ends on the last day of the same month (day 0 of the next one).
+        self.assertIn("new Date(anchorDate.getFullYear(), anchorDate.getMonth() + 1, 0)", template)
+        self.assertIn("new Date(anchorDate.getFullYear(), anchorDate.getMonth() - 1, 1)", template)
+        # The Server comparison still backs the year view (payload is ~90 days).
+        self.assertIn("if (kind !== 'week' && kind !== 'month') return serverData[kind] || null;", template)
 
 
 if __name__ == "__main__":

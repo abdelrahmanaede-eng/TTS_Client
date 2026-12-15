@@ -4741,3 +4741,139 @@ client, the manifest gate in `check_for_update` (off when unpinned, rejects an
 unsigned manifest when pinned), `sign_release` ordering and idempotency, the
 manifest hash following the signed bytes, `find_signtool` version selection.
 Full suite: 1353 passed.
+
+## 94. The live meeting is on the timeline, and Worked holds activity only (2026-12-15)
+
+### Report
+
+While sitting in a Google Meet call the owner opened the dashboard and saw the
+tail of the status track painted as **Work**. The call had been detected
+(`meeting` session open in the local DB since 13:58), yet the Server only learns
+about a meeting when the client closes its session and uploads it
+(`Database.sync_client_session_outbox` enqueues only rows with `end_ts` set).
+Until then the Server reports those minutes as ordinary worked time, so the
+track said "Work" and the Meetings card read `0h 00m` while the call was on.
+
+On the same screen the owner asked to drop the
+`Target: 7.5h • 49.8% • Remaining: 3h 46m` sub-line from the Worked Time card,
+and to make sure meetings and overtime are never counted inside Worked Time —
+each on its own card.
+
+### Decision
+
+- **Live meeting overlay (client, display only).**
+  `visualizer._open_local_meeting()` reads `db.get_open_session("meeting")`;
+  `_overlay_meeting_blocks()` trims/splits overlapping worked blocks and appends
+  an `in_progress` meeting block from the session's `start_ts` to now (provider
+  parsed from the note via `MEETING_PROVIDERS`). Applied in the local
+  `DashboardServer` on `/`, `/api/data`, `/api/official` and `open_dashboard`.
+  A Server meeting over the same stretch wins (no duplicate); no Server figure
+  is changed. The overlay disappears by itself once the closed session arrives.
+- **Worked Time sub-line removed.** The `kpi-sub-worked` line (target /
+  percent / remaining), its progress bar and the `kpi.target` /
+  `kpi.worked.sub*` keys are deleted in both languages. `updateWorkedKpi()`
+  now only writes the worked value, the date chip and the Overtime card.
+- **Meetings come off from the same figure the card prints.**
+  `meetingSecondsForWorked()` uses `segmentMeetingSeconds()` (timeline meeting
+  blocks, including the live overlay) and falls back to the Server's
+  `meeting_formatted` only when the day has no blocks. Before, the subtraction
+  read `meeting_formatted`, which lags at `0h 00m` while auto-detected meetings
+  are pending — so the Worked card kept the same minutes the Meetings card
+  showed (3h 19m worked + 0h 11m meetings on the screenshot, 11m counted twice).
+- **Overtime is taken off the gross active total.**
+  `workedNetOfMeetings()` builds `gross = worked_formatted + overtime_formatted`
+  (the Server's worked total holds activity + meetings + unapproved overtime,
+  while approved overtime sits on its own card), subtracts meetings and then
+  the whole overtime figure (`max(approved, tracked overtime)`), clamped to the
+  day's total. Worked Time is now activity only: no meeting, no overtime.
+
+### Consequences
+
+- A 3h 19m Server total with 0h 11m of meeting blocks now reads Worked `3h 08m`
+  and Meetings `0h 11m`; with 0h 30m overtime on top, Worked drops by that
+  30m too and the Overtime card shows it.
+- The Worked card no longer prints target / percent / remaining; the period
+  comparison and Official tab are unchanged.
+- `tests/test_open_meeting_overlay.py` (6 tests) covers the overlay and the
+  routes; `test_timeline_window.py::TestSegmentDrivenKpis` asserts the removed
+  line and the new netting source. Full suite: 1366 passed, 4 subtests.
+
+## 95. Period comparison follows the calendar, not trailing windows (2026-12-15)
+
+### Report
+
+The owner looked at Summary → Period Comparison and asked for calendar
+periods: *"لو اخترت اسبوع يبقي الاسبوع مش اخر 7 ايام… الاسبوع من الاحد للسبت…
+و الشهر بيبقي من يوم 1 لحد اخر الشهر مش اخر 30 يوم"*. The Server's
+`BuildComparison.Range` used trailing windows: week = `today − 6 … today`,
+month = day 1 … today compared with the same day-of-month span of the previous
+month.
+
+### Decision
+
+- `dashboard_template.py` computes `week` and `month` comparison periods on
+  the client from `ROOT_DATA.days` (the Server already sends ~90 days of daily
+  totals):
+  - **week** — current Sunday → Saturday (`getDay() === 0` start), previous
+    Sunday → Saturday;
+  - **month** — day 1 → last day of the anchor month (day 0 of the next month),
+    previous whole month.
+  The anchor is the selected day (`ACTIVE_DATE`), falling back to the Server's
+  today. `renderComparison()` now calls `comparisonPeriod(ACTIVE_PERIOD)`
+  instead of reading `ROOT_DATA.comparison` directly.
+- `year` keeps the Server's comparison: the client payload does not reach back
+  a whole year.
+- Totals sum `worked_hours`, `overtime_hours`, `meeting_hours` per day (falling
+  back to the `*_formatted` strings), deltas use the same percent formula as the
+  Server, and the top app is rolled up from `app_usage` where the day carries
+  it (older summarized days omit `app_usage`, so a period with none shows `—`).
+- The Server's `TtsClientDashboardService.Range` is left untouched; the
+  Official tab and the admin dashboard keep the Server's own comparison.
+
+### Tests
+
+`test_timeline_window.py::TestSegmentDrivenKpis::test_period_comparison_uses_calendar_weeks_and_months`
+asserts the helpers and the Sunday/calendar-month boundaries; verified with a
+Node harness (Tuesday 15 Dec 2026 → 13–19 Dec vs 6–12 Dec; month 1–31 Dec vs
+1–30 Nov; January, March and leap-year February rollovers). Full suite: 1367
+passed, 4 subtests.
+
+## 95. Period comparison follows the calendar, not trailing windows (2026-12-15)
+
+### Report
+
+The owner looked at Summary → Period Comparison and asked for calendar
+periods: *"لو اخترت اسبوع يبقي الاسبوع مش اخر 7 ايام… الاسبوع من الاحد للسبت…
+و الشهر بيبقي من يوم 1 لحد اخر الشهر مش اخر 30 يوم"*. The Server's
+`BuildComparison.Range` used trailing windows: week = `today − 6 … today`,
+month = day 1 … today compared with the same day-of-month span of the previous
+month.
+
+### Decision
+
+- `dashboard_template.py` computes `week` and `month` comparison periods on
+  the client from `ROOT_DATA.days` (the Server already sends ~90 days of daily
+  totals):
+  - **week** — current Sunday → Saturday (`getDay() === 0` start), previous
+    Sunday → Saturday;
+  - **month** — day 1 → last day of the anchor month (day 0 of the next month),
+    previous whole month.
+  The anchor is the selected day (`ACTIVE_DATE`), falling back to the Server's
+  today. `renderComparison()` now calls `comparisonPeriod(ACTIVE_PERIOD)`
+  instead of reading `ROOT_DATA.comparison` directly.
+- `year` keeps the Server's comparison: the client payload does not reach back
+  a whole year.
+- Totals sum `worked_hours`, `overtime_hours`, `meeting_hours` per day (falling
+  back to the `*_formatted` strings), deltas use the same percent formula as the
+  Server, and the top app is rolled up from `app_usage` where the day carries
+  it (older summarized days omit `app_usage`, so a period with none shows `—`).
+- The Server's `TtsClientDashboardService.Range` is left untouched; the
+  Official tab and the admin dashboard keep the Server's own comparison.
+
+### Tests
+
+`test_timeline_window.py::TestSegmentDrivenKpis::test_period_comparison_uses_calendar_weeks_and_months`
+asserts the helpers and the Sunday/calendar-month boundaries; verified with a
+Node harness (Tuesday 15 Dec 2026 → 13–19 Dec vs 6–12 Dec; month 1–31 Dec vs
+1–30 Nov; January, March and leap-year February rollovers). Full suite: 1367
+passed, 4 subtests.

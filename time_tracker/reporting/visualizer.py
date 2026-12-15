@@ -50,6 +50,7 @@ from time_tracker.core.config import (
 )
 from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
 from time_tracker.core.database import Database
+from time_tracker.core.meeting_detect import MEETING_PROVIDERS
 from time_tracker.localization.clock import fmt_clock, fmt_clock_hour
 from time_tracker.system.tts_api import (
     TimelineMeeting,
@@ -374,6 +375,240 @@ def _build_blocks_from_timeline(
 
     status_blocks.sort(key=lambda block: block["start_ts"])
     return status_blocks, app_blocks
+
+
+# ---------------------------------------------------------------------------
+# Live overlay: the meeting that is still running
+# ---------------------------------------------------------------------------
+#
+# A meeting reaches the Server only after the client closes its local session
+# and uploads it (``Database.sync_client_session_outbox``: "A session is
+# enqueued once its ``end_ts`` is set"). Until then the Server keeps reporting
+# the same minutes as ordinary work, so the last stretch of the status track
+# read "Work" while the employee was still sitting in the call.
+#
+# The open local session is already in the tracker's database while the call
+# runs, so the local dashboard can paint it immediately. This is display-only:
+# no Server figure is recalculated or replaced; the block simply overlays the
+# timeline until the closed session arrives from the Server and the overlay
+# stops (there is no open session left to draw).
+
+
+def _open_local_meeting(
+    db: Database | None,
+    target_date: date,
+    now_ts: int | None = None,
+) -> dict[str, Any] | None:
+    """Return the still-open local meeting session for ``target_date``, or None."""
+    if db is None:
+        return None
+    try:
+        session = db.get_open_session("meeting")
+    except Exception as exc:  # noqa: BLE001 - a dashboard read must never fail
+        logger.debug("Could not read the open local meeting: %s", exc)
+        return None
+    if not session:
+        return None
+    try:
+        start_ts = int(session.get("start_ts") or 0)
+    except (TypeError, ValueError):
+        return None
+    now = int(now_ts if now_ts is not None else _time.time())
+    if start_ts <= 0 or now <= start_ts:
+        return None
+    try:
+        if datetime.fromtimestamp(start_ts).date() != target_date:
+            return None
+    except (OSError, OverflowError, ValueError):
+        return None
+
+    note = str(session.get("note") or "")
+    provider = ""
+    for candidate in sorted(MEETING_PROVIDERS, key=len, reverse=True):
+        if candidate in note:
+            provider = candidate
+            break
+    return {
+        "start_ts": start_ts,
+        "end_ts": now,
+        "note": note,
+        "context": provider,
+        "reason": str(session.get("reason") or "auto_detected"),
+    }
+
+
+def _overlay_meeting_blocks(
+    blocks: list[dict[str, Any]],
+    *,
+    start_ts: int,
+    end_ts: int,
+    note: str = "",
+    context: str = "",
+    reason: str = "auto_detected",
+    window: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return ``blocks`` with a live meeting painted over ``[start_ts, end_ts]``.
+
+    Overlapping non-meeting blocks are trimmed (or split) to the part outside
+    the meeting so one minute is never painted with two states. If the Server
+    already reports a meeting over that stretch the blocks are returned as they
+    are — the Server's own block wins, so a closed meeting is never duplicated.
+    """
+    if end_ts <= start_ts:
+        return blocks
+
+    def _span(block: dict[str, Any]) -> tuple[int, int]:
+        try:
+            return int(block.get("start_ts") or 0), int(block.get("end_ts") or 0)
+        except (TypeError, ValueError):
+            return 0, 0
+
+    for block in blocks:
+        b_start, b_end = _span(block)
+        if b_end <= start_ts or b_start >= end_ts or b_end <= b_start:
+            continue
+        if str(block.get("type") or "").strip().lower() in ("meeting", "meetings"):
+            return blocks
+
+    win_start = int((window or {}).get("start_ts") or 0)
+    win_end = int((window or {}).get("end_ts") or 0)
+    if win_start <= 0 or win_end <= win_start:
+        starts = [s for s, _e in (_span(b) for b in blocks) if s > 0] + [start_ts]
+        ends = [e for _s, e in (_span(b) for b in blocks) if e > 0] + [end_ts]
+        win_start, win_end = min(starts), max(ends)
+    win_span = max(1, win_end - win_start)
+
+    def _pct(ts: int) -> float:
+        return max(0.0, min(100.0, (ts - win_start) / win_span * 100.0))
+
+    def _fmt(ts: int) -> str:
+        try:
+            return fmt_clock(datetime.fromtimestamp(ts))
+        except (OSError, OverflowError, ValueError):
+            return "--:--"
+
+    def _piece(block: dict[str, Any], piece_start: int, piece_end: int) -> dict[str, Any]:
+        piece = dict(block)
+        piece["start_ts"] = piece_start
+        piece["end_ts"] = piece_end
+        piece["duration_sec"] = piece_end - piece_start
+        piece["start_time"] = _fmt(piece_start)
+        piece["end_time"] = _fmt(piece_end)
+        piece["start_pct"] = round(_pct(piece_start), 3)
+        piece["width_pct"] = round(max(0.2, _pct(piece_end) - _pct(piece_start)), 3)
+        return piece
+
+    result: list[dict[str, Any]] = []
+    for block in blocks:
+        b_start, b_end = _span(block)
+        if b_end <= b_start or b_end <= start_ts or b_start >= end_ts:
+            result.append(block)
+            continue
+        if b_start < start_ts:
+            result.append(_piece(block, b_start, start_ts))
+        if b_end > end_ts:
+            result.append(_piece(block, end_ts, b_end))
+
+    result.append({
+        "type": "meeting",
+        "label": "Meeting",
+        "start_ts": start_ts,
+        "end_ts": end_ts,
+        "duration_sec": end_ts - start_ts,
+        "start_time": _fmt(start_ts),
+        "end_time": _fmt(end_ts),
+        "start_pct": round(_pct(start_ts), 3),
+        "width_pct": round(max(0.2, _pct(end_ts) - _pct(start_ts)), 3),
+        "note": note,
+        "reason": reason,
+        "app": "",
+        "context": context,
+        "in_progress": True,
+        "claim_status": "in_progress",
+        "counted": False,
+    })
+    result.sort(key=lambda block: int(block.get("start_ts") or 0))
+    return result
+
+
+def _dashboard_day_for(
+    data: dict[str, Any],
+    target_date: date | None,
+    service: "DashboardDataService | None" = None,
+) -> date:
+    """Resolve the day a dashboard payload describes (Server-zone aware)."""
+    raw = str(data.get("selected_date") or data.get("date_str") or "")
+    try:
+        return date.fromisoformat(raw)
+    except ValueError:
+        if target_date is not None:
+            return target_date
+        return service.today() if service is not None else date.today()
+
+
+def _overlay_open_meeting_on_payload(
+    data: dict[str, Any],
+    target_date: date,
+    db: Database | None,
+    *,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Overlay the still-open local meeting on a dashboard day payload."""
+    meeting = _open_local_meeting(db, target_date, now_ts)
+    if meeting is None:
+        return data
+    date_str = target_date.isoformat()
+    days = data.get("days")
+    day_targets: list[dict[str, Any]] = []
+    if isinstance(days, dict) and isinstance(days.get(date_str), dict):
+        day_targets.append(days[date_str])
+    if data.get("date_str") == date_str and all(data is not d for d in day_targets):
+        day_targets.append(data)
+    for day in day_targets:
+        blocks = day.get("status_blocks")
+        if not isinstance(blocks, list):
+            blocks = []
+        window = day.get("timeline_window") if isinstance(day.get("timeline_window"), dict) else None
+        merged = _overlay_meeting_blocks(
+            blocks,
+            start_ts=meeting["start_ts"],
+            end_ts=meeting["end_ts"],
+            note=meeting["note"],
+            context=meeting["context"],
+            reason=meeting["reason"],
+            window=window,
+        )
+        if merged is not blocks:
+            day["status_blocks"] = merged
+            day["has_activity"] = True
+    return data
+
+
+def _overlay_open_meeting_on_official(
+    official: dict[str, Any],
+    target_date: date,
+    db: Database | None,
+    *,
+    now_ts: int | None = None,
+) -> dict[str, Any]:
+    """Overlay the still-open local meeting on the ``/api/official`` reply."""
+    meeting = _open_local_meeting(db, target_date, now_ts)
+    if meeting is None:
+        return official
+    blocks = official.get("status_blocks")
+    if not isinstance(blocks, list):
+        blocks = []
+    window = official.get("timeline_window") if isinstance(official.get("timeline_window"), dict) else None
+    official["status_blocks"] = _overlay_meeting_blocks(
+        blocks,
+        start_ts=meeting["start_ts"],
+        end_ts=meeting["end_ts"],
+        note=meeting["note"],
+        context=meeting["context"],
+        reason=meeting["reason"],
+        window=window,
+    )
+    return official
 
 
 def _empty_day_payload(target_date: date) -> dict[str, Any]:
@@ -923,6 +1158,11 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 return
             try:
                 data = srv.dashboard_service.get_dashboard_data(target_date=target_d)
+                _overlay_open_meeting_on_payload(
+                    data,
+                    _dashboard_day_for(data, target_d, srv.dashboard_service),
+                    getattr(srv, "db", None),
+                )
                 html_str = generate_dashboard_html(
                     data,
                     server_port=srv.port,
@@ -1008,6 +1248,11 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     "trend": trend,
                     "overtime_requests": _fetch_my_overtime_requests(api_client, target_d),
                 }
+                _overlay_open_meeting_on_official(
+                    official,
+                    target_d,
+                    getattr(srv, "db", None),
+                )
                 self._send_official(official)
             except Exception as exc:
                 from time_tracker.system.tts_api import TrackerApiError, TrackerReauthenticationRequired
@@ -1057,6 +1302,11 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 data = srv.dashboard_service.get_dashboard_data(
                     target_date=target_d,
                     force_refresh=force_refresh,
+                )
+                _overlay_open_meeting_on_payload(
+                    data,
+                    _dashboard_day_for(data, target_d, srv.dashboard_service),
+                    getattr(srv, "db", None),
                 )
                 dash_status = data.get("status", "ok")
                 is_available = dash_status in ("ok", "stale")
@@ -1216,8 +1466,18 @@ def open_dashboard(
 
     if server is not None:
         data = server.dashboard_service.get_dashboard_data(target_date=target_date, force_refresh=True)
+        _overlay_open_meeting_on_payload(
+            data,
+            _dashboard_day_for(data, target_date, server.dashboard_service),
+            db,
+        )
     else:
         data = DashboardDataService(api_client).get_dashboard_data(target_date=target_date, force_refresh=True)
+        _overlay_open_meeting_on_payload(
+            data,
+            _dashboard_day_for(data, target_date),
+            db,
+        )
 
     server_port = server.port if server else None
     server_token = server.token if server else None

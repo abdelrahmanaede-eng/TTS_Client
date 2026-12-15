@@ -323,17 +323,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     font-variant-numeric: tabular-nums;
   }
   .kpi-sub { font-size: 12px; color: var(--text-faint); }
-  .kpi-progress {
-    height: 3px; border-radius: 999px;
-    background: var(--track);
-    margin-top: 11px; overflow: hidden;
-  }
-  .kpi-progress > i {
-    display: block; height: 100%;
-    background: var(--work);
-    border-radius: 999px;
-    transition: width 0.4s ease;
-  }
 
   /* ---------------- Cards ---------------- */
   .card {
@@ -1009,8 +998,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     <div class="kpi-card kpi-worked" role="group" aria-labelledby="kpi-title-worked">
       <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-worked" data-i18n="kpi.worked">Worked Time</span></div>
       <div class="kpi-val" id="kpi-val-worked">__TT_WORKED__</div>
-      <div class="kpi-sub" id="kpi-sub-worked" data-i18n="kpi.worked.sub">Authoritative TTS Server total</div>
-      <div class="kpi-progress"><i id="kpi-worked-progress" style="width:0%"></i></div>
     </div>
     <div class="kpi-card kpi-ot" role="group" aria-labelledby="kpi-title-ot">
       <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="kpi-title-ot" data-i18n="kpi.overtime">Overtime</span></div>
@@ -1272,8 +1259,6 @@ const I18N = {
     "tab.timeline": "Work-Window Timeline",
     "tab.official": "Official TTS Server",
     "kpi.worked": "Worked Time",
-    "kpi.worked.sub": "Authoritative TTS Server total",
-    "kpi.worked.sub.net": "TTS Server total, meetings excluded",
     "kpi.overtime": "Overtime",
     "kpi.overtime.sub": "Approved by TTS Server",
     "kpi.overtime.sub.pending": "From the timeline, awaiting approval",
@@ -1293,7 +1278,6 @@ const I18N = {
     "kpi.meeting": "Meetings",
     "kpi.meeting.sub": "Confirmed meetings, not counted as Worked Time",
     "kpi.meeting.sub.timeline": "From the TTS timeline segments, not counted as Worked Time",
-    "kpi.target": "Target: {target}h • {pct}% • Remaining: {remaining}",
     "trend.title": "14-Day Activity Trend",
     "trend.sub": "Authoritative TTS Server totals",
     "trend.unknown": "No data loaded for this day",
@@ -1452,8 +1436,6 @@ const I18N = {
     "tab.timeline": "الجدول الزمني",
     "tab.official": "خادم TTS الرسمي",
     "kpi.worked": "وقت العمل",
-    "kpi.worked.sub": "إجمالي معتمد من خادم TTS",
-    "kpi.worked.sub.net": "إجمالي معتمد من خادم TTS بعد استبعاد الاجتماعات",
     "kpi.overtime": "وقت إضافي",
     "kpi.overtime.sub": "معتمد من خادم TTS",
     "kpi.overtime.sub.pending": "من الجدول الزمني، لسه بانتظار الاعتماد",
@@ -1473,7 +1455,6 @@ const I18N = {
     "kpi.meeting": "اجتماعات",
     "kpi.meeting.sub": "اجتماعات مؤكدة، مستبعدة من وقت العمل",
     "kpi.meeting.sub.timeline": "من فترات الجدول الزمني لخادم TTS، مستبعدة من وقت العمل",
-    "kpi.target": "المستهدف: {target} س • {pct}% • المتبقي: {remaining}",
     "trend.title": "نشاط آخر 14 يومًا",
     "trend.sub": "إجماليات معتمدة من خادم TTS",
     "trend.unknown": "لا توجد بيانات محمّلة لهذا اليوم",
@@ -2917,19 +2898,22 @@ function updateEmptyDayBanner() {
 }
 
 /* ---------------------------------------------------------------------
-   Worked Time is net of meetings (owner rule, 2026-12-12)
+   Worked Time holds activity only: meetings and overtime stand on their own
    ---------------------------------------------------------------------
    The Server's ``worked_hours`` is the union of activity and meetings
-   (``ClientDashboardCalculator.Calculate``), which is why the meeting card used
-   to announce that the meetings sat inside Worked. A meeting is time in a
-   meeting, not time worked: leaving it inside the Worked card made Worked +
-   Meetings count the same minutes twice, and made the Summary disagree with the
+   (``ClientDashboardCalculator.Calculate``), and pending overtime sits inside
+   it too until it is approved. A meeting is time in a meeting and overtime is
+   overtime, not time worked: leaving either inside the Worked card made the
+   cards count the same minutes twice, and made the Summary disagree with the
    Official tab, whose ``activeMinutes`` never contains a meeting session.
 
-   ``unclassified_meeting_hours`` is the meeting time the Server itself left out
-   of worked (a meeting outside the tracked window or inside overtime), so what
-   comes off here is exactly the part that sits inside the total — and never
-   more than the card shows.
+   The meeting figure is taken from the timeline's meeting blocks — the same
+   number the Meetings card prints, including a meeting still in progress —
+   and only falls back to the Server's day total when the day carries no blocks
+   at all. ``unclassified_meeting_hours`` is the meeting time the Server itself
+   left out of worked (a meeting outside the tracked window or inside
+   overtime), so what comes off here is exactly the part that sits inside the
+   total — and never more than the card shows.
    --------------------------------------------------------------------- */
 /* "5h 05m" -> 18300. The Server's formatted string is whole minutes, so the
    arithmetic below never drifts by the rounding in ``*_hours`` (5.08 h is
@@ -2942,15 +2926,33 @@ function durToSec(text) {
   return mins ? Number(mins[1]) * 60 : 0;
 }
 
+/* Meeting time that has to come out of Worked Time. It is read from the very
+   same figure the Meetings card prints (the timeline's meeting blocks,
+   including a meeting still in progress), so the two cards can never disagree.
+   The Server's day total is only the fallback for a day that carries no
+   blocks at all. */
+function meetingSecondsForWorked() {
+  const fromSegments = segmentMeetingSeconds();
+  if (fromSegments > 0) return fromSegments;
+  return durToSec(CURRENT_DATA.meeting_formatted)
+    || Math.round((Number(CURRENT_DATA.meeting_hours) || 0) * 3600);
+}
+
 function workedNetOfMeetings() {
   const workedSec = durToSec(CURRENT_DATA.worked_formatted)
     || Math.round((Number(CURRENT_DATA.worked_hours) || 0) * 3600);
-  const meetingSec = durToSec(CURRENT_DATA.meeting_formatted)
-    || Math.round((Number(CURRENT_DATA.meeting_hours) || 0) * 3600);
+  const approvedOtSec = durToSec(CURRENT_DATA.overtime_formatted)
+    || Math.round((Number(CURRENT_DATA.overtime_hours) || 0) * 3600);
+  // The Server's worked total holds activity + meetings + any overtime that is
+  // not approved yet; approved overtime sits on its own card. Add the approved
+  // figure back so this is the day's gross active time, then take meetings and
+  // overtime off once — each on its own card, never inside Worked.
+  const grossSec = workedSec + approvedOtSec;
+  const meetingSec = meetingSecondsForWorked();
   const outsideSec = durToSec(CURRENT_DATA.unclassified_meeting_formatted)
     || Math.round((Number(CURRENT_DATA.unclassified_meeting_hours) || 0) * 3600);
-  const excluded = Math.max(0, Math.min(meetingSec - outsideSec, workedSec));
-  return { workedSec: workedSec, excluded: excluded, net: Math.max(0, workedSec - excluded) };
+  const meetingExcluded = Math.max(0, Math.min(meetingSec - outsideSec, grossSec));
+  return { workedSec: workedSec, grossSec: grossSec, meetingExcluded: meetingExcluded };
 }
 
 /* Overtime is a line of its own (owner rule, 2026-12-12: "الوقت الإضافي ملهوش
@@ -2974,29 +2976,28 @@ function segmentOvertimeSeconds() {
 }
 
 function overtimeSplit() {
-  const approvedSec = durToSec(CURRENT_DATA.overtime_formatted);
+  const approvedSec = durToSec(CURRENT_DATA.overtime_formatted)
+    || Math.round((Number(CURRENT_DATA.overtime_hours) || 0) * 3600);
   const hasOfficial = CURRENT_DATA.official_overtime_sec !== undefined && CURRENT_DATA.official_overtime_sec !== null;
   const trackedSec = hasOfficial
     ? Math.max(0, Number(CURRENT_DATA.official_overtime_sec) || 0)
     : segmentOvertimeSeconds();
-  return { approvedSec: approvedSec, pendingSec: Math.max(0, trackedSec - approvedSec) };
+  const totalSec = Math.max(approvedSec, trackedSec);
+  return { approvedSec: approvedSec, totalSec: totalSec, pendingSec: Math.max(0, totalSec - approvedSec) };
 }
 
-function updateWorkedKpiSub() {
-  const sub = document.getElementById('kpi-sub-worked');
-  const bar = document.getElementById('kpi-worked-progress');
+function updateWorkedKpi() {
   const val = document.getElementById('kpi-val-worked');
   const chip = document.getElementById('date-display-hours');
   const otVal = document.getElementById('kpi-val-ot');
   const otSub = document.getElementById('kpi-sub-ot');
   const net = workedNetOfMeetings();
   const ot = overtimeSplit();
-  // Only what the day actually carries can move: a 20-minute day cannot hand
-  // the Overtime card more than 20 minutes.
-  const movedSec = Math.min(ot.pendingSec, net.net);
-  const workedOut = Math.max(0, net.net - movedSec);
-  const targetH = Number(CURRENT_DATA.target_hours || 0);
-  const targetSec = targetH * 3600;
+  // Meetings and overtime each stand on their own card: both come off the
+  // gross active time, so Worked Time never contains either of them.
+  const otTotal = Math.max(ot.approvedSec, Math.min(ot.totalSec, net.grossSec));
+  const movedSec = Math.max(0, otTotal - ot.approvedSec);
+  const workedOut = Math.max(0, net.grossSec - net.meetingExcluded - otTotal);
 
   if (val) val.textContent = fmtDur(hmString(workedOut));
   if (chip) chip.textContent = fmtDur(hmString(workedOut));
@@ -3004,21 +3005,6 @@ function updateWorkedKpiSub() {
   if (otSub) {
     otSub.textContent = movedSec > 0 ? t('kpi.overtime.sub.pending') : t('kpi.overtime.sub');
   }
-
-  let pct = 0;
-  if (sub) {
-    if (targetSec > 0) {
-      pct = Math.max(0, Math.min(100, Math.round((workedOut / targetSec) * 1000) / 10));
-      sub.textContent = t('kpi.target', {
-        target: targetH,
-        pct: pct,
-        remaining: fmtDur(hmString(Math.max(0, targetSec - workedOut)))
-      });
-    } else {
-      sub.textContent = net.excluded > 0 ? t('kpi.worked.sub.net') : t('kpi.worked.sub');
-    }
-  }
-  if (bar) bar.style.width = pct + '%';
 }
 
 /* ---------------------------------------------------------------------
@@ -3068,7 +3054,7 @@ function applySegmentKpis() {
 
   // Worked Time is written last: it is the card the meeting figure comes off
   // (see ``workedNetOfMeetings``), so it must see the day's meeting total.
-  updateWorkedKpiSub();
+  updateWorkedKpi();
 }
 
 /* =====================================================================
@@ -3250,6 +3236,9 @@ function selectDay(dateStr, opts) {
   CURRENT_DATA = DAYS[dateStr] || getEmptyDay(dateStr);
 
   withScrollAnchor(renderSelectedDay);
+  // The comparison periods are anchored on the selected day's calendar week /
+  // month, so stepping to another day must redraw them too.
+  renderComparison();
   updateServerStatusBanner(Object.assign({}, ROOT_DATA, {
     is_final: CURRENT_DATA.isFinal !== undefined ? CURRENT_DATA.isFinal : ROOT_DATA.is_final,
     final_at_utc: CURRENT_DATA.finalAtUtc !== undefined ? CURRENT_DATA.finalAtUtc : ROOT_DATA.final_at_utc,
@@ -3383,6 +3372,130 @@ function netWorkedText(period) {
   return fmtDur(hmString(netWorkedSec(period)));
 }
 
+/* ---------------------------------------------------------------------
+   Calendar periods (owner rule, 2026-12-15)
+   ---------------------------------------------------------------------
+   The Server's comparison uses trailing windows (the last 7 days, the last
+   ~30 days). The owner wants calendar boundaries instead: a week runs Sunday
+   → Saturday (Egypt), so the current week is compared with the previous
+   Sunday → Saturday; a month runs from day 1 to its last day, compared with
+   the whole previous month.
+
+   The Server's per-day payload (``ROOT_DATA.days``, ~90 days) already carries
+   every day's totals, so the periods are summed here for ``week`` and
+   ``month``. ``year`` keeps the Server's figure because the payload does not
+   reach back a whole year. */
+function parseIsoDateLocal(str) {
+  const m = String(str || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+function isoDateLocal(d) {
+  return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+}
+
+function addDaysLocal(d, days) {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate() + days);
+}
+
+function calendarPeriodRange(kind, anchorDate) {
+  if (kind === 'week') {
+    // getDay(): 0 = Sunday … 6 = Saturday
+    const curStart = addDaysLocal(anchorDate, -anchorDate.getDay());
+    const curEnd = addDaysLocal(curStart, 6);
+    const prevStart = addDaysLocal(curStart, -7);
+    const prevEnd = addDaysLocal(prevStart, 6);
+    return { curStart, curEnd, prevStart, prevEnd };
+  }
+  if (kind === 'month') {
+    const curStart = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 1);
+    const curEnd = new Date(anchorDate.getFullYear(), anchorDate.getMonth() + 1, 0);
+    const prevStart = new Date(anchorDate.getFullYear(), anchorDate.getMonth() - 1, 1);
+    const prevEnd = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 0);
+    return { curStart, curEnd, prevStart, prevEnd };
+  }
+  return null;
+}
+
+function periodTotalsFromDays(startDate, endDate) {
+  const days = ROOT_DATA.days || {};
+  const startKey = isoDateLocal(startDate);
+  const endKey = isoDateLocal(endDate);
+  let workedSec = 0;
+  let overtimeSec = 0;
+  let meetingSec = 0;
+  const appSecs = {};
+  Object.keys(days).forEach(key => {
+    if (key < startKey || key > endKey) return;
+    const day = days[key] || {};
+    workedSec += Math.round((Number(day.worked_hours) || 0) * 3600)
+      || durToSec(day.worked_formatted);
+    overtimeSec += Math.round((Number(day.overtime_hours) || 0) * 3600)
+      || durToSec(day.overtime_formatted);
+    meetingSec += Math.round((Number(day.meeting_hours) || 0) * 3600)
+      || durToSec(day.meeting_formatted);
+    (Array.isArray(day.app_usage) ? day.app_usage : []).forEach(item => {
+      const name = String((item && item.app_name) || '').trim();
+      const sec = Number(item && item.active_seconds) || 0;
+      if (name && sec > 0) appSecs[name] = (appSecs[name] || 0) + sec;
+    });
+  });
+  let topApp = '';
+  let topSec = 0;
+  Object.keys(appSecs).forEach(name => {
+    if (appSecs[name] > topSec) {
+      topSec = appSecs[name];
+      topApp = name;
+    }
+  });
+  return {
+    workedSec: workedSec,
+    overtimeSec: overtimeSec,
+    meetingSec: meetingSec,
+    topApp: topApp,
+    dict: {
+      start: startKey,
+      end: endKey,
+      worked_sec: workedSec,
+      worked_formatted: hmString(workedSec),
+      overtime_sec: overtimeSec,
+      overtime_formatted: hmString(overtimeSec),
+      meeting_sec: meetingSec,
+      meeting_formatted: hmString(meetingSec)
+    }
+  };
+}
+
+function periodPercentDelta(curSec, prevSec) {
+  if (!(prevSec > 0)) return null;
+  return Math.round(((curSec - prevSec) / prevSec) * 1000) / 10;
+}
+
+function comparisonPeriod(kind) {
+  const serverData = ROOT_DATA.comparison || {};
+  if (kind !== 'week' && kind !== 'month') return serverData[kind] || null;
+  if (!Object.keys(ROOT_DATA.days || {}).length) return serverData[kind] || null;
+  const anchor = parseIsoDateLocal(ACTIVE_DATE)
+    || parseIsoDateLocal(serverToday())
+    || new Date();
+  const range = calendarPeriodRange(kind, anchor);
+  if (!range) return serverData[kind] || null;
+  const cur = periodTotalsFromDays(range.curStart, range.curEnd);
+  const prev = periodTotalsFromDays(range.prevStart, range.prevEnd);
+  return {
+    current: cur.dict,
+    previous: prev.dict,
+    delta: {
+      worked_pct: periodPercentDelta(cur.workedSec, prev.workedSec),
+      overtime_pct: periodPercentDelta(cur.overtimeSec, prev.overtimeSec),
+      meeting_pct: periodPercentDelta(cur.meetingSec, prev.meetingSec)
+    },
+    top_app: cur.topApp,
+    previous_top_app: prev.topApp
+  };
+}
+
 function formatDelta(value) {
   if (value === null || value === undefined) {
     return '<span class="delta-flat">—</span>';
@@ -3405,8 +3518,7 @@ function renderComparison() {
   const rangeEl = document.getElementById('cmp-range');
   if (!container) return;
 
-  const data = ROOT_DATA.comparison || {};
-  const period = data[ACTIVE_PERIOD];
+  const period = comparisonPeriod(ACTIVE_PERIOD);
   if (!period) {
     if (rangeEl) rangeEl.textContent = '';
     container.innerHTML = '<div class="empty-note">' + esc(t('empty.comparison')) + '</div>';
