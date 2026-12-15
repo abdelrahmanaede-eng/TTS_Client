@@ -33,21 +33,18 @@ DEFAULT_GRACE_PERIOD_SECONDS = 180
 #: is a stale default rather than a choice and is normalised on load.
 LEGACY_GRACE_PERIOD_SECONDS = 300
 
-#: How long a meeting must stay on screen before it is recorded. Twenty seconds
-#: is one tick: the owner's complaint was that joining a call went unnoticed for
-#: a whole minute ("معرفش ان انا دخلت علطول اخد وقت"). A meeting whose microphone
-#: is already open needs only :data:`meeting_detect.MIC_CONFIRMED_MIN_SECONDS`.
+#: How long a meeting must stay on screen before it is recorded. Ten seconds
+#: is two ticks: the owner's complaint was that joining a call went unnoticed
+#: for a whole minute ("معرفش ان انا دخلت علطول اخد وقت"). A meeting whose
+#: microphone is already open needs only
+#: :data:`meeting_detect.MIC_CONFIRMED_MIN_SECONDS`.
 DEFAULT_MEETING_MIN_SECONDS = 10
-#: Values the owner never chose through Settings (the pre-1.7.7 60 s and the
-#: 1.7.7 20 s) are normalised on load to the current default.
-LEGACY_MEETING_MIN_SECONDS = (20, 60)
 #: How long the meeting may be unseen before it is closed. Three seconds:
 #: on a 5 s tick, the first tick after the meeting closes ends the call
 #: immediately (~0-5 s) instead of waiting 10-15 s. Alt-tabbing no longer
 #: needs a long grace, because every visible window is inspected and an open
 #: microphone keeps the call alive.
 DEFAULT_MEETING_END_GRACE_SECONDS = 3
-LEGACY_MEETING_END_GRACE_SECONDS = (10, 20, 120)
 
 DEFAULT_DASHBOARD_THEME = "light"
 DASHBOARD_THEMES: tuple[str, ...] = ("light", "dark", "warm")
@@ -234,6 +231,55 @@ def _int_or_zero(value: Any) -> int:
         return 0
 
 
+def _coerce_int(
+    data: dict[str, Any],
+    key: str,
+    default: int,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
+    """Read one integer key, falling back to ``default`` for that key only.
+
+    A malformed value is replaced by the default and the other keys are still
+    read: one bad entry must never reset the whole configuration (audit F9).
+    """
+    value = data.get(key, default)
+    if isinstance(value, bool):
+        return default
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return default
+    if minimum is not None and number < minimum:
+        number = minimum
+    if maximum is not None and number > maximum:
+        number = maximum
+    return number
+
+
+def _coerce_bool(data: dict[str, Any], key: str, default: bool) -> bool:
+    """Read one boolean key, accepting the usual JSON/text spellings."""
+    value = data.get(key, default)
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off", ""):
+            return False
+    return default
+
+
+def _coerce_language(data: dict[str, Any]) -> str:
+    """Return ``en`` or ``ar``; anything else falls back to ``en``."""
+    value = str(data.get("language", "en") or "en").strip().lower()
+    return value if value in ("en", "ar") else "en"
+
+
 def is_valid_config(data: Any) -> bool:
     """Verify that configuration data contains valid types and ranges."""
     if not isinstance(data, dict):
@@ -255,86 +301,80 @@ def load_config(path: Path | None = None) -> Config:
     try:
         with open(config_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-
-        if not is_valid_config(data):
-            raise ValueError("Invalid configuration values")
-
-        # Fill any newly added config fields from defaults
-        merged: dict[str, Any] = dict(DEFAULT_CONFIG)
-        merged.update(data)
-
-        # Normalise the retired 5-minute idle fallback to the Server's 3-minute
-        # default. The value was never exposed in Settings, so 300 is a stale
-        # default and not an operator choice.
-        try:
-            stored_grace = int(merged.get("grace_period_seconds", DEFAULT_GRACE_PERIOD_SECONDS))
-        except (TypeError, ValueError):
-            stored_grace = DEFAULT_GRACE_PERIOD_SECONDS
-        if stored_grace == LEGACY_GRACE_PERIOD_SECONDS:
-            stored_grace = DEFAULT_GRACE_PERIOD_SECONDS
-
-        # Same treatment for the two meeting windows: neither was ever exposed in
-        # Settings, so a stored 60 / 120 is the pre-1.7.7 default and not an
-        # operator choice. Left alone they would keep a joined call invisible for
-        # a minute and delay the "meeting ended" prompt by two.
-        try:
-            stored_meeting_min = int(merged.get("meeting_min_seconds", DEFAULT_MEETING_MIN_SECONDS))
-        except (TypeError, ValueError):
-            stored_meeting_min = DEFAULT_MEETING_MIN_SECONDS
-        if stored_meeting_min in LEGACY_MEETING_MIN_SECONDS:
-            stored_meeting_min = DEFAULT_MEETING_MIN_SECONDS
-        try:
-            stored_meeting_grace = int(
-                merged.get("meeting_end_grace_seconds", DEFAULT_MEETING_END_GRACE_SECONDS)
-            )
-        except (TypeError, ValueError):
-            stored_meeting_grace = DEFAULT_MEETING_END_GRACE_SECONDS
-        if stored_meeting_grace in LEGACY_MEETING_END_GRACE_SECONDS:
-            stored_meeting_grace = DEFAULT_MEETING_END_GRACE_SECONDS
-
-        cfg = Config(
-            grace_period_seconds=stored_grace,
-            tick_interval_seconds=int(merged.get("tick_interval_seconds", 5)),
-            autostart_enabled=bool(merged.get("autostart_enabled", True)),
-            language=str(merged.get("language", "en")).lower() if str(merged.get("language", "en")).lower() in ("en", "ar") else "en",
-            enable_stretch_reminder=bool(merged.get("enable_stretch_reminder", True)),
-            stretch_reminder_minutes=int(merged.get("stretch_reminder_minutes", 120)),
-            enable_auto_weekly_backup=bool(merged.get("enable_auto_weekly_backup", True)),
-            enable_app_tracking=bool(merged.get("enable_app_tracking", True)),
-            # Absent key means "on": a build that has never asked must behave
-            # like the owner's build. A stored ``false`` is the explicit opt-out.
-            enable_window_context=bool(merged.get("enable_window_context", True)),
-            meeting_auto_detect=bool(merged.get("meeting_auto_detect", True)),
-            meeting_min_seconds=max(10, min(1800, stored_meeting_min)),
-            meeting_end_grace_seconds=max(0, min(900, stored_meeting_grace)),
-            enable_retention_cleanup=bool(merged.get("enable_retention_cleanup", True)),
-            retention_days=max(0, int(merged.get("retention_days", 90))),
-            active_check_enabled=bool(merged.get("active_check_enabled", True)),
-            active_check_interval_min=max(1, min(60, int(merged.get("active_check_interval_min", 3)))),
-            # 0 is meaningful here ("follow the organization"), so it is kept
-            # instead of being clamped up to 1.
-            presence_check_override_min=max(0, min(60, _int_or_zero(merged.get("presence_check_override_min", 0)))),
-            update_source_path=str(merged.get("update_source_path") or DEFAULT_UPDATE_SOURCE).strip(),
-            required_update_publisher=str(merged.get("required_update_publisher") or "").strip(),
-            backup_keep_count=max(1, min(52, int(merged.get("backup_keep_count", 8)))),
-            enable_dashboard_server=bool(merged.get("enable_dashboard_server", True)),
-            log_level=normalize_log_level(merged.get("log_level", DEFAULT_LOG_LEVEL)),
-            dashboard_theme=normalize_dashboard_theme(merged.get("dashboard_theme", DEFAULT_DASHBOARD_THEME)),
-        )
-        if {
-            "work_start",
-            "work_end",
-            "work_days",
-            "holidays",
-            "daily_target_hours",
-            "weekly_target_hours",
-        }.intersection(data):
-            logger.info("Removing obsolete local work schedule and target settings from configuration.")
-            cfg.save(config_path)
-        return cfg
-
     except Exception as exc:
-        logger.warning("Config corrupted or unreadable (%s); recreating defaults.", exc)
+        logger.warning("Config unreadable (%s); recreating defaults.", exc)
         cfg = Config()
         cfg.save(config_path)
         return cfg
+
+    if not is_valid_config(data):
+        logger.warning("Config file is not a JSON object; recreating defaults.")
+        cfg = Config()
+        cfg.save(config_path)
+        return cfg
+
+    # Fill any newly added config fields from defaults
+    merged: dict[str, Any] = dict(DEFAULT_CONFIG)
+    merged.update(data)
+
+    # Every key is validated on its own below: a single malformed value falls
+    # back to that key's default and the rest of the file is kept (audit F9).
+    # In particular a stored meeting window that is a valid positive integer is
+    # the operator's choice and is kept as it is — it is no longer rewritten to
+    # the current default just because it equals an old default value.
+
+    # Normalise the retired 5-minute idle fallback to the Server's 3-minute
+    # default. The value was never exposed in Settings, so 300 is a stale
+    # default and not an operator choice.
+    stored_grace = _coerce_int(
+        merged, "grace_period_seconds", DEFAULT_GRACE_PERIOD_SECONDS, minimum=1, maximum=3600
+    )
+    if stored_grace == LEGACY_GRACE_PERIOD_SECONDS:
+        stored_grace = DEFAULT_GRACE_PERIOD_SECONDS
+
+    cfg = Config(
+        grace_period_seconds=stored_grace,
+        tick_interval_seconds=_coerce_int(merged, "tick_interval_seconds", 5, minimum=1, maximum=300),
+        autostart_enabled=_coerce_bool(merged, "autostart_enabled", True),
+        language=_coerce_language(merged),
+        enable_stretch_reminder=_coerce_bool(merged, "enable_stretch_reminder", True),
+        stretch_reminder_minutes=_coerce_int(merged, "stretch_reminder_minutes", 120, minimum=1),
+        enable_auto_weekly_backup=_coerce_bool(merged, "enable_auto_weekly_backup", True),
+        enable_app_tracking=_coerce_bool(merged, "enable_app_tracking", True),
+        # Absent key means "on": a build that has never asked must behave
+        # like the owner's build. A stored ``false`` is the explicit opt-out.
+        enable_window_context=_coerce_bool(merged, "enable_window_context", True),
+        meeting_auto_detect=_coerce_bool(merged, "meeting_auto_detect", True),
+        meeting_min_seconds=_coerce_int(
+            merged, "meeting_min_seconds", DEFAULT_MEETING_MIN_SECONDS, minimum=10, maximum=1800
+        ),
+        meeting_end_grace_seconds=_coerce_int(
+            merged, "meeting_end_grace_seconds", DEFAULT_MEETING_END_GRACE_SECONDS, minimum=0, maximum=900
+        ),
+        enable_retention_cleanup=_coerce_bool(merged, "enable_retention_cleanup", True),
+        retention_days=_coerce_int(merged, "retention_days", 90, minimum=0),
+        active_check_enabled=_coerce_bool(merged, "active_check_enabled", True),
+        active_check_interval_min=_coerce_int(merged, "active_check_interval_min", 3, minimum=1, maximum=60),
+        # 0 is meaningful here ("follow the organization"), so it is kept
+        # instead of being clamped up to 1.
+        presence_check_override_min=_coerce_int(
+            merged, "presence_check_override_min", 0, minimum=0, maximum=60
+        ),
+        update_source_path=str(merged.get("update_source_path") or DEFAULT_UPDATE_SOURCE).strip(),
+        required_update_publisher=str(merged.get("required_update_publisher") or "").strip(),
+        backup_keep_count=_coerce_int(merged, "backup_keep_count", 8, minimum=1, maximum=52),
+        enable_dashboard_server=_coerce_bool(merged, "enable_dashboard_server", True),
+        log_level=normalize_log_level(merged.get("log_level", DEFAULT_LOG_LEVEL)),
+        dashboard_theme=normalize_dashboard_theme(merged.get("dashboard_theme", DEFAULT_DASHBOARD_THEME)),
+    )
+    if {
+        "work_start",
+        "work_end",
+        "work_days",
+        "holidays",
+        "daily_target_hours",
+        "weekly_target_hours",
+    }.intersection(data):
+        logger.info("Removing obsolete local work schedule and target settings from configuration.")
+        cfg.save(config_path)
+    return cfg
