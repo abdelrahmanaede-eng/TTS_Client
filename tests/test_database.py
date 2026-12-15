@@ -33,22 +33,77 @@ class TestConfig(unittest.TestCase):
             # File should now contain valid JSON
             self.assertNotIn('"work_start"', cfg_path.read_text(encoding="utf-8"))
 
-    def test_the_old_meeting_windows_are_migrated(self) -> None:
-        """60 / 120 / 20 were defaults across 1.7.4–1.7.7, never a Settings choice.
+    def test_stored_meeting_windows_are_kept_when_they_are_valid(self) -> None:
+        """Audit F9: a valid positive meeting window is the operator's choice.
 
-        Left in place they kept a joined call invisible for a whole minute and
-        delayed the "meeting ended" prompt by two (owner, 2026-12-13).
+        Values that once were defaults (60 / 20 / 120 / 10) used to be rewritten
+        to the current default on every load, so they could never be configured.
+        They are now kept as stored (within the accepted range).
         """
         with tempfile.TemporaryDirectory() as tmp_dir:
             cfg_path = Path(tmp_dir) / "config.json"
-            for stored in (
-                '{"meeting_min_seconds": 60, "meeting_end_grace_seconds": 120}',
-                '{"meeting_min_seconds": 20, "meeting_end_grace_seconds": 20}',
-            ):
-                cfg_path.write_text(stored, encoding="utf-8")
+            for stored_min, stored_grace in ((60, 120), (20, 20), (60, 10), (45, 0)):
+                cfg_path.write_text(
+                    json.dumps(
+                        {
+                            "meeting_min_seconds": stored_min,
+                            "meeting_end_grace_seconds": stored_grace,
+                        }
+                    ),
+                    encoding="utf-8",
+                )
                 cfg = load_config(cfg_path)
-                self.assertEqual(cfg.meeting_min_seconds, 10)
-                self.assertEqual(cfg.meeting_end_grace_seconds, 10)
+                self.assertEqual(cfg.meeting_min_seconds, stored_min)
+                self.assertEqual(cfg.meeting_end_grace_seconds, stored_grace)
+
+    def test_an_invalid_meeting_window_falls_back_to_the_default_only(self) -> None:
+        """Audit F9: one malformed key must not reset the rest of the file."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = Path(tmp_dir) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "meeting_min_seconds": "soon",
+                        "meeting_end_grace_seconds": -5,
+                        "language": "ar",
+                        "update_source_path": "https://example.test/version.json",
+                        "enable_window_context": False,
+                        "presence_check_override_min": 2,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.meeting_min_seconds, 10)
+            self.assertEqual(cfg.meeting_end_grace_seconds, 0)
+            # The rest of the file survives the bad values.
+            self.assertEqual(cfg.language, "ar")
+            self.assertEqual(cfg.update_source_path, "https://example.test/version.json")
+            self.assertFalse(cfg.enable_window_context)
+            self.assertEqual(cfg.presence_check_override_min, 2)
+
+    def test_a_bad_numeric_key_does_not_wipe_other_settings(self) -> None:
+        """Audit F9: each key is coerced on its own, never the whole file."""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            cfg_path = Path(tmp_dir) / "config.json"
+            cfg_path.write_text(
+                json.dumps(
+                    {
+                        "tick_interval_seconds": "five",
+                        "backup_keep_count": None,
+                        "retention_days": "many",
+                        "language": "ar",
+                        "enable_app_tracking": False,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            cfg = load_config(cfg_path)
+            self.assertEqual(cfg.tick_interval_seconds, 5)
+            self.assertEqual(cfg.backup_keep_count, 8)
+            self.assertEqual(cfg.retention_days, 90)
+            self.assertEqual(cfg.language, "ar")
+            self.assertFalse(cfg.enable_app_tracking)
 
     def test_a_chosen_meeting_window_is_kept(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:

@@ -48,7 +48,12 @@ class TestProposal1WindowPollingOptimization(unittest.TestCase):
         self.tmp.cleanup()
 
     def test_activity_tracker_hwnd_caching(self) -> None:
-        """When the active HWND has not changed, tracker reuses cached app_name without re-querying."""
+        """Same HWND: the app name stays cached, the window title is re-read.
+
+        Audit F2: the title used to be cached by HWND too, so a browser tab
+        switch (same window, new title) reported the first tab's title for as
+        long as that window stayed in front.
+        """
         mock_get_app = mock.MagicMock(return_value="Code.exe")
         mock_get_hwnd = mock.MagicMock(return_value=12345)
         mock_get_title = mock.MagicMock(return_value="Project - Visual Studio Code")
@@ -66,12 +71,24 @@ class TestProposal1WindowPollingOptimization(unittest.TestCase):
         self.assertEqual(app1, "Code.exe")
         self.assertEqual(title1, "Project - Visual Studio Code")
         self.assertEqual(mock_get_app.call_count, 1)
+        self.assertEqual(mock_get_title.call_count, 1)
 
-        # Second call with same HWND (12345): must NOT call mock_get_app again
+        # Second call with the same HWND (12345) and the same title: the app
+        # name is NOT re-queried, the title is read again.
         app2, title2 = tracker.get_current_active_window_info()
         self.assertEqual(app2, "Code.exe")
         self.assertEqual(title2, "Project - Visual Studio Code")
         self.assertEqual(mock_get_app.call_count, 1, "Expected cached app name, not a second query")
+        self.assertEqual(mock_get_title.call_count, 2, "Expected the title to be re-read")
+
+        # A tab switch in the same window: same HWND, new title -> detected at
+        # once while the app name lookup stays cached.
+        mock_get_title.return_value = "Inbox (3) - Gmail - Google Chrome"
+        app_tab, title_tab = tracker.get_current_active_window_info()
+        self.assertEqual(app_tab, "Code.exe")
+        self.assertEqual(title_tab, "Inbox (3) - Gmail - Google Chrome")
+        self.assertEqual(mock_get_app.call_count, 1)
+        self.assertEqual(mock_get_title.call_count, 3)
 
         # Third call: HWND changes to 99999 -> must query new app name
         mock_get_hwnd.return_value = 99999
@@ -80,7 +97,9 @@ class TestProposal1WindowPollingOptimization(unittest.TestCase):
 
         app3, title3 = tracker.get_current_active_window_info()
         self.assertEqual(app3, "msedge.exe")
+        self.assertEqual(title3, "Bussma Portal - Microsoft Edge")
         self.assertEqual(mock_get_app.call_count, 2)
+        self.assertEqual(mock_get_title.call_count, 4)
 
     def test_tracker_reset_window_cache(self) -> None:
         """reset_window_cache clears HWND cache so next call queries anew."""
