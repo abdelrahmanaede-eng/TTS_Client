@@ -3467,7 +3467,7 @@ function calendarPeriodRange(kind, anchorDate) {
 }
 
 function periodTotalsFromDays(startDate, endDate) {
-  const days = ROOT_DATA.days || {};
+  const days = DAYS || ROOT_DATA.days || {};
   const startKey = isoDateLocal(startDate);
   const endKey = isoDateLocal(endDate);
   let workedSec = 0;
@@ -3477,12 +3477,10 @@ function periodTotalsFromDays(startDate, endDate) {
   Object.keys(days).forEach(key => {
     if (key < startKey || key > endKey) return;
     const day = days[key] || {};
-    workedSec += Math.round((Number(day.worked_hours) || 0) * 3600)
-      || durToSec(day.worked_formatted);
-    overtimeSec += Math.round((Number(day.overtime_hours) || 0) * 3600)
-      || durToSec(day.overtime_formatted);
-    meetingSec += Math.round((Number(day.meeting_hours) || 0) * 3600)
-      || durToSec(day.meeting_formatted);
+    const split = dayNetSplit(day);
+    workedSec += split.workedSec;
+    overtimeSec += split.overtimeSec;
+    meetingSec += split.meetingSec;
     (Array.isArray(day.app_usage) ? day.app_usage : []).forEach(item => {
       const name = String((item && item.app_name) || '').trim();
       const sec = Number(item && item.active_seconds) || 0;
@@ -3523,7 +3521,7 @@ function periodPercentDelta(curSec, prevSec) {
 function comparisonPeriod(kind) {
   const serverData = ROOT_DATA.comparison || {};
   if (kind !== 'week' && kind !== 'month') return serverData[kind] || null;
-  if (!Object.keys(ROOT_DATA.days || {}).length) return serverData[kind] || null;
+  if (!Object.keys(DAYS || ROOT_DATA.days || {}).length) return serverData[kind] || null;
   const anchor = parseIsoDateLocal(ACTIVE_DATE)
     || parseIsoDateLocal(serverToday())
     || new Date();
@@ -4147,6 +4145,7 @@ async function fetchOfficialDashboardData(showLoading) {
     // be refreshed the moment a richer set of segments arrives.
     applySegmentKpis();
     renderHistory();
+    renderComparison();
     renderPendingApprovals();
 
     if (state) state.style.display = 'none';

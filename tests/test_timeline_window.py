@@ -568,6 +568,10 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertIn("new Date(anchorDate.getFullYear(), anchorDate.getMonth() - 1, 1)", template)
         # The Server comparison still backs the year view (payload is ~90 days).
         self.assertIn("if (kind !== 'week' && kind !== 'month') return serverData[kind] || null;", template)
+        # Period comparison uses dayNetSplit so meetings & overtime are split identically to the KPI cards and trend.
+        self.assertIn("const days = DAYS || ROOT_DATA.days || {};", template)
+        self.assertIn("workedSec += split.workedSec;", template)
+        self.assertIn("meetingSec += split.meetingSec;", template)
 
     def test_trend_excludes_meetings_and_overtime_from_worked(self) -> None:
         """14-day trend Worked must exclude meetings and overtime, with Meeting shown underneath."""
