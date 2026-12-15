@@ -295,7 +295,10 @@ def _launch_post_update_prompt(
     prompt_path: Path | None = None
     try:
         with tempfile.NamedTemporaryFile(suffix=".ps1", delete=False) as prompt_file:
-            prompt_file.write(b"\xef\xbb\xbf" + prompt_source.read_bytes())
+            # Strip any existing UTF-8 BOM so we never write a double BOM (\xef\xbb\xbf\xef\xbb\xbf),
+            # which breaks PowerShell's param(...) block parsing.
+            script_bytes = prompt_source.read_bytes().lstrip(b"\xef\xbb\xbf")
+            prompt_file.write(b"\xef\xbb\xbf" + script_bytes)
             prompt_path = Path(prompt_file.name)
 
         cmd = [

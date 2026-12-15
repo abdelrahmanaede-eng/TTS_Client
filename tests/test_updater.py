@@ -341,6 +341,34 @@ class TestAutoRelaunchAndSilentUpdate(unittest.TestCase):
             self.assertIn("-CleanupInstallerPath", cmd)
             self.assertIn(str(cleanup_path), cmd)
 
+    def test_post_update_prompt_strips_duplicate_bom(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            root = Path(tmp_dir)
+            scripts_dir = root / "scripts"
+            scripts_dir.mkdir()
+            (scripts_dir / "post_update_prompt.ps1").write_bytes(b"\xef\xbb\xbfparam([int]$InstallerProcessId)")
+            written_ps1: list[Path] = []
+
+            def fake_popen(cmd, **_kwargs):
+                file_idx = cmd.index("-File") + 1
+                written_ps1.append(Path(cmd[file_idx]))
+                return mock.Mock(pid=1)
+
+            try:
+                with (
+                    mock.patch.object(updater, "get_app_root", return_value=root),
+                    mock.patch.object(updater.subprocess, "Popen", side_effect=fake_popen),
+                ):
+                    ok = updater._launch_post_update_prompt(999, root / "TimeTracker.exe", "en", auto_relaunch=True)
+                self.assertTrue(ok)
+                self.assertEqual(len(written_ps1), 1)
+                content = written_ps1[0].read_bytes()
+                self.assertTrue(content.startswith(b"\xef\xbb\xbfparam("))
+                self.assertFalse(content.startswith(b"\xef\xbb\xbf\xef\xbb\xbf"))
+            finally:
+                for p in written_ps1:
+                    p.unlink(missing_ok=True)
+
     def test_tray_auto_update_runs_silently_even_in_autostart(self) -> None:
         from time_tracker.core.config import Config
         from time_tracker.ui import tray as tray_mod
