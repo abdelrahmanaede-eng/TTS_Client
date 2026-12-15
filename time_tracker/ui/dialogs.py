@@ -3417,9 +3417,7 @@ def show_remote_overtime_dialog_async(
             )
             project_label.pack(fill="x", pady=(6, 2))
 
-            labels = [
-                f"{option.name} (#{option.project_id})" for option in options
-            ]
+            labels = [option.name for option in options]
             selected = tk.StringVar()
             # The Combobox keeps only the *name* of the Tcl variable, never the
             # Python object. A local StringVar is therefore garbage-collected the

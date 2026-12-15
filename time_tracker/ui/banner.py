@@ -82,7 +82,6 @@ class MissingClockinBanner:
         self._on_hide = on_hide
         self._retry_btn: ttk.Button | None = None
         self._clockin_btn: ttk.Button | None = None
-        self._continue_btn: ttk.Button | None = None
         self._project_combo: ttk.Combobox | None = None
         self._project_options: list[tuple[int, str]] = []
         self._clockin_busy: bool = False
@@ -212,7 +211,7 @@ class MissingClockinBanner:
             and self._on_clock_in is not None
         )
         if is_auto_clockin_mode:
-            self._build_auto_clockin_controls(win, inner, side=side, align=align)
+            self._build_auto_clockin_controls(win, inner, align=align)
         else:
             btn_frame = tk.Frame(inner, bg=BANNER_WARNING_BG)
             btn_frame.pack(fill="x", pady=(10, 0))
@@ -264,9 +263,7 @@ class MissingClockinBanner:
         # label in the card.
         win.bind("<Button-1>", self._drag_start, add="+")
         win.bind("<B1-Motion>", self._drag_move, add="+")
-        if self._continue_btn is not None and str(self._continue_btn["state"]) != "disabled":
-            self._continue_btn.focus_set()
-        elif self._clockin_btn is not None:
+        if self._clockin_btn is not None:
             self._clockin_btn.focus_set()
         elif self._retry_btn is not None:
             self._retry_btn.focus_set()
@@ -276,10 +273,9 @@ class MissingClockinBanner:
         win: tk.Toplevel,
         inner: tk.Frame,
         *,
-        side: str,
         align: str,
     ) -> None:
-        """Build the project picker + Continue + Clock-in buttons for auto clock-out."""
+        """Build the project picker + Clock-in button for auto clock-out."""
         anchor = "e" if self._lang == "ar" else "w"
         tk.Label(
             inner,
@@ -304,21 +300,17 @@ class MissingClockinBanner:
         btn_frame = tk.Frame(inner, bg=BANNER_WARNING_BG)
         btn_frame.pack(fill="x", pady=(2, 0))
 
-        self._continue_btn = ttk.Button(
-            btn_frame,
-            text=t("banner_btn_continue", self._lang),
-            command=self._handle_continue_same_project,
-            state="disabled",
-        )
-        self._continue_btn.pack(side=side, padx=(0, 8), expand=True, fill="x")
-
+        # One action only: clock in on the project selected in the dropdown.
+        # The dropdown is pre-selected to the previous project when it is
+        # eligible, so "continue on the same project" and "clock in" were the
+        # same call twice — a second button with the same effect read as a bug.
         self._clockin_btn = ttk.Button(
             btn_frame,
             text=t("banner_btn_clockin", self._lang),
             command=self._handle_clockin_selected,
             state="disabled",
         )
-        self._clockin_btn.pack(side=side, expand=True, fill="x")
+        self._clockin_btn.pack(fill="x")
 
         reload_lbl = tk.Label(
             inner,
@@ -337,8 +329,6 @@ class MissingClockinBanner:
         if self._load_clock_in_options is None:
             return
         self.set_status(t("banner_loading_projects", self._lang))
-        if self._continue_btn is not None:
-            self._continue_btn.config(state="disabled")
         if self._clockin_btn is not None:
             self._clockin_btn.config(state="disabled")
         if self._project_combo is not None:
@@ -365,14 +355,12 @@ class MissingClockinBanner:
             self._position_window()
             return
 
-        labels = [f"{name} (#{pid})" for pid, name in self._project_options]
+        labels = [name for _pid, name in self._project_options]
         selected_idx = 0
-        prev_eligible = False
         if self._previous_project_id is not None:
             for idx, (pid, _name) in enumerate(self._project_options):
                 if str(pid) == self._previous_project_id:
                     selected_idx = idx
-                    prev_eligible = True
                     break
 
         if self._project_combo is not None:
@@ -380,19 +368,8 @@ class MissingClockinBanner:
             self._project_combo.current(selected_idx)
         if self._clockin_btn is not None:
             self._clockin_btn.config(state="normal")
-        if self._continue_btn is not None:
-            self._continue_btn.config(state="normal" if prev_eligible else "disabled")
         self.set_status("")
         self._position_window()
-
-    def _handle_continue_same_project(self) -> None:
-        if self._previous_project_id is None:
-            return
-        try:
-            pid = int(self._previous_project_id)
-        except (TypeError, ValueError):
-            return
-        self._submit_clock_in(pid)
 
     def _handle_clockin_selected(self) -> None:
         if self._project_combo is None or not self._project_options:
@@ -408,8 +385,6 @@ class MissingClockinBanner:
             return
         self._clockin_busy = True
         self.set_status(t("banner_clockin_in_progress", self._lang))
-        if self._continue_btn is not None:
-            self._continue_btn.config(state="disabled")
         if self._clockin_btn is not None:
             self._clockin_btn.config(state="disabled")
         if self._project_combo is not None:
@@ -436,12 +411,6 @@ class MissingClockinBanner:
             self._project_combo.config(state="readonly" if has_options else "disabled")
         if self._clockin_btn is not None:
             self._clockin_btn.config(state="normal" if has_options else "disabled")
-        if self._continue_btn is not None:
-            prev_ok = (
-                self._previous_project_id is not None
-                and any(str(pid) == self._previous_project_id for pid, _ in self._project_options)
-            )
-            self._continue_btn.config(state="normal" if prev_ok else "disabled")
 
     def _position_window(self) -> None:
         if self._window is None:
@@ -543,7 +512,6 @@ class MissingClockinBanner:
         self._drag_offset = None
         self._retry_btn = None
         self._clockin_btn = None
-        self._continue_btn = None
         self._project_combo = None
         self._status_label = None
 

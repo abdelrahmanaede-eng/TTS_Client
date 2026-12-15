@@ -894,7 +894,8 @@ TRANSLATIONS["en"].update({
     "banner_auto_closed_title": "You were clocked out automatically",
     "banner_auto_closed_message": (
         "No activity on this device for {minutes} minutes, so your session was "
-        "closed automatically. Clock in again here or continue on the same project."
+        "closed automatically. Your previous project is selected below — clock "
+        "in again on it, or pick another project first."
     ),
     "banner_quit_closed_title": "You were clocked out when TTS closed",
     "banner_quit_closed_message": (
@@ -904,7 +905,6 @@ TRANSLATIONS["en"].update({
     "banner_expected_project": "Expected project: {project}",
     "banner_previous_project": "Previous project: {project}",
     "banner_select_project": "Select project for Clock-in:",
-    "banner_btn_continue": "Continue on same project",
     "banner_btn_clockin": "Clock In",
     "banner_loading_projects": "Loading eligible projects...",
     "banner_no_eligible_projects": "No remote TTS-allowed projects are available right now.",
@@ -963,7 +963,8 @@ TRANSLATIONS["ar"].update({
     "banner_auto_closed_title": "تم تسجيل خروجك تلقائيًا",
     "banner_auto_closed_message": (
         "مفيش نشاط على الجهاز من {minutes} دقائق، فتم تسجيل الخروج تلقائيًا. "
-        "تقدر تعمل Clock-in تاني من هنا أو تكمل على نفس المشروع."
+        "مشروعك السابق متحدد تحت — تقدر تعمل Clock-in عليه، أو تختار مشروع "
+        "تاني الأول."
     ),
     "banner_quit_closed_title": "تم تسجيل خروجك لما قفلت TTS",
     "banner_quit_closed_message": (
@@ -973,7 +974,6 @@ TRANSLATIONS["ar"].update({
     "banner_expected_project": "المشروع المتوقع: {project}",
     "banner_previous_project": "المشروع السابق: {project}",
     "banner_select_project": "اختر المشروع للـ Clock-in:",
-    "banner_btn_continue": "أكمل على نفس المشروع",
     "banner_btn_clockin": "تسجيل دخول (Clock-in)",
     "banner_loading_projects": "جاري تحميل المشاريع المتاحة...",
     "banner_no_eligible_projects": "مفيش مشاريع Remote ومسموح لها بالـ TTS متاحة دلوقتي.",

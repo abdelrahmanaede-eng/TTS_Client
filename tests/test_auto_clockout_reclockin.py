@@ -182,7 +182,7 @@ def test_filter_remote_tts_options_keeps_every_remote_project() -> None:
     ]
 
 
-def test_auto_clockout_banner_builds_continue_clockin_and_dismiss() -> None:
+def test_auto_clockout_banner_builds_one_clockin_button_and_dismiss() -> None:
     submitted: list[int] = []
     dismissed: list[bool] = []
     loaded_callbacks: list[object] = []
@@ -227,24 +227,27 @@ def test_auto_clockout_banner_builds_continue_clockin_and_dismiss() -> None:
         )
 
         assert len(loaded_callbacks) == 1
+        # Only the single Clock-in action: no duplicate "continue" button.
+        assert len(buttons) == 1
+
         # Simulate options loaded on UI thread
         b._on_project_options_loaded([(10, "Alpha"), (20, "Beta")], None)
 
-        # Continue on same project -> 10
-        b._handle_continue_same_project()
-        assert submitted == [10]
+        # Labels are project names only — no "(#id)" suffix.
+        combo.config.assert_any_call(values=["Alpha", "Beta"], state="readonly")
+        # Previous project (Alpha, index 0) is pre-selected.
+        combo.current.assert_any_call(0)
 
         # Clock in on selected combobox index (1 -> Beta = 20)
-        b._clockin_busy = False
         b._handle_clockin_selected()
-        assert submitted == [10, 20]
+        assert submitted == [20]
 
         # Dismiss with X -> stays clocked out
         b._handle_dismiss()
         assert dismissed == [True]
 
 
-def test_auto_clockout_banner_disables_continue_when_previous_project_ineligible() -> None:
+def test_auto_clockout_banner_preselects_previous_project_or_first() -> None:
     with (
         mock.patch.object(banner_module, "tk") as fake_tk,
         mock.patch.object(banner_module, "ttk") as fake_ttk,
@@ -264,7 +267,22 @@ def test_auto_clockout_banner_disables_continue_when_previous_project_ineligible
             load_clock_in_options=lambda _cb: None,
             on_clock_in=lambda _pid, _e, _d: None,
         )
-        b._on_project_options_loaded([(10, "Alpha")], None)
+        b._on_project_options_loaded([(10, "Alpha"), (20, "Beta")], None)
 
-        b._continue_btn.config.assert_any_call(state="disabled")
+        # Previous project is not eligible -> first eligible option is selected
+        # and the single Clock-in button stays enabled for it.
+        combo.current.assert_any_call(0)
         b._clockin_btn.config.assert_any_call(state="normal")
+
+        b2 = MissingClockinBanner(
+            mock.MagicMock(),
+            "en",
+            project_name="Beta",
+            auto_closed=True,
+            close_reason="away",
+            previous_project_id="20",
+            load_clock_in_options=lambda _cb: None,
+            on_clock_in=lambda _pid, _e, _d: None,
+        )
+        b2._on_project_options_loaded([(10, "Alpha"), (20, "Beta")], None)
+        combo.current.assert_any_call(1)
