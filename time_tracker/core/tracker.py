@@ -1220,11 +1220,18 @@ class ActivityTracker:
 
     @_command
     def get_current_active_window_info(self) -> tuple[str, str]:
-        """Return cached (app_name, window_title) based on foreground window handle (HWND).
-        
-        If HWND matches the previously queried window, returns cached results instantly,
-        avoiding expensive Win32 Process queries and reducing CPU load by up to 80%
-        during long work sessions.
+        """Return ``(app_name, window_title)`` for the foreground window.
+
+        The **executable name** is cached per foreground window handle (HWND):
+        resolving it costs ``OpenProcess`` + ``QueryFullProcessImageNameW`` and
+        it cannot change while the same window is in front.
+
+        The **title** is read on every call. A browser tab switch, a renamed
+        document or a new email subject changes the title while the HWND stays
+        the same, so a title cached by HWND reported the first page for as long
+        as that window stayed in front (audit F2). The read is already
+        non-blocking (``SendMessageTimeoutW`` with a 100 ms budget), so
+        refreshing it costs at most that budget per tick.
         """
         if self._get_foreground_hwnd_fn is not None:
             try:
@@ -1240,15 +1247,16 @@ class ActivityTracker:
             hwnd = None
 
         if hwnd is not None and hwnd == self._last_hwnd and self._last_app_name != "Unknown":
-            return self._last_app_name, self._last_window_title
+            app_name = self._last_app_name
+        else:
+            app_name = self._get_active_app_fn()
+            self._last_hwnd = hwnd
+            self._last_app_name = app_name
 
-        app_name = self._get_active_app_fn()
         # The title getter accepts ``None`` and resolves the foreground window
         # itself, so it is always called: skipping it whenever the handle could
         # not be read would silently drop the browser-tab / meeting context.
         title = self._get_window_title_fn(hwnd)
-        self._last_hwnd = hwnd
-        self._last_app_name = app_name
         self._last_window_title = title
         return app_name, title
 
@@ -1561,19 +1569,18 @@ class ActivityTracker:
             open_windows = self._enumerate_windows_fn()
         except Exception:
             open_windows = []
-        try:
-            mic_apps = self._active_mic_apps_fn()
-        except Exception:
-            mic_apps = set()
 
         fg_app = "" if app_name in ("", "Unknown", "Idle / System", "Disabled") else app_name
         try:
+            # The microphone is probed lazily inside the detector, only when a
+            # meeting-shaped window/tab or an active meeting needs it: the
+            # WASAPI enumeration no longer runs on every tick (audit F6).
             signal = detect_background_meeting(
                 fg_app,
                 window_title,
                 active_signal=self._meeting_detector.active_signal,
                 windows=open_windows,
-                mic_apps=mic_apps,
+                mic_apps=self._active_mic_apps_fn,
             )
         except Exception as exc:  # pragma: no cover - pure function
             logger.debug("Meeting detection failed: %s", exc)

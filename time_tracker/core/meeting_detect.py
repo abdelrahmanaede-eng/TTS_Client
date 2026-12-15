@@ -31,7 +31,7 @@ import logging
 import os
 import re
 from dataclasses import dataclass, replace
-from typing import Sequence
+from typing import Any, Callable, Sequence
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,23 @@ MAX_CONTEXT_CHARS = 80
 #: is proof the employee is in the call *right now*: the detector clamps this to
 #: one tick, so joining a call registers on the very next pass.
 MIC_CONFIRMED_MIN_SECONDS = 0
+
+#: Longest an already-recorded meeting is kept alive by the microphone alone,
+#: with no meeting window or tab matching its title. The microphone may keep
+#: the call going across an alt-tab (the title is briefly not visible), but a
+#: capture handle held for another reason — dictation, voice search, a voice
+#: note tab — must never turn one call into a multi-hour ghost meeting that
+#: counts as worked time and blocks the away clock-out (audit F3).
+MIC_HOLD_GRACE_SECONDS = 60
+
+#: Pre-join, lobby and sign-in pages of a meeting product. They look like a
+#: meeting to the provider rules — ``Launch Meeting - Zoom`` ends in ``Zoom``,
+#: ``Sign In | Microsoft Teams`` carries "Teams" — but nobody is in a call yet,
+#: so they never start one (audit F6). Anchored to the start of the title.
+_PREJOIN_TITLE_RE = re.compile(
+    r"^(?:launch\s+meeting|join\s+a\s+meeting|join\s+meeting|sign\s+in)\b",
+    re.IGNORECASE,
+)
 
 #: Browsers append their own name to the page title. Longest alternatives come
 #: first so `` - Google Chrome`` is not clipped to ``Chrome``.
@@ -155,6 +172,11 @@ class MeetingSignal:
     ``weak`` marks a title that is only a *page*, never proof of a call: the
     Google Meet landing page is titled ``Google Meet``, exactly like a call
     without its code, so it counts only when the microphone confirms it.
+
+    ``title_seen`` is ``True`` when this tick matched a real meeting window or
+    tab. It is ``False`` for a signal that only carries an already-active
+    meeting forward because its executable still holds the microphone; the
+    detector lets that hold expire after :data:`MIC_HOLD_GRACE_SECONDS`.
     """
 
     provider: str
@@ -162,6 +184,7 @@ class MeetingSignal:
     surface: str  # "browser" | "app"
     mic_confirmed: bool = False
     weak: bool = False
+    title_seen: bool = True
 
     def describe(self) -> str:
         """``Google Meet on chrome.exe`` — the label the session note carries."""
@@ -306,6 +329,9 @@ def detect_meeting(app_name: str, window_title: str) -> MeetingSignal | None:
     title = _clean(window_title)
     if not app or not title or app == "Unknown":
         return None
+    if _PREJOIN_TITLE_RE.match(title):
+        # A pre-join / lobby / sign-in page is not a call yet (audit F6).
+        return None
 
     if is_browser(app):
         page, _browser = split_browser_title(title)
@@ -375,47 +401,71 @@ MEETING_PROVIDERS = frozenset(
     }
 )
 
-#: Executables whose active microphone usage confirms an ongoing meeting even
-#: when the user switches tabs, alt-tabs, or shares their screen.
-MEETING_MIC_EXECUTABLES = BROWSER_EXECUTABLES | frozenset(
-    {
-        "zoom.exe",
-        "teams.exe",
-        "ms-teams.exe",
-        "webexmta.exe",
-        "webex.exe",
-        "ptoneclk.exe",
-        "wemeetapp.exe",
-        "gotomeeting.exe",
-        "discord.exe",
-        "slack.exe",
-        "skype.exe",
-        "lync.exe",
-        "amazonchime.exe",
-        "bluejeans.exe",
-        "ringcentral.exe",
-        "rcapp.exe",
-    }
-)
+#: Window-title read for the enumerator: same non-blocking contract as the
+#: foreground reader in ``tracker.py`` (``WM_GETTEXT`` under a short timeout),
+#: and this process's own windows are skipped outright. ``GetWindowTextW``
+#: sends a blocking ``WM_GETTEXT`` to a window of the calling process, and the
+#: Tk thread may be waiting on the tracker command bus at that moment — the
+#: whole application deadlocked (audit F4).
+_WM_GETTEXT = 0x000D
+_SMTO_BLOCK = 0x0001
+_SMTO_ABORTIFHUNG = 0x0002
+_WINDOW_TITLE_MAX_CHARS = 512
+_WINDOW_TITLE_TIMEOUT_MS = 100
+
+
+def _read_window_title(user32: Any, hwnd: int, length: int) -> str:
+    """Read a window's title without blocking on its thread (best effort)."""
+    size = min(max(int(length), 0) + 1, _WINDOW_TITLE_MAX_CHARS)
+    buf = ctypes.create_unicode_buffer(size)
+    result = ctypes.c_ssize_t(0)
+    try:
+        user32.SendMessageTimeoutW(
+            hwnd,
+            _WM_GETTEXT,
+            size,
+            ctypes.cast(buf, ctypes.c_void_p).value or 0,
+            _SMTO_ABORTIFHUNG | _SMTO_BLOCK,
+            _WINDOW_TITLE_TIMEOUT_MS,
+            ctypes.byref(result),
+        )
+    except Exception:
+        return ""
+    return buf.value or ""
 
 
 def enumerate_open_windows() -> list[tuple[str, str]]:
     """Return ``[(exe_name, window_title), ...]`` for all visible top-level windows.
 
     Allows detecting a meeting even when the user switches to another window,
-    uses a second monitor, or shares their screen. Never raises.
+    uses a second monitor, or shares their screen. Never raises, and never
+    blocks on another thread: titles are pulled with ``SendMessageTimeoutW``
+    under a 100 ms budget and this process's own windows are skipped (audit F4).
     """
     if os.name != "nt":
         return []
     try:
         user32 = ctypes.windll.user32
         kernel32 = ctypes.windll.kernel32
+        # Explicit prototypes: the default c_int restype/argtypes truncate
+        # 64-bit handles and pointers passed to SendMessageTimeoutW.
+        user32.SendMessageTimeoutW.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_uint,
+            ctypes.c_size_t,
+            ctypes.c_ssize_t,
+            ctypes.c_uint,
+            ctypes.c_uint,
+            ctypes.POINTER(ctypes.c_ssize_t),
+        ]
+        user32.SendMessageTimeoutW.restype = ctypes.c_ssize_t
     except Exception:
         return []
 
     results: list[tuple[str, str]] = []
     WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
     pid_cache: dict[int, str] = {}
+    own_pid = os.getpid()
 
     def _exe_for_pid(pid: int) -> str:
         if pid in pid_cache:
@@ -445,16 +495,18 @@ def enumerate_open_windows() -> list[tuple[str, str]]:
         try:
             if not user32.IsWindowVisible(hwnd):
                 return True
+            pid = ctypes.c_ulong(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+            if int(pid.value) == own_pid:
+                # Never message our own Tk windows: the UI thread may be
+                # waiting on the tracker command bus (audit F4).
+                return True
             length = user32.GetWindowTextLengthW(hwnd)
             if length <= 0:
                 return True
-            buf = ctypes.create_unicode_buffer(length + 1)
-            user32.GetWindowTextW(hwnd, buf, length + 1)
-            title = buf.value
+            title = _read_window_title(user32, hwnd, length)
             if not title:
                 return True
-            pid = ctypes.c_ulong(0)
-            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
             exe_name = _exe_for_pid(int(pid.value))
             if exe_name:
                 results.append((exe_name, title))
@@ -570,16 +622,25 @@ def detect_background_meeting(
     *,
     active_signal: MeetingSignal | None = None,
     windows: Sequence[tuple[str, str]] | None = None,
-    mic_apps: Sequence[str] | set[str] | None = None,
+    mic_apps: Sequence[str] | set[str] | Callable[[], set[str]] | None = None,
 ) -> MeetingSignal | None:
     """Detect a meeting from the foreground window, any open window, or mic usage.
 
     1. Foreground window matches ``detect_meeting``.
     2. Any visible open window matches ``detect_meeting`` (covers Alt-Tab,
        second monitor, and screen sharing).
-    3. If a meeting is already active (``active_signal is not None``), an active
-       microphone held by that app/browser keeps the meeting alive even if the
-       user switched browser tabs during the call.
+    3. If a meeting is already active (``active_signal is not None``), the
+       microphone held by **that meeting's own executable** keeps it alive
+       while no window matches (an alt-tab briefly hides the title). The
+       returned signal carries ``title_seen=False`` and the detector expires
+       it after :data:`MIC_HOLD_GRACE_SECONDS`. A microphone held by some
+       other browser or app — dictation, voice search, a voice-note tab — is
+       not evidence about this meeting (audit F3).
+
+    ``mic_apps`` may be a collection of executables or a zero-argument
+    callable. The callable is invoked lazily, only once a meeting-shaped
+    window/tab or an active meeting actually needs the microphone, so the
+    WASAPI probe no longer runs on every tick (audit F6).
 
     A returned signal carries ``mic_confirmed`` when the executable that shows
     the meeting is the one holding the microphone — the difference between "a
@@ -594,11 +655,12 @@ def detect_background_meeting(
         nonlocal held
         if held is None:
             try:
-                held = (
-                    active_microphone_apps()
-                    if mic_apps is None
-                    else {str(a).lower() for a in mic_apps}
-                )
+                if mic_apps is None:
+                    held = active_microphone_apps()
+                elif callable(mic_apps):
+                    held = {str(a).lower() for a in mic_apps()}
+                else:
+                    held = {str(a).lower() for a in mic_apps}
             except Exception:  # pragma: no cover - registry read is best effort
                 held = set()
         return held
@@ -631,8 +693,11 @@ def detect_background_meeting(
 
     if active_signal is not None:
         held_apps = _held_apps()
-        if active_signal.app_name.lower() in held_apps or bool(held_apps & MEETING_MIC_EXECUTABLES):
-            return active_signal
+        if active_signal.app_name.lower() in held_apps:
+            # Only the meeting's own executable, and only for a bounded time
+            # without a matching window (audit F3): another app holding the
+            # microphone says nothing about this call.
+            return replace(active_signal, mic_confirmed=True, title_seen=False)
 
     return None
 
@@ -678,6 +743,9 @@ class MeetingDetector:
     * it ends after ``grace_seconds`` without the signal, closed at the last
       moment the meeting was actually on screen (alt-tabbing to answer a
       message does not split one meeting in two);
+    * a signal the microphone alone keeps alive (``title_seen=False``) expires
+      after ``mic_hold_seconds`` without a matching meeting window or tab, so
+      a capture handle held for another reason cannot create a ghost meeting;
     * a different provider while one is already recorded does not start a second
       meeting — the first one simply keeps running until it disappears.
     """
@@ -687,16 +755,20 @@ class MeetingDetector:
         min_seconds: int = 60,
         grace_seconds: int = 120,
         mic_min_seconds: int = MIC_CONFIRMED_MIN_SECONDS,
+        mic_hold_seconds: int = MIC_HOLD_GRACE_SECONDS,
     ) -> None:
         self.min_seconds = max(1, int(min_seconds))
         self.grace_seconds = max(0, int(grace_seconds))
         self.mic_min_seconds = max(1, int(mic_min_seconds))
+        self.mic_hold_seconds = max(0, int(mic_hold_seconds))
         self._candidate: MeetingSignal | None = None
         self._candidate_since: int = 0
         self._candidate_mic: bool = False
+        self._candidate_title_seen: int = 0
         self._active: MeetingSignal | None = None
         self._active_since: int = 0
         self._last_seen: int = 0
+        self._last_title_seen: int = 0
 
     # -- read-only state -------------------------------------------------
     @property
@@ -710,6 +782,11 @@ class MeetingDetector:
     @property
     def last_seen_ts(self) -> int:
         return self._last_seen
+
+    @property
+    def last_title_seen_ts(self) -> int:
+        """Last tick a real meeting window/tab matched (not just the mic)."""
+        return self._last_title_seen
 
     @property
     def candidate_signal(self) -> MeetingSignal | None:
@@ -731,13 +808,26 @@ class MeetingDetector:
         self._candidate = None
         self._candidate_since = 0
         self._candidate_mic = False
+        self._candidate_title_seen = 0
         self._active = None
         self._active_since = 0
         self._last_seen = 0
+        self._last_title_seen = 0
 
     def update(self, now_ts: int, signal: MeetingSignal | None) -> list[MeetingTransition]:
         """Feed one observation; return at most one transition."""
         now = int(now_ts)
+
+        # A signal that is only the microphone holding an already-active meeting
+        # alive (no meeting window/tab matched this tick) expires after
+        # ``mic_hold_seconds`` without a real sighting (audit F3).
+        if (
+            signal is not None
+            and not signal.title_seen
+            and self._active is not None
+            and (now - (self._last_title_seen or self._active_since)) > self.mic_hold_seconds
+        ):
+            signal = None
 
         if signal is None:
             if self._active is not None:
@@ -751,9 +841,12 @@ class MeetingDetector:
             self._candidate = None
             self._candidate_since = 0
             self._candidate_mic = False
+            self._candidate_title_seen = 0
             return []
 
         self._last_seen = now
+        if signal.title_seen:
+            self._last_title_seen = now
 
         if self._active is not None:
             # Same meeting, possibly a different surface (Zoom client → tab).
@@ -763,19 +856,24 @@ class MeetingDetector:
             self._candidate = signal
             self._candidate_since = now
             self._candidate_mic = bool(signal.mic_confirmed)
+            self._candidate_title_seen = now if signal.title_seen else 0
             return []
 
         # Sticky: the microphone is read from a registry the browser updates a
         # beat late, and one empty reading must not restart the countdown.
         if signal.mic_confirmed:
             self._candidate_mic = True
+        if signal.title_seen:
+            self._candidate_title_seen = now
 
         if now - self._candidate_since >= self.candidate_seconds_needed:
             self._active = self._candidate
             self._active_since = self._candidate_since
+            self._last_title_seen = self._candidate_title_seen or self._candidate_since
             self._candidate = None
             self._candidate_since = 0
             self._candidate_mic = False
+            self._candidate_title_seen = 0
             return [MeetingTransition("start", self._active, self._active_since)]
 
         return []
