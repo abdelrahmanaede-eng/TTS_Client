@@ -4144,7 +4144,10 @@ def show_remote_meeting_end_dialog_async(
             root.title(t("remote_meeting_end_title", lang))
             root.attributes("-topmost", True)
             root.resizable(False, False)
-            fit_dialog(root, 440, 230)
+            # 510px: the three action buttons (return / continue / clock-out)
+            # used to clip the clock-out label in Arabic with long project
+            # names at 440px.
+            fit_dialog(root, 510, 230)
             root.configure(bg=UI.bg)
 
             frame = tk.Frame(root, bg=UI.bg, padx=16, pady=14)
