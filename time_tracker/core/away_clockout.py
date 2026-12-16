@@ -203,10 +203,13 @@ class AwayClockOutGuard:
         attendance is kept, so this can never cause a second clock-out. The
         presence floor also caps away time so the call's idle counter cannot
         close the session the moment the call ends.
+
+        ``_last_seen_wall`` is intentionally *not* cleared: keeping it means
+        a sleep/hibernate that starts immediately after a meeting is still
+        detected as a large gap on the next ``observe()`` call.
         """
         with self._lock:
             self._locked_since_wall = None
-            self._last_seen_wall = None
             self._away_seconds = 0.0
             self._presence_floor_wall = time.time() if now_wall is None else float(now_wall)
 

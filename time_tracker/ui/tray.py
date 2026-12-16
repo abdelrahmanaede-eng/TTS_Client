@@ -56,6 +56,7 @@ from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
     is_scheduled_day_off,
+    plan_remote_verdict,
     resolve_shift_window,
 )
 from time_tracker.core.meeting_detect import MeetingSignal
@@ -718,7 +719,14 @@ class TrayApp:
         lang = self.config.language
         worked = self.tracker.today_worked_formatted
 
-        status_key = f"status_{status.lower().replace(' ', '_')}"
+        # When no session is active the employee's machine status ("Active" /
+        # "Idle") is irrelevant and misleading — nothing is being counted. Use
+        # a single "Not Recording" label so the tooltip answers the one question
+        # the icon already answers: is my time being tracked right now?
+        if not self._is_recording_now():
+            status_key = "status_not_recording"
+        else:
+            status_key = f"status_{status.lower().replace(' ', '_')}"
         localized_status = t(status_key, lang)
 
         text = t(
@@ -3207,17 +3215,15 @@ class TrayApp:
         plans: tuple[Any, ...] | list[Any] = (),
         now_utc: datetime | None = None,
     ) -> list[tuple[int, str]]:
-        """Keep only the projects whose work type is ``remote``.
+        """Keep the projects that can be worked remotely today.
 
-        The auto clock-out banner offers exactly the projects the employee's
-        plan marks ``workType: remote`` — an on-site, flexible or mission
-        project is never clocked back into from here. ``workType`` on the
-        clock-in option is the member's own plan on that project (the Server's
-        answer, not a local guess), so no ``workFromHomeAllowed`` check, plan
-        verdict or ``trackerAllowed`` read narrows it further: remote is the
-        whole rule. The ``plans`` / ``now_utc`` arguments stay so callers and
-        tests keep their shape; they no longer influence the answer.
+        A fixed ``remote`` work type is always included. A ``flexible`` plan is
+        included when the employee's attendance plan marks today as remote
+        (``flexibleWorkType`` or the weekly grid). An on-site or mission
+        project is never offered in the banner. ``tracker_allowed`` is
+        deliberately not checked (decision 1a, 2026-12-12).
         """
+        now = now_utc or utc_now()
         eligible: list[tuple[int, str]] = []
         seen_ids: set[int] = set()
         for option in options:
@@ -3225,7 +3231,15 @@ class TrayApp:
             if pid in seen_ids:
                 continue
             work_type = str(getattr(option, "work_type", "") or "").strip().casefold()
-            if work_type != "remote":
+            if work_type == "remote":
+                pass  # always eligible
+            elif work_type == "flexible":
+                # A flexible plan is remote only when the plan says so today.
+                plan = plan_for_project(plans, pid) if plans else None
+                verdict = plan_remote_verdict(plan, now) if plan is not None else None
+                if verdict is not True:
+                    continue
+            else:
                 continue
             seen_ids.add(pid)
             eligible.append((pid, str(option.name)))
@@ -3254,7 +3268,8 @@ class TrayApp:
             try:
                 options = api_client.get_clock_in_options()
                 if apply_tts_filter:
-                    filtered = self._filter_remote_tts_options(options)
+                    plans = self._remote_plans_snapshot()
+                    filtered = self._filter_remote_tts_options(options, plans)
                 else:
                     filtered: list[tuple[int, str]] = []
                     seen_ids: set[int] = set()

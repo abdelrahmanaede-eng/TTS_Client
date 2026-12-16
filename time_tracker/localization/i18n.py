@@ -26,6 +26,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_paused": "Paused",
         "status_overtime": "Overtime",
         "status_error": "Error",
+        "status_not_recording": "Not Recording",
 
         # Tooltip
         "tooltip_format": "BUSSMA_TTS — {status} | Worked {worked}",
@@ -381,6 +382,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_paused": "موقوف مؤقتاً",
         "status_overtime": "وقت إضافي",
         "status_error": "خطأ",
+        "status_not_recording": "لا يُسجَّل",
 
         # Tooltip
         "tooltip_format": "BUSSMA_TTS — {status} | تم عمل {worked}",

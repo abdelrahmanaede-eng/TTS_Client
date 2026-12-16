@@ -405,8 +405,15 @@ class MissingClockinBanner:
 
         # One option is not a choice — the dropdown hides and Clock In acts on
         # that single project directly; two or more show the picker as usual.
+        # With exactly one option the button label names the project so the
+        # employee knows what they are clocking into.
         self._set_picker_visible(len(self._project_options) > 1)
         self._set_clockin_visible(True)
+        if len(self._project_options) == 1 and self._clockin_btn is not None:
+            _pid, solo_name = self._project_options[0]
+            self._clockin_btn.config(
+                text=f"{t('banner_btn_clockin', self._lang)} – {solo_name}"
+            )
 
         # Bidi-wrapped display names; the clock-in resolves the choice by
         # index, so the invisible marks never leak into the callback payload.
@@ -427,7 +434,13 @@ class MissingClockinBanner:
         self._position_window()
 
     def _handle_clockin_selected(self) -> None:
-        if self._project_combo is None or not self._project_options:
+        if not self._project_options:
+            return
+        # With a single option the picker is hidden; resolve directly by index 0.
+        if len(self._project_options) == 1:
+            self._submit_clock_in(self._project_options[0][0])
+            return
+        if self._project_combo is None:
             return
         idx = self._project_combo.current()
         if idx < 0 or idx >= len(self._project_options):
@@ -466,6 +479,13 @@ class MissingClockinBanner:
         # failed submit must not bring back a dropdown there is no choice for.
         self._set_picker_visible(len(self._project_options) > 1)
         self._set_clockin_visible(has_options)
+        if has_options and len(self._project_options) == 1 and self._clockin_btn is not None:
+            _pid, solo_name = self._project_options[0]
+            self._clockin_btn.config(
+                text=f"{t('banner_btn_clockin', self._lang)} – {solo_name}"
+            )
+        elif has_options and self._clockin_btn is not None:
+            self._clockin_btn.config(text=t("banner_btn_clockin", self._lang))
         if self._project_combo is not None:
             self._project_combo.config(state="readonly" if has_options else "disabled")
         if self._clockin_btn is not None:

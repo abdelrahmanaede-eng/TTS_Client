@@ -59,6 +59,10 @@ FORBIDDEN_RETRY_DELAY_SECONDS = 3600
 #: make them readable. Every other failure is a Server answer and is released
 #: once the connection or the credentials are proven good again.
 LOCAL_PERMANENT_ERROR_CODES = frozenset({"local_payload_invalid", "local_invalid"})
+#: Seconds after a closed session's clock-out that the Server still accepts a
+#: Segment ending inside. Hardcoded because the Server does not send this value
+#: in its contract (Appendix C.2); update here if the Server team changes it.
+SEGMENT_POST_CLOCKOUT_GRACE_SECONDS = 300
 
 #: The Server rate-limits every tracker write route under the
 #: ``attendance-punch`` policy (20 calls/minute per user). A flush sends up to
@@ -389,8 +393,9 @@ class RemoteUploader:
             and str(item_attendance_id) == str(segment["attendance_id"])
         ):
             item_check_out = _parse_epoch(getattr(item, "session_check_out_utc", None))
-            # Server allows closed-session segments to end up to 5 minutes after clock-out.
-            window_end = (item_check_out + 300) if item_check_out is not None else now_epoch
+            # Server allows closed-session segments to end up to
+            # SEGMENT_POST_CLOCKOUT_GRACE_SECONDS after clock-out.
+            window_end = (item_check_out + SEGMENT_POST_CLOCKOUT_GRACE_SECONDS) if item_check_out is not None else now_epoch
             window = split_segment_window(start_epoch, end_epoch, item_check_in, window_end)
 
         if window is None:
