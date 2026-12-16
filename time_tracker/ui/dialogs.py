@@ -1988,21 +1988,6 @@ def show_settings_dialog_async(
                 hint_labels.append(lbl)
                 return lbl
 
-            def _check(parent: tk.Misc, key: str, var: tk.BooleanVar,
-                       command: Callable[[], None] | None = None) -> Any:
-                """A checkbox whose whole row toggles it (bigger click target)."""
-                row = tk.Frame(parent, bg=CARD, cursor="hand2")
-                row.pack(fill="x")
-                cb = make_selection_widget(
-                    row, "Checkbutton", text=bidi_text(t(key, lang), lang),
-                    variable=var, lang=lang, font=(family, 9), command=command,
-                    style_prefix=SELECT_STYLE, background=CARD,
-                )
-                cb.pack(side="left", pady=3)
-                _reg(cb, key)
-                row.bind("<Button-1>", lambda _e, button=cb: button.invoke())
-                return cb
-
             def _radio(parent: tk.Misc, text: str, var: tk.StringVar, value: str,
                        command: Callable[[], None] | None = None,
                        padx: tuple[int, int] = (0, 20)) -> Any:
@@ -2126,30 +2111,11 @@ def show_settings_dialog_async(
             _hint(theme_body, "theme_hint")
 
             # ── 3. Automation & reminders ─────────────────────────────
-            autostart_var = tk.BooleanVar(value=config.autostart_enabled)
-            app_tracking_var = tk.BooleanVar(value=getattr(config, "enable_app_tracking", True))
-            window_context_var = tk.BooleanVar(value=getattr(config, "enable_window_context", True))
-            meeting_detect_var = tk.BooleanVar(value=getattr(config, "meeting_auto_detect", True))
-            stretch_remind_var = tk.BooleanVar(value=config.enable_stretch_reminder)
-            auto_backup_var = tk.BooleanVar(value=config.enable_auto_weekly_backup)
-            active_check_var = tk.BooleanVar(value=getattr(config, "active_check_enabled", True))
-
+            # Policy, not preferences: autostart, app-name tracking, browser
+            # site name, meeting detection, the presence check, the stretch
+            # reminder and the weekly backup are always on, so the dialog
+            # exposes no switches for them — only the check cadence stays.
             feats_body = _card("tab_features", "🔔")
-            for key, var in (
-                ("feat_autostart", autostart_var),
-                ("feat_app_tracking", app_tracking_var),
-                # Both are local-only and derived from the foreground window, so
-                # they sit directly under app tracking: turning that off disables
-                # them too, and each has its own explicit switch.
-                ("feat_window_context", window_context_var),
-                ("feat_meeting_detect", meeting_detect_var),
-                ("feat_active_check", active_check_var),
-                ("feat_stretch", stretch_remind_var),
-                ("feat_auto_backup", auto_backup_var),
-            ):
-                _check(feats_body, key, var)
-
-            tk.Frame(feats_body, bg=BORDER, height=1).pack(fill="x", pady=(9, 9))
 
             # Active check interval. The Server's value is the ceiling — it is
             # also the credit cap per confirmation — so the field offers 1..that
@@ -2436,22 +2402,25 @@ def show_settings_dialog_async(
                 except ValueError:
                     backup_keep_val = max(1, int(getattr(config, "backup_keep_count", 8)))
 
+                # Always-on policy features: not user choices anymore, so the
+                # saved config pins them to True regardless of any stale value
+                # still sitting in the settings file.
                 updated_cfg = Config(
                     grace_period_seconds=config.grace_period_seconds,
                     tick_interval_seconds=config.tick_interval_seconds,
-                    autostart_enabled=autostart_var.get(),
+                    autostart_enabled=True,
                     language=lang_var.get(),
-                    enable_stretch_reminder=stretch_remind_var.get(),
+                    enable_stretch_reminder=True,
                     stretch_reminder_minutes=config.stretch_reminder_minutes,
-                    enable_auto_weekly_backup=auto_backup_var.get(),
-                    enable_app_tracking=app_tracking_var.get(),
-                    enable_window_context=window_context_var.get(),
-                    meeting_auto_detect=meeting_detect_var.get(),
+                    enable_auto_weekly_backup=True,
+                    enable_app_tracking=True,
+                    enable_window_context=True,
+                    meeting_auto_detect=True,
                     meeting_min_seconds=getattr(config, "meeting_min_seconds", 60),
                     meeting_end_grace_seconds=getattr(config, "meeting_end_grace_seconds", 120),
                     enable_retention_cleanup=getattr(config, "enable_retention_cleanup", True),
                     retention_days=retention_val,
-                    active_check_enabled=active_check_var.get(),
+                    active_check_enabled=True,
                     active_check_interval_min=act_int,
                     presence_check_override_min=override_int,
                     update_source_path=update_entry.get().strip(),

@@ -12,7 +12,7 @@ import logging
 import sys
 import threading
 
-from time_tracker.system.autostart import is_autostart_enabled, is_autostart_launch
+from time_tracker.system.autostart import is_autostart_enabled, is_autostart_launch, set_autostart
 from time_tracker.core.config import Config, load_config
 from time_tracker.core.database import Database
 from time_tracker.system.logging_setup import (
@@ -357,18 +357,36 @@ def main() -> None:
         if auth_session is None:
             logging.info("No authenticated ERP session; exiting before tracker startup.")
             sys.exit(0)
-        # Respect the autostart state actually configured on this machine: the
-        # installer task and the Settings toggle are the sources of truth, so a
-        # user who unchecked "start with Windows" is never silently overridden.
-        registry_autostart = is_autostart_enabled()
-        if config.autostart_enabled != registry_autostart:
-            logging.info(
-                "Autostart differs from config (registry=%s, config=%s); following the registry.",
-                registry_autostart,
-                config.autostart_enabled,
-            )
-            config.autostart_enabled = registry_autostart
+        # Autostart is policy, not a preference: the tracker must always be
+        # available after Windows logs in, so the per-user Run key is
+        # re-registered whenever it is missing (e.g. cleaned by another tool)
+        # and the stored config is pinned to True.
+        if not is_autostart_enabled():
+            if set_autostart(True):
+                logging.info("Autostart registered (always-on policy).")
+            else:
+                logging.warning("Could not register autostart; will retry on next launch.")
+        if not config.autostart_enabled:
+            config.autostart_enabled = True
             config.save()
+        # The remaining feature switches were retired from Settings and are
+        # always-on policy: app tracking, the browser site name, meeting
+        # detection, the presence check, the stretch reminder and the weekly
+        # backup. Pin them here so a settings file saved by an older build is
+        # migrated even before the dialog is ever opened again.
+        _policy_flags = (
+            "enable_app_tracking",
+            "enable_window_context",
+            "meeting_auto_detect",
+            "active_check_enabled",
+            "enable_stretch_reminder",
+            "enable_auto_weekly_backup",
+        )
+        if any(not getattr(config, flag, True) for flag in _policy_flags):
+            for flag in _policy_flags:
+                setattr(config, flag, True)
+            config.save()
+            logging.info("Always-on policy flags were pinned to True in the stored config.")
 
         tracker = ActivityTracker(db, config)
         # Callbacks must be attached before the tracker loop starts so the very
