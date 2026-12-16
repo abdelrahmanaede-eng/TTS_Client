@@ -56,7 +56,9 @@ def _make_app(
     monkeypatch.setattr(
         app,
         "_load_auto_clockin_options",
-        lambda callback: callback([(25, "ai model"), (26, "ERP Project")], None),
+        lambda callback, *args, **kwargs: callback(
+            [(25, "ai model"), (26, "ERP Project")], None
+        ),
     )
     return app, dialogs, tracker
 
@@ -248,3 +250,103 @@ def test_end_dialog_collapses_a_same_project_switch() -> None:
         dialogs_module.remote_meeting_end_mode("unlisted", "ai model", None, 25, None)
         == "unlisted"
     )
+
+
+def test_meeting_prompts_offer_every_project_not_only_home_workable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The pickers must list all the employee's projects, TTS plan or not."""
+    app, dialogs, tracker = _make_app(tmp_path, monkeypatch)
+    captured: dict[str, object] = {}
+
+    def _loader(
+        callback: object, apply_tts_filter: bool = True, **_kwargs: object
+    ) -> None:
+        captured["apply_tts_filter"] = apply_tts_filter
+        callback([(25, "ai model"), (26, "ERP Project")], None)  # type: ignore[operator]
+
+    monkeypatch.setattr(app, "_load_auto_clockin_options", _loader)
+    _open_remote_session(app, tracker, "174")
+
+    app._on_meeting_started(SIGNAL, 1_000)
+    assert captured["apply_tts_filter"] is False
+
+    end_dialogs: list[tuple] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_meeting_end_dialog_async",
+        lambda *args, **kwargs: end_dialogs.append((args, kwargs)),
+    )
+    app._on_meeting_ended(SIGNAL, 2_000)
+    assert end_dialogs, "the end dialog was shown"
+    assert captured["apply_tts_filter"] is False
+
+
+def test_choosing_another_project_at_meeting_end_clocks_out_then_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The end picker on a live session must switch, not double clock-in."""
+    app, _dialogs, tracker = _make_app(tmp_path, monkeypatch)
+    _open_remote_session(app, tracker, "174")
+    _run_switch_workers_synchronously(monkeypatch)
+    end_dialogs: list[tuple] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_meeting_end_dialog_async",
+        lambda *args, **kwargs: end_dialogs.append((args, kwargs)),
+    )
+    clock_out = MagicMock(return_value=True)
+    clock_in = MagicMock(return_value="999")
+    monkeypatch.setattr(app, "_meeting_clock_out_remote", clock_out)
+    monkeypatch.setattr(app, "_meeting_clock_in_remote", clock_in)
+    app._remote_meeting_state = {
+        "mode": "switched",
+        "orig_attendance_id": "174",
+        "orig_project_id": 25,
+        "orig_project_name": "ai model",
+        "curr_attendance_id": "999",
+        "curr_project_id": 26,
+        "curr_project_name": "ERP Project",
+    }
+
+    app._on_meeting_ended(SIGNAL, 2_000)
+    assert len(end_dialogs) == 1
+    end_dialogs[0][1]["on_result"]("project", 27, "Mobile App")
+
+    clock_out.assert_called_once_with(
+        "999", "Meeting ended, switching to project Mobile App"
+    )
+    clock_in.assert_called_once_with(27, "Mobile App")
+
+
+def test_choosing_the_active_project_at_meeting_end_does_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app, _dialogs, tracker = _make_app(tmp_path, monkeypatch)
+    _open_remote_session(app, tracker, "174")
+    _run_switch_workers_synchronously(monkeypatch)
+    end_dialogs: list[tuple] = []
+    monkeypatch.setattr(
+        tray_module,
+        "show_remote_meeting_end_dialog_async",
+        lambda *args, **kwargs: end_dialogs.append((args, kwargs)),
+    )
+    clock_out = MagicMock(return_value=True)
+    clock_in = MagicMock(return_value="999")
+    monkeypatch.setattr(app, "_meeting_clock_out_remote", clock_out)
+    monkeypatch.setattr(app, "_meeting_clock_in_remote", clock_in)
+    app._remote_meeting_state = {
+        "mode": "same",
+        "orig_attendance_id": "174",
+        "orig_project_id": 25,
+        "orig_project_name": "ai model",
+        "curr_attendance_id": "174",
+        "curr_project_id": 25,
+        "curr_project_name": "ai model",
+    }
+
+    app._on_meeting_ended(SIGNAL, 2_000)
+    end_dialogs[0][1]["on_result"]("project", 25, "ai model")
+
+    clock_out.assert_not_called()
+    clock_in.assert_not_called()

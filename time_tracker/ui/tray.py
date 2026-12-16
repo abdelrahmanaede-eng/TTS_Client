@@ -3238,8 +3238,16 @@ class TrayApp:
     def _load_auto_clockin_options(
         self,
         callback: Callable[[list[tuple[int, str]], str | None], None],
+        apply_tts_filter: bool = True,
     ) -> None:
-        """Fetch remote + TTS-allowed projects in the background for the banner."""
+        """Fetch clock-in projects in the background.
+
+        With ``apply_tts_filter=True`` only the projects that are workable
+        remotely today (plan / work-type verdict) are returned — that is what
+        the banner wants. The meeting prompts pass ``False``: the employee
+        must see *every* project he is on in the meeting picker, because a
+        meeting can belong to any of them, not only the home-workable ones.
+        """
         lang = self.config.language
         api_client = self.api_client
         if api_client is None:
@@ -3249,8 +3257,21 @@ class TrayApp:
         def worker() -> None:
             try:
                 options = api_client.get_clock_in_options()
-                plans = self._remote_plans_snapshot()
-                filtered = self._filter_remote_tts_options(options, plans)
+                if apply_tts_filter:
+                    plans = self._remote_plans_snapshot()
+                    filtered = self._filter_remote_tts_options(options, plans)
+                else:
+                    filtered: list[tuple[int, str]] = []
+                    seen_ids: set[int] = set()
+                    for option in options:
+                        try:
+                            pid = int(option.project_id)
+                        except (TypeError, ValueError):
+                            continue
+                        if pid in seen_ids:
+                            continue
+                        seen_ids.add(pid)
+                        filtered.append((pid, str(option.name)))
                 dispatch_to_ui(lambda: callback(filtered, None))
             except TrackerApiError as exc:
                 msg = self._overtime_error_message(exc)
@@ -4602,7 +4623,9 @@ class TrayApp:
                 current_project_id=orig_pid,
             )
 
-        self._load_auto_clockin_options(_on_options)
+        # The meeting picker must offer every project the employee is on,
+        # not only the ones workable from home today.
+        self._load_auto_clockin_options(_on_options, apply_tts_filter=False)
 
     def _on_meeting_ended(self, signal: MeetingSignal | None, end_ts: int) -> None:
         """Prompt remote employee after meeting ends (120s timeout auto clocks out)."""
@@ -4653,6 +4676,16 @@ class TrayApp:
                             # Still clocked into that project — a clock-in
                             # here would be a duplicate, not a continuation.
                             return
+                        if mode != "unlisted" and curr_att_id:
+                            # The end picker can now be opened while still
+                            # clocked in ("switched"/"same" modes): the switch
+                            # must close the current attendance before the
+                            # new one opens, exactly like the start picker.
+                            self._meeting_clock_out_remote(
+                                str(curr_att_id),
+                                f"Meeting ended, switching to project "
+                                f"{chosen_pname or chosen_pid}",
+                            )
                         self._meeting_clock_in_remote(int(chosen_pid), chosen_pname)
                         return
                     if action == "clockout":
@@ -4675,7 +4708,9 @@ class TrayApp:
                 curr_project_id=curr_pid,
             )
 
-        self._load_auto_clockin_options(_on_options)
+        # Same rule as the start prompt: the "which project will you continue
+        # on" picker lists every project the employee is on.
+        self._load_auto_clockin_options(_on_options, apply_tts_filter=False)
 
     def _toggle_pause(self) -> None:
         if self.tracker.is_paused():

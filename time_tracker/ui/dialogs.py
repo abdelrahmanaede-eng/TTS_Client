@@ -4249,8 +4249,94 @@ def show_remote_meeting_end_dialog_async(
                     command=_confirm_unlisted,
                 ).pack(anchor="e" if lang != "ar" else "w")
             else:
-                btn_frame = tk.Frame(frame, bg=UI.bg)
-                btn_frame.pack(fill="x", pady=(4, 0))
+                actions_frame = tk.Frame(frame, bg=UI.bg)
+                actions_frame.pack(fill="x", pady=(4, 0))
+                btn_frame = tk.Frame(actions_frame, bg=UI.bg)
+                btn_frame.pack(fill="x")
+
+                # Same idea as the start prompt: after the meeting the
+                # employee can pick *any* other project to continue on from a
+                # dropdown, which clocks out the current attendance and
+                # clocks in on the chosen one.
+                picker_frame = tk.Frame(frame, bg=UI.bg)
+                other_projects = remote_meeting_other_projects(
+                    curr_project_name or "", remote_projects, curr_project_id
+                )
+                option_labels = [name for _pid, name in other_projects]
+                selected_var = tk.StringVar(
+                    value=option_labels[0] if option_labels else ""
+                )
+
+                tk.Label(
+                    picker_frame,
+                    text=t("remote_meeting_end_pick_project", lang),
+                    font=("Segoe UI", 9),
+                    bg=UI.bg,
+                    fg=UI.muted,
+                    anchor="w",
+                ).pack(fill="x", pady=(0, 4))
+
+                combo = ttk.Combobox(
+                    picker_frame,
+                    textvariable=selected_var,
+                    values=option_labels,
+                    state="readonly",
+                    width=44,
+                )
+                combo.pack(fill="x", pady=(0, 8))
+
+                picker_btn_frame = tk.Frame(picker_frame, bg=UI.bg)
+                picker_btn_frame.pack(fill="x")
+
+                def _on_confirm_project() -> None:
+                    chosen = selected_var.get()
+                    for pid, name in other_projects:
+                        if name == chosen:
+                            _finish("project", pid, name)
+                            return
+
+                def _show_buttons() -> None:
+                    picker_frame.pack_forget()
+                    actions_frame.pack(fill="x", pady=(4, 0))
+                    root.update_idletasks()
+                    req_h = root.winfo_reqheight()
+                    if req_h != root.winfo_height():
+                        root.geometry(f"{root.winfo_width()}x{max(230, req_h + 8)}")
+
+                def _show_picker() -> None:
+                    actions_frame.pack_forget()
+                    picker_frame.pack(fill="x", pady=(0, 4))
+                    root.update_idletasks()
+                    req_h = root.winfo_reqheight()
+                    if req_h > root.winfo_height():
+                        root.geometry(f"{root.winfo_width()}x{req_h + 10}")
+
+                tk.Button(
+                    picker_btn_frame,
+                    text=t("remote_meeting_confirm", lang),
+                    font=("Segoe UI", 9, "bold"),
+                    bg=UI.accent,
+                    fg="#ffffff",
+                    relief="flat",
+                    padx=14,
+                    pady=5,
+                    cursor="hand2",
+                    command=_on_confirm_project,
+                ).pack(side="right" if lang != "ar" else "left", padx=4)
+
+                tk.Button(
+                    picker_btn_frame,
+                    text=t("remote_meeting_back", lang),
+                    font=("Segoe UI", 9),
+                    bg=UI.surface_3,
+                    fg=UI.text,
+                    relief="flat",
+                    padx=12,
+                    pady=5,
+                    cursor="hand2",
+                    command=_show_buttons,
+                ).pack(side="left" if lang != "ar" else "right", padx=4)
+
                 if effective_mode == "switched":
                     tk.Button(
                         btn_frame,
@@ -4290,6 +4376,22 @@ def show_remote_meeting_end_dialog_async(
                     cursor="hand2",
                     command=lambda: _finish("clockout", None, None),
                 ).pack(side="right" if lang != "ar" else "left", padx=3)
+
+                if option_labels:
+                    btn_row2 = tk.Frame(actions_frame, bg=UI.bg)
+                    btn_row2.pack(fill="x")
+                    tk.Button(
+                        btn_row2,
+                        text=t("remote_meeting_other_project", lang),
+                        font=("Segoe UI", 9),
+                        bg=UI.surface_3,
+                        fg=UI.text,
+                        relief="flat",
+                        padx=10,
+                        pady=5,
+                        cursor="hand2",
+                        command=_show_picker,
+                    ).pack(anchor="e" if lang != "ar" else "w", pady=(6, 0))
 
             def _countdown() -> None:
                 nonlocal remaining
