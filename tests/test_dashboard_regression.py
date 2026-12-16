@@ -731,5 +731,44 @@ class TestIdentityPrefix(unittest.TestCase):
         self.assertTrue(keys[1].startswith("eg|bob@eg.com|"))
 
 
+class TestPeriodComparisonNetWorked(unittest.TestCase):
+    """Ensure Period Comparison does not subtract meetings twice for day-summed buckets."""
+
+    def test_net_worked_sec_skips_double_subtraction_when_is_net(self):
+        import shutil
+        import subprocess
+        from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
+
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("node is not installed")
+
+        start = DASHBOARD_TEMPLATE.index("function netWorkedSec(period) {")
+        end = DASHBOARD_TEMPLATE.index("function netWorkedText(period) {")
+        net_worked_fn = DASHBOARD_TEMPLATE[start:end]
+
+        self.assertIn("is_net: true", DASHBOARD_TEMPLATE)
+
+        js = f"""
+        function durToSec(s) {{
+          const m = /(\\d+)h\\s*(\\d+)m/.exec(String(s || ''));
+          return m ? (Number(m[1]) * 3600 + Number(m[2]) * 60) : 0;
+        }}
+        {net_worked_fn}
+        const alreadyNet = netWorkedSec({{ worked_sec: 480, meeting_sec: 2040, is_net: true }});
+        const serverGross = netWorkedSec({{ worked_sec: 2520, meeting_sec: 2040 }});
+        console.log(JSON.stringify({{ alreadyNet, serverGross }}));
+        """
+        proc = subprocess.run(
+            [node, "-e", js],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        out = json.loads(proc.stdout.strip())
+        self.assertEqual(out["alreadyNet"], 480)
+        self.assertEqual(out["serverGross"], 480)
+
+
 if __name__ == "__main__":
     unittest.main()

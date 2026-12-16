@@ -3410,6 +3410,9 @@ function netWorkedSec(period) {
   // always sends — a missing seconds field must not print 0h 00m.
   const workedSec = Math.round(Number(period && period.worked_sec) || 0)
     || durToSec(period && period.worked_formatted);
+  // `periodTotalsFromDays` already sums per-day net worked seconds; only raw
+  // Server period payloads still include meetings in `worked_sec`.
+  if (period && period.is_net) return Math.max(0, workedSec);
   const meetingSec = Math.round(Number(period && period.meeting_sec) || 0)
     || durToSec(period && period.meeting_formatted);
   const excluded = Math.max(0, Math.min(meetingSec, workedSec));
@@ -3508,7 +3511,8 @@ function periodTotalsFromDays(startDate, endDate) {
       overtime_sec: overtimeSec,
       overtime_formatted: hmString(overtimeSec),
       meeting_sec: meetingSec,
-      meeting_formatted: hmString(meetingSec)
+      meeting_formatted: hmString(meetingSec),
+      is_net: true
     }
   };
 }
