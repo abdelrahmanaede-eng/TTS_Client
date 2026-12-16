@@ -373,9 +373,11 @@ _WEEKDAY_INDEX = {
 }
 
 
-#: Last unusable zone id that was logged, so a bad value is reported once
-#: instead of on every eligibility tick.
-_logged_bad_zone: str | None = None
+#: Unusable zone ids already logged, so each distinct bad value is reported
+#: once instead of on every eligibility tick. A single slot lost every id after
+#: the first, leaving a second broken project (e.g. another Windows zone name)
+#: stopping capture with no cause in the log.
+_logged_bad_zones: set[str] = set()
 
 
 def _zone(time_zone_id: object):
@@ -388,7 +390,6 @@ def _zone(time_zone_id: object):
     employee saw "not recording" with no cause anywhere; the value is logged
     once per distinct id instead.
     """
-    global _logged_bad_zone
     name = str(time_zone_id or "").strip()
     if not name:
         return None
@@ -397,8 +398,8 @@ def _zone(time_zone_id: object):
 
         return ZoneInfo(name)
     except Exception:
-        if name != _logged_bad_zone:
-            _logged_bad_zone = name
+        if name not in _logged_bad_zones:
+            _logged_bad_zones.add(name)
             logger.warning(
                 "Server sent an unusable time zone %r (expected an IANA id such as "
                 "'Africa/Cairo'). Shift windows cannot be evaluated, so capture "

@@ -807,13 +807,24 @@ class TrackerApiClient:
                 "GET",
                 f"/api/projects/attendance-plans/me?page={page}&pageSize={ATTENDANCE_PLAN_PAGE_SIZE}",
             )
+            added = 0
             for plan in parse_attendance_plans(payload):
                 if plan.project_id in seen:
                     continue
                 seen.add(plan.project_id)
                 plans.append(plan)
+                added += 1
             total = _optional_int(payload.get("totalCount")) if isinstance(payload, dict) else None
-            if total is None or len(plans) >= total or page >= ATTENDANCE_PLAN_MAX_PAGES:
+            # A page that contributes no new plan means the Server is repeating
+            # rows (or has no more pages): stop instead of walking up to
+            # ATTENDANCE_PLAN_MAX_PAGES while ``len(plans)`` stays below
+            # ``totalCount`` because duplicates are filtered by ``seen``.
+            if (
+                added == 0
+                or total is None
+                or len(plans) >= total
+                or page >= ATTENDANCE_PLAN_MAX_PAGES
+            ):
                 return plans
             page += 1
 
@@ -927,11 +938,19 @@ class TrackerApiClient:
             )
         if departure is not None:
             normalized = str(departure).strip()
-            if normalized.lower() not in {"break", "leavingearly", "movingproject"}:
+            # Accept any casing from callers but always send the Server's exact
+            # camelCase token: the Server compares the departure values as it
+            # defines them (``break`` / ``leavingEarly`` / ``movingProject``).
+            canonical = {
+                "break": "break",
+                "leavingearly": "leavingEarly",
+                "movingproject": "movingProject",
+            }.get(normalized.lower())
+            if canonical is None:
                 raise ValueError(
                     "departure must be 'break', 'leavingEarly' or 'movingProject'."
                 )
-            body["departure"] = normalized
+            body["departure"] = canonical
         if clock_out_source is not None:
             source = str(clock_out_source).strip()
             if source:

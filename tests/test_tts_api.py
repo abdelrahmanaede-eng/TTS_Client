@@ -897,6 +897,21 @@ def test_clock_out_remote_rejects_an_unknown_departure(monkeypatch: pytest.Monke
     assert "request" not in captured
 
 
+def test_clock_out_remote_sends_the_server_departure_casing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Callers may pass any casing; the Server always receives its own token."""
+    for passed, expected in (
+        ("leavingearly", "leavingEarly"),
+        ("LEAVINGEARLY", "leavingEarly"),
+        ("movingproject", "movingProject"),
+        ("break", "break"),
+    ):
+        captured = _capture(monkeypatch, {"success": True, "attendanceId": 900})
+        tts_api.TrackerApiClient(_session()).clock_out_remote(900, departure=passed)
+        assert json.loads(captured["request"].data)["departure"] == expected
+
+
 # ---------------------------------------------------------------------------
 # F3: a quit says so in clockOutSource, beside departure
 # ---------------------------------------------------------------------------
@@ -1252,6 +1267,27 @@ def test_every_attendance_plan_is_read_across_pages(
     plans = tts_api.TrackerApiClient(_session()).get_my_attendance_plans()
 
     assert [plan.project_id for plan in plans] == [str(index) for index in range(1, 13)]
+    assert len(requested) == 2
+
+
+def test_attendance_plans_pagination_stops_on_duplicate_pages(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A Server repeating rows must not make the loop walk to the page cap."""
+    duplicate_page = [_plan_payload(index) for index in range(1, 11)]
+    requested: list[str] = []
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        url = str(getattr(request, "full_url", ""))
+        requested.append(url)
+        # totalCount never matches the deduplicated count.
+        return _Response({"data": duplicate_page, "totalCount": 25})
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+
+    plans = tts_api.TrackerApiClient(_session()).get_my_attendance_plans()
+
+    assert len(plans) == 10
     assert len(requested) == 2
 
 

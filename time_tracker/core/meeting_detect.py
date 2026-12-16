@@ -96,8 +96,19 @@ MIC_HOLD_GRACE_SECONDS = BROWSER_MIC_HOLD_GRACE_SECONDS
 #: meeting to the provider rules — ``Launch Meeting - Zoom`` ends in ``Zoom``,
 #: ``Sign In | Microsoft Teams`` carries "Teams" — but nobody is in a call yet,
 #: so they never start one (audit F6). Anchored to the start of the title.
+#: Also covers lobby pages such as ``Waiting for the host — Google Meet``,
+#: ``Preparing your meeting — Zoom`` and ``Microsoft Teams — Ready to start``.
 _PREJOIN_TITLE_RE = re.compile(
-    r"^(?:launch\s+meeting|join\s+a\s+meeting|join\s+meeting|sign\s+in)\b",
+    r"^(?:"
+    r"launch\s+meeting"
+    r"|join\s+a\s+meeting"
+    r"|join\s+meeting"
+    r"|sign\s+in"
+    r"|waiting\s+for\s+the\s+host"
+    r"|preparing\s+your\s+meeting"
+    r"|microsoft\s+teams\s*[-–—|]\s*ready\s+to\s+start"
+    r"|ready\s+to\s+start"
+    r")\b",
     re.IGNORECASE,
 )
 

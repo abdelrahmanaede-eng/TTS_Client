@@ -577,6 +577,9 @@ def test_tracker_ends_a_meeting_when_a_different_app_holds_the_microphone(
         ("chrome.exe", "Sign In - Zoom - Google Chrome"),
         ("zoom.exe", "Launch Meeting - Zoom"),
         ("chrome.exe", "Join a Meeting - Google Chrome"),
+        ("chrome.exe", "Waiting for the host — Google Meet - Google Chrome"),
+        ("chrome.exe", "Preparing your meeting — Zoom - Google Chrome"),
+        ("chrome.exe", "Microsoft Teams — Ready to start - Google Chrome"),
     ],
 )
 def test_prejoin_lobby_and_signin_pages_are_not_meetings(app: str, title: str) -> None:

@@ -405,7 +405,7 @@ def test_an_unusable_server_time_zone_is_logged_once(caplog) -> None:
 
     from time_tracker.core import remote_eligibility
 
-    remote_eligibility._logged_bad_zone = None
+    remote_eligibility._logged_bad_zones.clear()
     with caplog.at_level(_logging.WARNING, logger=remote_eligibility.__name__):
         assert remote_eligibility._zone("Egypt Standard Time") is None
         assert remote_eligibility._zone("Egypt Standard Time") is None
@@ -415,27 +415,23 @@ def test_an_unusable_server_time_zone_is_logged_once(caplog) -> None:
     assert "Africa/Cairo" in warnings[0].getMessage()
 
 
-def test_a_valid_iana_zone_is_returned() -> None:
-    from time_tracker.core import remote_eligibility
-
-    assert remote_eligibility._zone("Africa/Cairo") is not None
-    assert remote_eligibility._zone("") is None
-
-
-def test_an_unusable_server_time_zone_is_logged_once(caplog) -> None:
-    """A Windows zone id stops capture; it must not do so silently."""
+def test_each_distinct_unusable_time_zone_is_logged_once(caplog) -> None:
+    """A second bad id must not be swallowed by the first one's log slot."""
     import logging as _logging
 
     from time_tracker.core import remote_eligibility
 
-    remote_eligibility._logged_bad_zone = None
+    remote_eligibility._logged_bad_zones.clear()
     with caplog.at_level(_logging.WARNING, logger=remote_eligibility.__name__):
         assert remote_eligibility._zone("Egypt Standard Time") is None
+        assert remote_eligibility._zone("Arab Standard Time") is None
         assert remote_eligibility._zone("Egypt Standard Time") is None
+        assert remote_eligibility._zone("Arab Standard Time") is None
 
     warnings = [r for r in caplog.records if "unusable time zone" in r.getMessage()]
-    assert len(warnings) == 1
-    assert "Africa/Cairo" in warnings[0].getMessage()
+    assert len(warnings) == 2
+    assert "Egypt Standard Time" in warnings[0].getMessage()
+    assert "Arab Standard Time" in warnings[1].getMessage()
 
 
 def test_a_valid_iana_zone_is_returned() -> None:

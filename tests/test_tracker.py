@@ -409,5 +409,30 @@ class TestTrackerActiveCheck(unittest.TestCase):
             self.assertEqual(db.get_input_events_with_sources(2900, 3100)[0][2], "confirm")
 
 
+def test_weekly_backup_catches_up_on_monday_when_thursday_slot_was_missed(tmp_path: Path) -> None:
+    """A machine off Thu evening-Sun still gets last week's backup on Monday."""
+    from unittest import mock
+
+    from time_tracker.core import tracker as tracker_module
+
+    db = Database(tmp_path / "test.db")
+    cfg = Config()
+    cfg.enable_auto_weekly_backup = True
+    tracker = ActivityTracker(db, cfg)
+
+    # Monday 2026-12-21 10:00 -> previous ISO week is 2026-W51.
+    monday = datetime(2026, 12, 21, 10, 0)
+    with mock.patch.object(
+        tracker_module, "purge_old_data", return_value={"deleted": 0, "aggregated": 0}
+    ):
+        with mock.patch.object(db, "backup_database", return_value=tmp_path / "b.db") as backup:
+            tracker._check_weekly_automations(monday)
+            assert backup.call_count == 1
+            assert db.get_setting("last_backup_week_2026_W51")
+            # Second tick the same day must not run it again.
+            tracker._check_weekly_automations(monday)
+            assert backup.call_count == 1
+
+
 if __name__ == "__main__":
     unittest.main()

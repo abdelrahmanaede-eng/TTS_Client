@@ -85,6 +85,7 @@ class MissingClockinBanner:
         self._clockin_btn: ttk.Button | None = None
         self._project_combo: ttk.Combobox | None = None
         self._select_project_label: tk.Label | None = None
+        self._picker_anchor: tk.Frame | None = None
         self._project_options: list[tuple[int, str]] = []
         self._clockin_busy: bool = False
         self._status_label: tk.Label | None = None
@@ -302,6 +303,10 @@ class MissingClockinBanner:
 
         btn_frame = tk.Frame(inner, bg=BANNER_WARNING_BG)
         btn_frame.pack(fill="x", pady=(2, 0))
+        # Anchor for re-showing the picker row above the action button:
+        # pack_forget() + pack() otherwise appends the widgets at the end of the
+        # parent (below Reload), changing the card layout on every reload.
+        self._picker_anchor = btn_frame
 
         # One action only: clock in on the project selected in the dropdown.
         # The dropdown is pre-selected to the previous project when it is
@@ -348,10 +353,14 @@ class MissingClockinBanner:
         """
         label = self._select_project_label
         combo = self._project_combo
+        anchor = self._picker_anchor
         if label is not None:
             try:
                 if visible:
-                    label.pack(fill="x", pady=(8, 2))
+                    if anchor is not None:
+                        label.pack(fill="x", pady=(8, 2), before=anchor)
+                    else:
+                        label.pack(fill="x", pady=(8, 2))
                 else:
                     label.pack_forget()
             except tk.TclError:
@@ -359,7 +368,10 @@ class MissingClockinBanner:
         if combo is not None:
             try:
                 if visible:
-                    combo.pack(fill="x", pady=(0, 8))
+                    if anchor is not None:
+                        combo.pack(fill="x", pady=(0, 8), before=anchor)
+                    else:
+                        combo.pack(fill="x", pady=(0, 8))
                 else:
                     combo.pack_forget()
             except tk.TclError:
@@ -593,6 +605,7 @@ class MissingClockinBanner:
         self._clockin_btn = None
         self._project_combo = None
         self._select_project_label = None
+        self._picker_anchor = None
         self._status_label = None
 
     # ── Remote Active mode ───────────────────────────────────────────────────

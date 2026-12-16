@@ -1118,6 +1118,11 @@ class TrayApp:
             self._connection_lost_notified = False
         had_active_session = bool(getattr(self, "_had_active_remote_session", False))
         self._apply_server_settings(snapshot.settings)
+        # Persist the Server's close time *before* _sync_remote_work_snapshot
+        # closes any stale open row with "now": COALESCE keeps an existing
+        # check_out_utc, so the guessed "now" would otherwise win over the
+        # authoritative Server value when SessionClosed was missed.
+        self._record_hello_closed_session_checkout(snapshot)
         self._sync_remote_work_snapshot(snapshot.session, "hello")
         self._report_closed_session_from_hello(snapshot.session, had_active_session)
         self._report_last_closed_session_from_hello(snapshot, had_active_session)
@@ -1179,6 +1184,38 @@ class TrayApp:
             close_reason,
         )
         self._on_notification(message, title)
+
+    def _record_hello_closed_session_checkout(self, snapshot: TrackerHelloData) -> None:
+        """Persist ``Hello.lastClosedSession.clock_out_utc`` for a missed close.
+
+        The hub's ``SessionClosed`` event is the normal path, but it is never
+        replayed to a Desktop that was not running. Hello carries the same
+        close for 24 hours, so recording it here gives the row its real end
+        before the stale open snapshot is cleared with "now".
+        """
+        closed = getattr(snapshot, "last_closed_session", None)
+        if closed is None:
+            return
+        current = snapshot.session
+        if current is not None and getattr(current, "is_open", False):
+            return
+        attendance_id = str(getattr(closed, "attendance_id", "") or "").strip()
+        clock_out_utc = getattr(closed, "clock_out_utc", None)
+        if not attendance_id or not clock_out_utc:
+            return
+        try:
+            if self.db.set_remote_work_session_checkout(attendance_id, clock_out_utc):
+                logger.info(
+                    "Recorded the Server clock-out for session %s at %s from Hello.",
+                    attendance_id,
+                    clock_out_utc,
+                )
+        except Exception as exc:
+            logger.warning(
+                "Could not record the clock-out for session %s from Hello: %s",
+                attendance_id,
+                exc,
+            )
 
     def _report_last_closed_session_from_hello(
         self,

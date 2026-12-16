@@ -13,7 +13,7 @@ import os
 import sys
 import threading
 import time
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -472,7 +472,6 @@ class ActivityTracker:
         self._launch_mode: str = "manual"
         self._server_eligible: bool = False
         self._remote_activity_allowed: bool = True
-        self._remote_session_collection_allowed: bool = True
         self._server_tracking_enabled: bool = True
         self._server_app_tracking_allowed: bool = True
         self._server_idle_threshold_seconds: int | None = None
@@ -713,7 +712,8 @@ class ActivityTracker:
 
     @property
     def remote_session_collection_allowed(self) -> bool:
-        return bool(self._remote_session_collection_allowed)
+        """Legacy name kept for callers/tests; always ``True`` under decision 1a."""
+        return True
 
     @property
     def server_eligible(self) -> bool:
@@ -736,11 +736,11 @@ class ActivityTracker:
         the authority for recording; ``clocked_in`` only drives the tray,
         pause and the presence check.
 
-        Collection also requires the Server tracking policy and the session's
-        ``trackerAllowed`` flag.
+        Collection also requires the Server tracking policy. The old
+        ``trackerAllowed`` collection gate is permanently open under decision
+        1a (2026-12-12): every remote session the Server opens is recorded, so
+        there is no per-session flag left to check here.
         """
-        if self._remote_work_session_active and not self._remote_session_collection_allowed:
-            return False
         if not self._server_tracking_enabled:
             return False
         if not self._server_eligible:
@@ -906,14 +906,13 @@ class ActivityTracker:
             self._remote_attendance_id = None
             self._remote_project_id = None
             self._remote_project_name = None
-            self._remote_session_collection_allowed = True
-        self._remote_activity_allowed = self._server_tracking_enabled and self._remote_session_collection_allowed
+        self._remote_activity_allowed = self._server_tracking_enabled
 
     @_command
     def set_server_tracking_enabled(self, enabled: bool) -> None:
         """Gate only evidence associated with the remote Tracker service."""
         self._server_tracking_enabled = bool(enabled)
-        self._remote_activity_allowed = self._server_tracking_enabled and self._remote_session_collection_allowed
+        self._remote_activity_allowed = self._server_tracking_enabled
 
     @_command
     def set_server_app_tracking_enabled(self, enabled: bool) -> None:
@@ -1081,9 +1080,8 @@ class ActivityTracker:
         self._remote_attendance_id = str(attendance_id) if active and attendance_id else None
         self._remote_project_id = str(project_id) if active and project_id is not None else None
         self._remote_project_name = str(project_name) if active and project_name else None
-        # Decision 1a: the flag is no longer a collection gate.
-        self._remote_session_collection_allowed = True
-        self._remote_activity_allowed = self._server_tracking_enabled and self._remote_session_collection_allowed
+        # Decision 1a: the per-session flag is no longer a collection gate.
+        self._remote_activity_allowed = self._server_tracking_enabled
 
     def _remote_event_attribution(self) -> dict[str, str | None]:
         """Server attribution to attach to a new local event, if permitted."""
@@ -1914,35 +1912,48 @@ class ActivityTracker:
                 logger.error("Error in on_update_available callback: %s", exc)
 
     def _check_weekly_automations(self, now_dt: datetime) -> None:
-        """Run the retained automated weekly backup and retention jobs."""
-        today = now_dt.date()
-        # Run on Thursday or Friday afternoon (or last workday of the week)
-        day_name = now_dt.strftime("%a")
-        if day_name in ("Thu", "Fri") and now_dt.hour >= 17:
-            # Weekly Backup
-            if self.config.enable_auto_weekly_backup:
-                last_bk_key = f"last_backup_week_{today.isocalendar().year}_W{today.isocalendar().week:02d}"
-                if not self.db.get_setting(last_bk_key):
-                    try:
-                        self.db.backup_database(keep=self.config.backup_keep_count)
-                        self.db.set_setting(last_bk_key, today.isoformat())
-                    except Exception as exc:
-                        logger.error("Auto backup failed: %s", exc)
+        """Run the retained automated weekly backup and retention jobs.
 
-            # Weekly Retention (aggregate into daily_summary, then purge)
-            if getattr(self.config, "enable_retention_cleanup", True):
-                last_ret_key = f"last_retention_week_{today.isocalendar().year}_W{today.isocalendar().week:02d}"
-                if not self.db.get_setting(last_ret_key):
-                    try:
-                        result = purge_old_data(self.db, self.config, today)
-                        if result["deleted"] or result["aggregated"]:
-                            logger.info(
-                                "Weekly retention: aggregated %d day(s), purged %d event(s).",
-                                result["aggregated"], result["deleted"],
-                            )
-                        self.db.set_setting(last_ret_key, today.isoformat())
-                    except Exception as exc:
-                        logger.error("Weekly retention cleanup failed: %s", exc)
+        The job belongs to a week (ISO year/week) and runs once per week when
+        its key is missing. The scheduled slot is Thursday 17:00 through Sunday,
+        but if the app was not running in that slot the job catches up on
+        Monday-Wednesday against the previous week instead of skipping the
+        whole week.
+        """
+        today = now_dt.date()
+        weekday = today.weekday()  # Monday=0 .. Sunday=6
+        in_slot = weekday > 3 or (weekday == 3 and now_dt.hour >= 17)
+        # In the slot: the current week. Before it (Mon-Wed): catch up on the
+        # week that just ended. After Sunday is Monday again, so every week is
+        # covered exactly once.
+        target_day = today if in_slot else today - timedelta(days=7)
+        iso = target_day.isocalendar()
+        week_tag = f"{iso.year}_W{iso.week:02d}"
+
+        # Weekly Backup
+        if self.config.enable_auto_weekly_backup:
+            last_bk_key = f"last_backup_week_{week_tag}"
+            if not self.db.get_setting(last_bk_key):
+                try:
+                    self.db.backup_database(keep=self.config.backup_keep_count)
+                    self.db.set_setting(last_bk_key, today.isoformat())
+                except Exception as exc:
+                    logger.error("Auto backup failed: %s", exc)
+
+        # Weekly Retention (aggregate into daily_summary, then purge)
+        if getattr(self.config, "enable_retention_cleanup", True):
+            last_ret_key = f"last_retention_week_{week_tag}"
+            if not self.db.get_setting(last_ret_key):
+                try:
+                    result = purge_old_data(self.db, self.config, today)
+                    if result["deleted"] or result["aggregated"]:
+                        logger.info(
+                            "Weekly retention: aggregated %d day(s), purged %d event(s).",
+                            result["aggregated"], result["deleted"],
+                        )
+                    self.db.set_setting(last_ret_key, today.isoformat())
+                except Exception as exc:
+                    logger.error("Weekly retention cleanup failed: %s", exc)
 
     @_command
     def _refresh_metrics(self, force: bool = False) -> None:

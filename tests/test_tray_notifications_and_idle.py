@@ -455,6 +455,38 @@ def test_hello_last_closed_session_is_announced_after_a_local_close(tmp_path: Pa
     assert "end of the day" in notifications[0][0]
 
 
+def test_hello_last_closed_session_records_the_server_clock_out(tmp_path: Path) -> None:
+    """A close missed while the app was not running must still get its end."""
+    tray, _tracker, _notifications = _make_tray(tmp_path)
+    tray.db.save_remote_work_session(
+        attendance_id="888",
+        project_id="10",
+        project_name="ERP",
+        check_in_utc="2026-12-16T09:00:00Z",
+        is_open=True,
+        tracker_allowed=True,
+        source="signalr",
+    )
+    snapshot = TrackerHelloData(
+        session=None,
+        settings=None,
+        shift=None,
+        holidays=(),
+        server_time_utc=None,
+        last_closed_session=TrackerSessionClosed(
+            attendance_id="888",
+            clock_out_utc="2026-12-16T11:30:00Z",
+            close_reason="autoClockOut",
+        ),
+    )
+
+    tray._on_signalr_hello(snapshot)
+
+    start = int(datetime(2026, 12, 16, 9, 0, tzinfo=timezone.utc).timestamp())
+    end = int(datetime(2026, 12, 16, 11, 30, tzinfo=timezone.utc).timestamp())
+    assert tray.db.get_remote_work_session_windows(start - 60, end + 60) == [(start, end)]
+
+
 def test_replayed_overtime_decisions_are_announced_once_across_restarts(tmp_path: Path) -> None:
     tray, _tracker, notifications = _make_tray(tmp_path)
     decision = TrackerOvertimeDecision(request_id="481", status="Rejected")

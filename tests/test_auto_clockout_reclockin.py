@@ -334,10 +334,12 @@ def test_auto_clockout_banner_hides_picker_for_empty_or_single_option() -> None:
         b._handle_clockin_selected()
         assert submitted == [10]
 
-        # Several options again: the picker shows once more.
+        # Several options again: the picker shows once more, above the action
+        # button (``before=`` keeps label -> combo -> button order).
         b._on_project_options_loaded([(10, "Alpha"), (20, "Beta")], None)
-        combo.pack.assert_called_with(fill="x", pady=(0, 8))
-        label.pack.assert_called_with(fill="x", pady=(8, 2))
+        anchor = b._picker_anchor
+        combo.pack.assert_called_with(fill="x", pady=(0, 8), before=anchor)
+        label.pack.assert_called_with(fill="x", pady=(8, 2), before=anchor)
 
 
 def test_auto_clockout_banner_preselects_previous_project_or_first() -> None:
