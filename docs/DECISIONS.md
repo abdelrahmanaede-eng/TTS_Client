@@ -4968,3 +4968,49 @@ full `grace_seconds` (120 s) before closing the session.
   confirmation vs full grace, interrupted confirmation restarts the countdown,
   end-to-end tracker closes within ~10 s of the tab closing. Full suite: 1386
   passed, 4 subtests.
+
+## 99. The auto clock-out banner offers only remote work-type projects (2026-12-16)
+
+### Report
+
+When the away guard closed the session and the "You were clocked out
+automatically" banner offered the clock-back-in picker, the dropdown listed
+every project the Server returned — on-site and flexible plans included. The
+owner wants that picker to offer exactly the projects whose work type is
+remote: an on-site project is clocked in at the site, never from this dialog.
+
+### Decision
+
+- `_filter_remote_tts_options()` (tray.py) keeps only the options whose
+  `workType` is `remote` (case-insensitive). The previous rule —
+  `workFromHomeAllowed` plus a `plan_remote_verdict()` check with an
+  `is_on_site` fallback — is gone: the work type the Server sends for the
+  member's plan on each project is the whole rule, and it cannot drift from
+  the Server's answer with local guesses.
+- `trackerAllowed` still never narrows the list (decision 1a unchanged). The
+  meeting pickers still see every project (`apply_tts_filter=False`).
+- The plans snapshot is no longer fetched for the banner's options load.
+- The "no eligible projects" status string drops the "TTS-allowed" qualifier
+  (EN + AR): the list is simply the remote projects.
+- `plan_remote_verdict` import removed from tray.py; `_filter_remote_tts_options`
+  keeps its `plans` / `now_utc` parameters so callers and tests keep their shape.
+
+### Consequences
+
+- An on-site or flexible project never appears in the auto clock-out picker,
+  even one the employee could previously clock into remotely through it. The
+  pre-selected "previous project" also only appears when its work type is
+  remote — otherwise the first remote project is selected instead.
+- The overtime picker and the in-hours rules are untouched: they still use the
+  full Server list with their own window checks.
+- The picker itself follows the same rule: with **zero** remote options the
+  choice row (label + dropdown) and the Clock In button are hidden entirely —
+  only the status message and the Reload link remain; with **one** remote
+  option the dropdown hides too (one project is not a choice) and Clock In
+  submits that project directly; two or more show the dropdown as before.
+  `_restore_clockin_controls()` re-applies the same visibility after a failed
+  submit or a reload.
+- Tests: `tests/test_auto_clockout_reclockin.py` — the filter test now asserts
+  only `workType: remote` stays (no-WFH remote projects included, flexible and
+  on-site dropped), and a new test covers the picker visibility for 0 / 1 / 2+
+  options. Full suite run recorded with the change.

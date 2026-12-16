@@ -83,6 +83,7 @@ class MissingClockinBanner:
         self._retry_btn: ttk.Button | None = None
         self._clockin_btn: ttk.Button | None = None
         self._project_combo: ttk.Combobox | None = None
+        self._select_project_label: tk.Label | None = None
         self._project_options: list[tuple[int, str]] = []
         self._clockin_busy: bool = False
         self._status_label: tk.Label | None = None
@@ -277,7 +278,7 @@ class MissingClockinBanner:
     ) -> None:
         """Build the project picker + Clock-in button for auto clock-out."""
         anchor = "e" if self._lang == "ar" else "w"
-        tk.Label(
+        self._select_project_label = tk.Label(
             inner,
             text=t("banner_select_project", self._lang),
             font=("Segoe UI", 9, "bold"),
@@ -285,7 +286,8 @@ class MissingClockinBanner:
             fg=BANNER_WARNING_FG,
             anchor=anchor,
             justify=align,
-        ).pack(fill="x", pady=(8, 2))
+        )
+        self._select_project_label.pack(fill="x", pady=(8, 2))
 
         selected_var = tk.StringVar()
         win._project_var = selected_var  # Keep Tcl variable alive on window
@@ -335,6 +337,46 @@ class MissingClockinBanner:
             self._project_combo.config(state="disabled")
         self._load_clock_in_options(self._on_project_options_loaded)
 
+    def _set_picker_visible(self, visible: bool) -> None:
+        """Show or hide the project-choice row (label + dropdown).
+
+        Nothing to choose means no chooser: with exactly one remote option a
+        dropdown offering that one project is noise, and with zero options the
+        picker would be an empty box. The Reload link stays out either way so
+        a failed load can be retried.
+        """
+        label = self._select_project_label
+        combo = self._project_combo
+        if label is not None:
+            try:
+                if visible:
+                    label.pack(fill="x", pady=(8, 2))
+                else:
+                    label.pack_forget()
+            except tk.TclError:
+                return
+        if combo is not None:
+            try:
+                if visible:
+                    combo.pack(fill="x", pady=(0, 8))
+                else:
+                    combo.pack_forget()
+            except tk.TclError:
+                return
+
+    def _set_clockin_visible(self, visible: bool) -> None:
+        """Show or hide the Clock In button (hidden when there is nothing to
+        clock into at all)."""
+        if self._clockin_btn is None:
+            return
+        try:
+            if visible:
+                self._clockin_btn.pack(fill="x")
+            else:
+                self._clockin_btn.pack_forget()
+        except tk.TclError:
+            return
+
     def _on_project_options_loaded(
         self,
         options: list[tuple[int, str]],
@@ -351,9 +393,19 @@ class MissingClockinBanner:
         if not self._project_options:
             if self._project_combo is not None:
                 self._project_combo.config(values=[], state="disabled")
+            # No remote project to clock back into: the choice row and the
+            # Clock In button disappear entirely — only the explanation and
+            # the Reload link remain on the card.
+            self._set_picker_visible(False)
+            self._set_clockin_visible(False)
             self.set_status(t("banner_no_eligible_projects", self._lang), error=True)
             self._position_window()
             return
+
+        # One option is not a choice — the dropdown hides and Clock In acts on
+        # that single project directly; two or more show the picker as usual.
+        self._set_picker_visible(len(self._project_options) > 1)
+        self._set_clockin_visible(True)
 
         labels = [name for _pid, name in self._project_options]
         selected_idx = 0
@@ -407,6 +459,10 @@ class MissingClockinBanner:
 
     def _restore_clockin_controls(self) -> None:
         has_options = bool(self._project_options)
+        # Re-apply the same visibility rules the load set: a reload or a
+        # failed submit must not bring back a dropdown there is no choice for.
+        self._set_picker_visible(len(self._project_options) > 1)
+        self._set_clockin_visible(has_options)
         if self._project_combo is not None:
             self._project_combo.config(state="readonly" if has_options else "disabled")
         if self._clockin_btn is not None:
@@ -513,6 +569,7 @@ class MissingClockinBanner:
         self._retry_btn = None
         self._clockin_btn = None
         self._project_combo = None
+        self._select_project_label = None
         self._status_label = None
 
     # ── Remote Active mode ───────────────────────────────────────────────────

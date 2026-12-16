@@ -56,7 +56,6 @@ from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
     is_scheduled_day_off,
-    plan_remote_verdict,
     resolve_shift_window,
 )
 from time_tracker.core.meeting_detect import MeetingSignal
@@ -3205,31 +3204,28 @@ class TrayApp:
     def _filter_remote_tts_options(
         self,
         options: list[Any],
-        plans: tuple[Any, ...] | list[Any],
+        plans: tuple[Any, ...] | list[Any] = (),
         now_utc: datetime | None = None,
     ) -> list[tuple[int, str]]:
-        """Keep the projects that can be worked remotely today.
+        """Keep only the projects whose work type is ``remote``.
 
-        ``tracker_allowed`` is deliberately **not** consulted (decision 1a,
-        2026-12-12): the flag no longer decides what is recorded, so it must not
-        decide which project an employee may clock back in to either. What is
-        left is the real question — is this project workable from home today —
-        read from the plan (``work_type`` / ``week[].status``) the Server sent.
+        The auto clock-out banner offers exactly the projects the employee's
+        plan marks ``workType: remote`` — an on-site, flexible or mission
+        project is never clocked back into from here. ``workType`` on the
+        clock-in option is the member's own plan on that project (the Server's
+        answer, not a local guess), so no ``workFromHomeAllowed`` check, plan
+        verdict or ``trackerAllowed`` read narrows it further: remote is the
+        whole rule. The ``plans`` / ``now_utc`` arguments stay so callers and
+        tests keep their shape; they no longer influence the answer.
         """
-        now = now_utc or utc_now()
         eligible: list[tuple[int, str]] = []
         seen_ids: set[int] = set()
         for option in options:
             pid = int(option.project_id)
             if pid in seen_ids:
                 continue
-            if not bool(getattr(option, "work_from_home_allowed", False)):
-                continue
-            plan = plan_for_project(plans, pid) if plans else None
-            verdict = plan_remote_verdict(plan, now) if plan is not None else None
-            if verdict is False:
-                continue
-            if verdict is None and bool(getattr(option, "is_on_site", False)):
+            work_type = str(getattr(option, "work_type", "") or "").strip().casefold()
+            if work_type != "remote":
                 continue
             seen_ids.add(pid)
             eligible.append((pid, str(option.name)))
@@ -3242,11 +3238,11 @@ class TrayApp:
     ) -> None:
         """Fetch clock-in projects in the background.
 
-        With ``apply_tts_filter=True`` only the projects that are workable
-        remotely today (plan / work-type verdict) are returned — that is what
-        the banner wants. The meeting prompts pass ``False``: the employee
-        must see *every* project he is on in the meeting picker, because a
-        meeting can belong to any of them, not only the home-workable ones.
+        With ``apply_tts_filter=True`` only the projects whose work type is
+        ``remote`` are returned — that is what the banner wants. The meeting
+        prompts pass ``False``: the employee must see *every* project he is on
+        in the meeting picker, because a meeting can belong to any of them,
+        not only the remote ones.
         """
         lang = self.config.language
         api_client = self.api_client
@@ -3258,8 +3254,7 @@ class TrayApp:
             try:
                 options = api_client.get_clock_in_options()
                 if apply_tts_filter:
-                    plans = self._remote_plans_snapshot()
-                    filtered = self._filter_remote_tts_options(options, plans)
+                    filtered = self._filter_remote_tts_options(options)
                 else:
                     filtered: list[tuple[int, str]] = []
                     seen_ids: set[int] = set()

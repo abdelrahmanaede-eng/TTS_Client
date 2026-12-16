@@ -117,11 +117,12 @@ def test_mark_auto_closed_persists_previous_project_and_exposes_in_context(
     assert contexts[-1]["auto_close_project_name"] == "Alpha"
 
 
-def test_filter_remote_tts_options_keeps_every_remote_project() -> None:
-    """Decision 1a: the picker no longer hides a project for ``trackerAllowed``.
+def test_filter_remote_tts_options_keeps_only_remote_work_type() -> None:
+    """The auto clock-out banner offers only ``workType: remote`` projects.
 
-    Hiding it was doubly wrong once the flag stopped gating recording: the
-    employee could not even clock back in to the project they were working on.
+    On-site, flexible and no-WFH variants are all dropped: the work type the
+    Server sends for the member's plan on each project is the whole rule, and
+    ``trackerAllowed`` still never narrows the list (decision 1a).
     """
     app = object.__new__(tray_module.TrayApp)
 
@@ -150,7 +151,7 @@ def test_filter_remote_tts_options_keeps_every_remote_project() -> None:
     options = [
         _opt(1, "Remote + TTS", work_type="remote", wfh=True, tracker_allowed=True),
         _opt(2, "Remote No TTS", work_type="remote", wfh=True, tracker_allowed=False),
-        _opt(3, "No WFH", work_type="remote", wfh=False, tracker_allowed=True),
+        _opt(3, "Remote No WFH", work_type="remote", wfh=False, tracker_allowed=True),
         _opt(4, "OnSite + TTS", work_type="on_site", wfh=True, tracker_allowed=True),
         _opt(5, "Flex Remote", work_type="flexible", wfh=True, flex_on_site=False, tracker_allowed=True),
         _opt(6, "Flex OnSite", work_type="flexible", wfh=True, flex_on_site=True, tracker_allowed=True),
@@ -172,12 +173,12 @@ def test_filter_remote_tts_options_keeps_every_remote_project() -> None:
     )
 
     filtered = app._filter_remote_tts_options(options, plans)
-    # Everything workable from home stays, whatever ``trackerAllowed`` says;
-    # the on-site project and the one with no WFH are still dropped.
+    # Only ``workType: remote`` stays — the plan verdict and the WFH flag no
+    # longer widen or narrow the answer, and trackerAllowed is ignored.
     assert filtered == [
         (1, "Remote + TTS"),
         (2, "Remote No TTS"),
-        (5, "Flex Remote"),
+        (3, "Remote No WFH"),
         (7, "Fallback Off"),
     ]
 
@@ -245,6 +246,57 @@ def test_auto_clockout_banner_builds_one_clockin_button_and_dismiss() -> None:
         # Dismiss with X -> stays clocked out
         b._handle_dismiss()
         assert dismissed == [True]
+
+
+def test_auto_clockout_banner_hides_picker_for_empty_or_single_option() -> None:
+    """Nothing to choose means no chooser on the auto clock-out card.
+
+    Zero remote options hide the whole choice row and the Clock In button —
+    only the status and the Reload link remain. A single remote option hides
+    the dropdown too (one project is not a choice) while Clock In acts on it
+    directly. Two or more options bring the dropdown back.
+    """
+    with (
+        mock.patch.object(banner_module, "tk") as fake_tk,
+        mock.patch.object(banner_module, "ttk") as fake_ttk,
+        mock.patch.object(MissingClockinBanner, "_position_window"),
+    ):
+        fake_tk.Toplevel.return_value = mock.MagicMock()
+        combo = mock.MagicMock()
+        fake_ttk.Combobox.return_value = combo
+        submitted: list[int] = []
+
+        b = MissingClockinBanner(
+            mock.MagicMock(),
+            "en",
+            project_name="Alpha",
+            auto_closed=True,
+            close_reason="away",
+            previous_project_id="10",
+            load_clock_in_options=lambda _cb: None,
+            on_clock_in=lambda pid, _e, _d: submitted.append(pid),
+        )
+        label = b._select_project_label
+        btn = b._clockin_btn
+
+        # Zero remote options: picker row, dropdown and Clock In all hide.
+        b._on_project_options_loaded([], None)
+        label.pack_forget.assert_called()
+        combo.pack_forget.assert_called()
+        btn.pack_forget.assert_called()
+
+        # A single remote option: the dropdown row hides, Clock In stays and
+        # submits that one project (hidden combobox has no selection -> idx 0).
+        b._on_project_options_loaded([(10, "Alpha")], None)
+        btn.pack.assert_called_with(fill="x")
+        combo.current.return_value = -1
+        b._handle_clockin_selected()
+        assert submitted == [10]
+
+        # Several options again: the picker shows once more.
+        b._on_project_options_loaded([(10, "Alpha"), (20, "Beta")], None)
+        combo.pack.assert_called_with(fill="x", pady=(0, 8))
+        label.pack.assert_called_with(fill="x", pady=(8, 2))
 
 
 def test_auto_clockout_banner_preselects_previous_project_or_first() -> None:
