@@ -536,6 +536,13 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertIn("if (!pending && workDate !== ACTIVE_DATE) return;", template)
         # The remote sessions the project lead has not reviewed are listed too.
         self.assertIn("session.remoteApproval", template)
+        # The card lives inside the Summary panel, so switching to the Official
+        # or Timeline tab hides it instead of carrying it across tabs.
+        summary_at = template.index('id="view-summary"')
+        pending_at = template.index('id="pending-card"')
+        timeline_at = template.index('id="view-timeline"')
+        self.assertLess(summary_at, pending_at)
+        self.assertLess(pending_at, timeline_at)
 
     def test_trend_strip_follows_the_language_direction(self) -> None:
         template = self._html()
@@ -584,6 +591,23 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertIn("esc(t('tip.meeting')) + ': '", template)
         # Official overtime arrival refreshes the 14-day trend alongside the KPI cards.
         self.assertIn("applySegmentKpis();\n    renderHistory();", template)
+
+    def test_pending_meeting_shows_without_approval_and_stays_out_of_worked(self) -> None:
+        """Owner rule (2026-12-16): "مش لازم يعتمد، عايز الرقم يبقى 3 دقايق".
+
+        An auto-detected meeting arrives as a day block with ``counted: false``
+        / ``claim_status: pending``. It must show on the Meetings card at once,
+        and the Official timeline replacing ``status_blocks`` must not wipe it;
+        because the Server never put those minutes inside ``worked``, they must
+        not be subtracted from Worked either.
+        """
+        template = self._html()
+        self.assertIn("function displayedMeetingSeconds", template)
+        self.assertIn("function mergeMeetingBlocks", template)
+        self.assertIn("mergeMeetingBlocks(json.status_blocks, CURRENT_DATA.status_blocks)", template)
+        self.assertIn("if (b && b.counted === false) return;", template)
+        self.assertIn("const meetingOut = displayedMeetingSeconds(src);", template)
+        self.assertIn("const meetingSec = displayedMeetingSeconds();", template)
 
 
 if __name__ == "__main__":

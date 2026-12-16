@@ -5014,3 +5014,42 @@ remote: an on-site project is clocked in at the site, never from this dialog.
   only `workType: remote` stays (no-WFH remote projects included, flexible and
   on-site dropped), and a new test covers the picker visibility for 0 / 1 / 2+
   options. Full suite run recorded with the change.
+
+## 100. Pending meetings show on the Meetings card without approval (2026-12-16)
+
+### Report
+
+An auto-detected Google Meet meeting (3m 05s, `auto_detected`, `claim_status:
+pending`, `counted: false`) showed its own row in the sessions log, but the
+Meetings card read `0h 00m`: the Server's `meeting_formatted` is 0 until the
+claim is approved, and when `/api/official` replaced `CURRENT_DATA.status_blocks`
+with the timeline blocks the pending meeting block disappeared too. The owner's
+rule: *"لا إظهاره مش لازم يعتمد عايز الرقم يبقى 3 دقايق"* — the minutes must
+show immediately, approval is not a condition for display.
+
+### Decision
+
+- `mergeMeetingBlocks()` keeps the day payload's meeting blocks when the
+  Official timeline arrives. A meeting the timeline already paints is kept
+  once; the day block's `counted` / `claim_status` markers are copied onto the
+  matching official block. This also keeps the pending meeting on the timeline
+  picture instead of letting it vanish on refresh.
+- `displayedMeetingSeconds()` (Meetings card, trend/period meeting line) counts
+  every meeting block, pending ones included, with the Server's
+  `meeting_formatted` / `meeting_hours` as the fallback when no meeting block
+  exists.
+- `meetingSecondsForWorked()` now counts only meeting blocks the Server put
+  inside Worked Time (`counted !== false`). A pending meeting is already outside
+  the Server's `worked_hours` (the day's projects summed exactly to it), so
+  subtracting it from Worked would remove minutes that were never there.
+- The Official tab stays Server-authoritative and untouched.
+
+### Consequences
+
+- A 3-minute pending meeting now reads `0h 03m` on the Meetings card and the
+  timeline right away; Worked Time is not reduced by those minutes until the
+  meeting is counted/approved (at which point `counted` is no longer `false`
+  and the normal net-of-meetings subtraction applies).
+- Tests: `tests/test_timeline_window.py::TestSegmentDrivenKpis::
+  test_pending_meeting_shows_without_approval_and_stays_out_of_worked`
+  (21 passed in the file).

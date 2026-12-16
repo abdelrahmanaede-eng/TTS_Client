@@ -1012,15 +1012,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     </div>
   </div>
 
-  <!-- Approvals: a day the Server counts as 0 has to be able to say why -->
-  <div class="card" id="pending-card" style="display:none;">
-    <div class="card-title">
-      <span data-i18n="card.pending">Approvals</span>
-      <span class="card-sub" id="pending-count"></span>
-    </div>
-    <div id="pending-list"></div>
-  </div>
-
   <!-- 14-Day History Volume Bar -->
   <div class="card" id="trend-card">
     <div class="card-title">
@@ -1037,6 +1028,17 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
   <!-- VIEW 1: SUMMARY DASHBOARD -->
   <div id="view-summary" role="tabpanel" aria-labelledby="tab-summary-btn">
+    <!-- Approvals: a day the Server counts as 0 has to be able to say why.
+         Kept inside the Summary view so it is hidden with the tab instead of
+         travelling to the Timeline and Official TTS Server tabs. -->
+    <div class="card" id="pending-card" style="display:none;">
+      <div class="card-title">
+        <span data-i18n="card.pending">Approvals</span>
+        <span class="card-sub" id="pending-count"></span>
+      </div>
+      <div id="pending-list"></div>
+    </div>
+
     <div class="card">
       <div class="card-title">
         <span><span data-i18n="card.comparison">Period Comparison</span> <span class="card-sub" id="cmp-range"></span></span>
@@ -2952,12 +2954,11 @@ function durToSec(text) {
   return mins ? Number(mins[1]) * 60 : 0;
 }
 
-/* Meeting time that has to come out of Worked Time. It is read from the very
-   same figure the Meetings card prints (the timeline's meeting blocks,
-   including a meeting still in progress), so the two cards can never disagree.
-   The Server's day total is only the fallback for a day that carries no
-   blocks at all. */
-function meetingSecondsForWorked(day) {
+/* The figure the Meetings card prints: every meeting block, pending ones
+   included (owner rule 2026-12-16: an auto-detected meeting shows its minutes
+   at once, without waiting for approval). The Server's day total is only the
+   fallback for a day that carries no meeting blocks at all. */
+function displayedMeetingSeconds(day) {
   if (!day) {
     const fromSegments = segmentMeetingSeconds();
     if (fromSegments > 0) return fromSegments;
@@ -2966,6 +2967,29 @@ function meetingSecondsForWorked(day) {
     if (fromDaySegments > 0) return fromDaySegments;
   }
   const src = day || CURRENT_DATA;
+  return durToSec(src.meeting_formatted)
+    || Math.round((Number(src.meeting_hours) || 0) * 3600);
+}
+
+/* Meeting time that sits inside Worked Time and has to come off it. A pending
+   meeting block (``counted: false``) is already outside the Server's worked
+   total, so it stays on the Meetings card without being subtracted from
+   Worked — taking it off would remove minutes that were never in the total.
+   The Server's day total is the fallback when no meeting block exists. */
+function meetingSecondsForWorked(day) {
+  const src = day || CURRENT_DATA;
+  let counted = 0;
+  let sawMeetingBlock = false;
+  (src.status_blocks || []).forEach(b => {
+    const sec = Number(b && b.duration_sec)
+      || (Number(b && b.end_ts) - Number(b && b.start_ts))
+      || 0;
+    if (sec <= 0 || blockTypeOf(b) !== 'meeting') return;
+    sawMeetingBlock = true;
+    if (b && b.counted === false) return;
+    counted += sec;
+  });
+  if (sawMeetingBlock) return counted;
   return durToSec(src.meeting_formatted)
     || Math.round((Number(src.meeting_hours) || 0) * 3600);
 }
@@ -3030,7 +3054,7 @@ function dayNetSplit(day) {
   const otTotal = Math.max(ot.approvedSec, Math.min(ot.totalSec, net.grossSec));
   const movedSec = Math.max(0, otTotal - ot.approvedSec);
   const workedOut = Math.max(0, net.grossSec - net.meetingExcluded - otTotal);
-  const meetingOut = meetingSecondsForWorked(src);
+  const meetingOut = displayedMeetingSeconds(src);
   return {
     workedSec: workedOut,
     overtimeSec: ot.approvedSec + movedSec,
@@ -3083,17 +3107,47 @@ function segmentMeetingSeconds(day) {
   return meeting;
 }
 
+/* Keep the day payload's meeting blocks when the Official timeline arrives.
+   The Server's timeline only carries the meetings it already counted, so a
+   pending auto-detected meeting (``counted: false`` in the day payload)
+   vanished the moment /api/official replaced ``status_blocks`` and the
+   Meetings card dropped back to 0h 00m. A meeting the timeline already paints
+   is kept once; the day block's ``counted`` / ``claim_status`` markers are
+   copied onto the matching official block so Worked Time still knows it is
+   pending. */
+function mergeMeetingBlocks(officialBlocks, dayBlocks) {
+  const merged = (officialBlocks || []).slice();
+  const officialMeetings = merged.filter(b => blockTypeOf(b) === 'meeting');
+  (dayBlocks || []).forEach(b => {
+    if (blockTypeOf(b) !== 'meeting') return;
+    const s = Number(b && b.start_ts) || 0;
+    const e = Number(b && b.end_ts) || 0;
+    if (!(e > s)) return;
+    const same = officialMeetings.find(o => {
+      const os = Number(o && o.start_ts) || 0;
+      const oe = Number(o && o.end_ts) || 0;
+      return Math.min(e, oe) > Math.max(s, os);
+    });
+    if (same) {
+      if (same.counted === undefined && b.counted !== undefined) same.counted = b.counted;
+      if (!same.claim_status && b.claim_status) same.claim_status = b.claim_status;
+      return;
+    }
+    merged.push(b);
+  });
+  merged.sort((a, b) => (Number(a && a.start_ts) || 0) - (Number(b && b.start_ts) || 0));
+  return merged;
+}
+
 function applySegmentKpis() {
-  const meetingFromSegmentsSec = segmentMeetingSeconds();
   const meetingVal = document.getElementById('kpi-val-meeting');
   const meetingSub = document.getElementById('kpi-sub-meeting');
 
   // A day can carry segments without any meeting in them; the Server's own
   // total still wins then, so a meeting held outside the tracked window is not
   // dropped from the card just because the timeline has no block for it.
-  const serverMeetingSec = Math.round((Number(CURRENT_DATA.meeting_hours) || 0) * 3600);
-  const meetingFromSegments = meetingFromSegmentsSec > 0;
-  const meetingSec = meetingFromSegments ? meetingFromSegmentsSec : serverMeetingSec;
+  const meetingFromSegments = segmentMeetingSeconds() > 0;
+  const meetingSec = displayedMeetingSeconds();
 
   if (meetingVal) meetingVal.textContent = fmtDur(hmString(meetingSec));
   if (meetingSub) {
@@ -4135,7 +4189,7 @@ async function fetchOfficialDashboardData(showLoading) {
     renderOfficial(json);
 
     if (Array.isArray(json.status_blocks) && json.status_blocks.length > 0) {
-      CURRENT_DATA.status_blocks = json.status_blocks;
+      CURRENT_DATA.status_blocks = mergeMeetingBlocks(json.status_blocks, CURRENT_DATA.status_blocks);
       CURRENT_DATA.app_blocks = json.app_blocks || [];
       if (json.timeline_window) CURRENT_DATA.timeline_window = json.timeline_window;
       renderTimeline();
