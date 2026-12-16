@@ -17,6 +17,7 @@ from typing import Callable
 from time_tracker.core.away_clockout import AUTO_CLOCKOUT_GRACE_SECONDS
 from time_tracker.localization.i18n import t
 from time_tracker.localization.clock import fmt_clock
+from time_tracker.ui.dialogs import bidi_text, strip_bidi
 
 logger = logging.getLogger(__name__)
 
@@ -172,7 +173,7 @@ class MissingClockinBanner:
             message = t("banner_missing_clockin_message", self._lang)
         tk.Label(
             inner,
-            text=message,
+            text=bidi_text(message, self._lang),
             font=("Segoe UI", 10),
             bg=BANNER_WARNING_BG,
             fg=BANNER_WARNING_FG,
@@ -188,7 +189,7 @@ class MissingClockinBanner:
             )
             tk.Label(
                 inner,
-                text=t(project_key, self._lang, project=self._project_name),
+                text=bidi_text(t(project_key, self._lang, project=self._project_name), self._lang),
                 font=("Segoe UI", 9),
                 bg=BANNER_WARNING_BG,
                 fg="#888888",
@@ -407,7 +408,9 @@ class MissingClockinBanner:
         self._set_picker_visible(len(self._project_options) > 1)
         self._set_clockin_visible(True)
 
-        labels = [name for _pid, name in self._project_options]
+        # Bidi-wrapped display names; the clock-in resolves the choice by
+        # index, so the invisible marks never leak into the callback payload.
+        labels = [bidi_text(name, self._lang) for _pid, name in self._project_options]
         selected_idx = 0
         if self._previous_project_id is not None:
             for idx, (pid, _name) in enumerate(self._project_options):
@@ -521,13 +524,13 @@ class MissingClockinBanner:
     def set_status(self, text: str, *, error: bool = False) -> None:
         if self._status_label is not None:
             self._status_label.config(
-                text=text or "",
+                text=bidi_text(text, self._lang) if text else "",
                 fg="#C62828" if error else BANNER_WARNING_FG,
             )
 
     def show_retry_pending(self) -> None:
         if self._status_label is not None:
-            self._status_label.config(text=t("banner_retry_checking", self._lang))
+            self._status_label.config(text=bidi_text(t("banner_retry_checking", self._lang), self._lang))
         if self._retry_btn is not None:
             self._retry_btn.config(state="disabled")
 
@@ -538,7 +541,7 @@ class MissingClockinBanner:
             else t("banner_retry_network_error", self._lang)
         )
         if self._status_label is not None:
-            self._status_label.config(text=msg, fg="#C62828")
+            self._status_label.config(text=bidi_text(msg, self._lang), fg="#C62828")
         if self._retry_btn is not None:
             self._retry_btn.config(state="normal")
 
@@ -619,7 +622,7 @@ class MissingClockinBanner:
         if overtime:
             tk.Label(
                 inner,
-                text=t("banner_remote_overtime_message", lang),
+                text=bidi_text(t("banner_remote_overtime_message", lang), lang),
                 font=("Segoe UI", 10),
                 bg=BANNER_SUCCESS_BG,
                 fg=BANNER_SUCCESS_FG,
@@ -642,10 +645,13 @@ class MissingClockinBanner:
         if project_label:
             tk.Label(
                 inner,
-                text=t(
-                    "banner_remote_overtime_project" if overtime else "banner_remote_active_project",
+                text=bidi_text(
+                    t(
+                        "banner_remote_overtime_project" if overtime else "banner_remote_active_project",
+                        lang,
+                        project=project_label,
+                    ),
                     lang,
-                    project=project_label,
                 ),
                 font=("Segoe UI", 10, "bold"),
                 bg=BANNER_SUCCESS_BG,
@@ -655,10 +661,13 @@ class MissingClockinBanner:
 
         started_text = ""
         if started_at is not None:
-            started_text = t(
-                "banner_remote_started_at",
+            started_text = bidi_text(
+                t(
+                    "banner_remote_started_at",
+                    lang,
+                    time=fmt_clock(started_at.astimezone(), lang),
+                ),
                 lang,
-                time=fmt_clock(started_at.astimezone(), lang),
             )
 
         self._status_label = tk.Label(
@@ -735,7 +744,7 @@ class MissingClockinBanner:
         if project_label:
             tk.Label(
                 inner,
-                text=t("banner_remote_overtime_project", lang, project=project_label),
+                text=bidi_text(t("banner_remote_overtime_project", lang, project=project_label), lang),
                 font=("Segoe UI", 10, "bold"),
                 bg=BANNER_SUCCESS_BG,
                 fg=BANNER_SUCCESS_FG,
@@ -743,7 +752,7 @@ class MissingClockinBanner:
             ).pack(fill="x", pady=(6, 2))
         tk.Label(
             inner,
-            text=t("banner_remote_overtime_closed_message", lang, project=project_label),
+            text=bidi_text(t("banner_remote_overtime_closed_message", lang, project=project_label), lang),
             font=("Segoe UI", 10),
             bg=BANNER_SUCCESS_BG,
             fg=BANNER_SUCCESS_FG,
@@ -796,7 +805,7 @@ class MissingClockinBanner:
             minutes, seconds = divmod(remainder, 60)
             try:
                 duration_label.config(
-                    text=t(key, lang, duration=f"{hours:02d}:{minutes:02d}:{seconds:02d}")
+                    text=bidi_text(t(key, lang, duration=f"{hours:02d}:{minutes:02d}:{seconds:02d}"), lang)
                 )
             except tk.TclError:
                 return

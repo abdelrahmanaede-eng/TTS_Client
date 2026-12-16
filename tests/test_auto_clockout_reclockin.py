@@ -234,8 +234,14 @@ def test_auto_clockout_banner_builds_one_clockin_button_and_dismiss() -> None:
         # Simulate options loaded on UI thread
         b._on_project_options_loaded([(10, "Alpha"), (20, "Beta")], None)
 
-        # Labels are project names only — no "(#id)" suffix.
-        combo.config.assert_any_call(values=["Alpha", "Beta"], state="readonly")
+        # Labels are project names only — no "(#id)" suffix. In an Arabic UI
+        # they are bidi-wrapped for display (invisible LRM/RLM marks around the
+        # Latin runs) while the raw names stay untouched on _project_options.
+        from time_tracker.ui.dialogs import bidi_text
+
+        combo.config.assert_any_call(
+            values=[bidi_text("Alpha", "ar"), bidi_text("Beta", "ar")], state="readonly"
+        )
         # Previous project (Alpha, index 0) is pre-selected.
         combo.current.assert_any_call(0)
 

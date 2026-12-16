@@ -418,6 +418,17 @@ def bidi_text(text: str, lang: str) -> str:
     return "\n".join(lines)
 
 
+def strip_bidi(text: str) -> str:
+    """Inverse of :func:`bidi_text` — remove the invisible LRM/RLM marks.
+
+    Use it before comparing a displayed (bidi-wrapped) string against its raw
+    value, e.g. the project name a Combobox shows vs. the name the Server sent.
+    """
+    if text is None:
+        return text  # type: ignore[return-value]
+    return str(text).replace(_LRM, "").replace(_RLM, "")
+
+
 def selection_layout(kind: str, rtl: bool) -> list[tuple[str, dict[str, Any]]]:
     """Pure ttk layout for a check/radio button with the indicator mirrored."""
     side = "right" if rtl else "left"
@@ -2217,7 +2228,7 @@ def show_settings_dialog_async(
             def _set_proj_status(key: str, color: str = MUTED, **fmt: Any) -> None:
                 proj_status_state.update(key=key, fmt=fmt, color=color)
                 try:
-                    proj_status_lbl.config(text=t(key, lang, **fmt), fg=color)
+                    proj_status_lbl.config(text=bidi_text(t(key, lang, **fmt), lang), fg=color)
                 except Exception:
                     logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
@@ -2225,10 +2236,10 @@ def show_settings_dialog_async(
                 """Repaint the listbox from `projects_state` (pure, no I/O)."""
                 project_listbox.delete(0, tk.END)
                 if not projects_state:
-                    project_listbox.insert(tk.END, t("projects_empty", lang))
+                    project_listbox.insert(tk.END, bidi_text(t("projects_empty", lang), lang))
                     return
                 for item in projects_state:
-                    project_listbox.insert(tk.END, str(item["name"]))
+                    project_listbox.insert(tk.END, bidi_text(str(item["name"]), lang))
 
             def load_projects_from_cache() -> None:
                 nonlocal projects_state
@@ -2367,7 +2378,8 @@ def show_settings_dialog_async(
                 if state["key"]:
                     try:
                         proj_status_lbl.config(
-                            text=t(state["key"], lang, **state["fmt"]), fg=state["color"]
+                            text=bidi_text(t(state["key"], lang, **state["fmt"]), lang),
+                            fg=state["color"],
                         )
                     except Exception:
                         logger.debug("Ignored exception on a best-effort path", exc_info=True)
@@ -2713,7 +2725,7 @@ def show_download_progress_dialog(
                                 text=t("update_download_failed", lang),
                                 fg="#dc2626",
                             )
-                            cancel_btn.configure(text=t("btn_close", lang), command=root.destroy)
+                            cancel_btn.configure(text=bidi_text(t("btn_close", lang), lang), command=root.destroy)
                     except Exception:
                         logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
@@ -3203,10 +3215,10 @@ def show_tracker_login_dialog_async(
                 server_expanded[0] = not server_expanded[0]
                 if server_expanded[0]:
                     server_panel.pack(fill="x", pady=(0, 5))
-                    server_button.configure(text=t("tracker_login_server_url_hide", lang))
+                    server_button.configure(text=bidi_text(t("tracker_login_server_url_hide", lang), lang))
                 else:
                     server_panel.pack_forget()
-                    server_button.configure(text=t("tracker_login_server_url_show", lang))
+                    server_button.configure(text=bidi_text(t("tracker_login_server_url_show", lang), lang))
                 fit_dialog(win, 460, 450 if server_expanded[0] else 390)
 
             server_button = ttk.Button(
@@ -3225,7 +3237,7 @@ def show_tracker_login_dialog_async(
             buttons.pack(fill="x")
 
             def show_status(message: str) -> None:
-                status.configure(text=message)
+                status.configure(text=bidi_text(message, lang))
                 if not status.winfo_manager():
                     status.pack(fill="x", pady=(0, 6), before=tenant_label)
                     fit_dialog(win, 460, 430 if server_expanded[0] else 410)
@@ -3369,7 +3381,7 @@ def show_remote_overtime_dialog_async(
             )
 
             def set_status(message: str) -> None:
-                status.configure(text=message or "")
+                status.configure(text=bidi_text(message, lang) if message else "")
                 if message:
                     if not status.winfo_manager():
                         status.pack(fill="x", pady=(0, 6), before=project_label)
@@ -3386,7 +3398,10 @@ def show_remote_overtime_dialog_async(
             )
             project_label.pack(fill="x", pady=(6, 2))
 
-            labels = [option.name for option in options]
+            # Bidi-wrap the displayed names (Arabic UI + Latin project names
+            # scramble otherwise). submit() resolves the choice by index, so the
+            # wrapped display names never leak into the callback payload.
+            labels = [bidi_text(option.name, lang) for option in options]
             selected = tk.StringVar()
             # The Combobox keeps only the *name* of the Tcl variable, never the
             # Python object. A local StringVar is therefore garbage-collected the
@@ -3903,7 +3918,12 @@ def show_remote_meeting_start_dialog_async(
                 current_project_name, remote_projects, current_project_id
             )
             option_labels = [name for _pid, name in other_projects] + [not_in_list_label]
-            selected_var = tk.StringVar(value=option_labels[0] if option_labels else not_in_list_label)
+            # Combobox shows bidi-wrapped names; comparisons below strip the
+            # invisible marks first so raw Server names still match.
+            display_labels = [bidi_text(lbl, lang) for lbl in option_labels]
+            selected_var = tk.StringVar(
+                value=bidi_text(option_labels[0], lang) if option_labels else bidi_text(not_in_list_label, lang)
+            )
 
             tk.Label(
                 picker_frame,
@@ -3917,7 +3937,7 @@ def show_remote_meeting_start_dialog_async(
             combo = ttk.Combobox(
                 picker_frame,
                 textvariable=selected_var,
-                values=option_labels,
+                values=display_labels,
                 state="readonly",
                 width=44,
             )
@@ -3938,7 +3958,7 @@ def show_remote_meeting_start_dialog_async(
                     logger.error("Error in remote meeting start callback: %s", exc)
 
             def _on_confirm_other() -> None:
-                chosen = selected_var.get()
+                chosen = strip_bidi(selected_var.get())
                 if chosen == not_in_list_label:
                     _finish("unlisted", None, None)
                     return
@@ -4160,7 +4180,7 @@ def show_remote_meeting_end_dialog_async(
 
             timeout_lbl = tk.Label(
                 frame,
-                text=t("remote_meeting_timeout_note", lang, seconds=remaining),
+                text=bidi_text(t("remote_meeting_timeout_note", lang, seconds=remaining), lang),
                 font=("Segoe UI", 9),
                 bg=UI.bg,
                 fg=UI.muted,
@@ -4185,20 +4205,21 @@ def show_remote_meeting_end_dialog_async(
             if effective_mode == "unlisted":
                 not_in_list_label = t("remote_meeting_not_in_list", lang)
                 option_labels = [name for _pid, name in remote_projects] + [not_in_list_label]
+                display_labels = [bidi_text(lbl, lang) for lbl in option_labels]
                 selected_var = tk.StringVar(
-                    value=option_labels[0] if option_labels else not_in_list_label
+                    value=bidi_text(option_labels[0], lang) if option_labels else bidi_text(not_in_list_label, lang)
                 )
                 combo = ttk.Combobox(
                     frame,
                     textvariable=selected_var,
-                    values=option_labels,
+                    values=display_labels,
                     state="readonly",
                     width=46,
                 )
                 combo.pack(fill="x", pady=(0, 10))
 
                 def _confirm_unlisted() -> None:
-                    chosen = selected_var.get()
+                    chosen = strip_bidi(selected_var.get())
                     if chosen == not_in_list_label:
                         _finish("clockout", None, None)
                         return
@@ -4235,8 +4256,9 @@ def show_remote_meeting_end_dialog_async(
                     curr_project_name or "", remote_projects, curr_project_id
                 )
                 option_labels = [name for _pid, name in other_projects]
+                display_labels = [bidi_text(lbl, lang) for lbl in option_labels]
                 selected_var = tk.StringVar(
-                    value=option_labels[0] if option_labels else ""
+                    value=bidi_text(option_labels[0], lang) if option_labels else ""
                 )
 
                 tk.Label(
@@ -4251,7 +4273,7 @@ def show_remote_meeting_end_dialog_async(
                 combo = ttk.Combobox(
                     picker_frame,
                     textvariable=selected_var,
-                    values=option_labels,
+                    values=display_labels,
                     state="readonly",
                     width=44,
                 )
@@ -4261,7 +4283,7 @@ def show_remote_meeting_end_dialog_async(
                 picker_btn_frame.pack(fill="x")
 
                 def _on_confirm_project() -> None:
-                    chosen = selected_var.get()
+                    chosen = strip_bidi(selected_var.get())
                     for pid, name in other_projects:
                         if name == chosen:
                             _finish("project", pid, name)
@@ -4375,7 +4397,7 @@ def show_remote_meeting_end_dialog_async(
                     return
                 try:
                     timeout_lbl.config(
-                        text=t("remote_meeting_timeout_note", lang, seconds=remaining)
+                        text=bidi_text(t("remote_meeting_timeout_note", lang, seconds=remaining), lang)
                     )
                     root.after(1000, _countdown)
                 except Exception:
