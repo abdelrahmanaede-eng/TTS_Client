@@ -5,8 +5,9 @@ Provides rich visual representations of official TTS Server-computed metrics:
      - 14-day history volume bar chart
      - Period Comparison (Week / Month / Year)
      - Top Applications horizontal progress bars with durations & percentages
-     - Hourly stacked bar chart (hours 0..23: Work vs Meeting vs Break vs Overtime)
-     - KPI cards (Worked, Overtime, Meeting, Break) + Server target/progress
+     - Hourly stacked bar chart (hours 0..23: Work vs Meeting)
+     - KPI cards (Worked, Meeting) + the Server's Overtime figure in the
+       Official TTS Server tab
      - Project Breakdowns
      - Detailed Sessions & Activity Log
   2. Horizontal Interactive Timeline View (Gantt-style activity & app streams)
@@ -217,8 +218,9 @@ def _build_blocks_from_timeline(
     the JS ``renderTimeline()`` function already knows how to render:
 
     ``status_blocks``  — one entry per segment, type drives CSS class
-        ``block-work | block-meeting | block-overtime`` (plus ``block-unknown``
-        as a last-resort fallback styled like work). Idle and break Segments are
+        ``block-work | block-meeting`` (plus ``block-unknown`` as a last-resort
+        fallback styled like work; overtime segments are hidden by the page).
+        Idle and break Segments are
         skipped: see :data:`_UNPAINTED_SEGMENT_TYPES`. Since server PR #212,
         ``timeline.meetings[]`` adds attendance meetings (phone meeting logs and
         ended Click here meetings) as meeting blocks on any day — including a
@@ -621,8 +623,6 @@ def _empty_day_payload(target_date: date) -> dict[str, Any]:
         "has_activity": False,
         "worked_hours": 0.0,
         "worked_formatted": "0h 00m",
-        "overtime_hours": 0.0,
-        "overtime_formatted": "0h 00m",
         "meeting_hours": 0.0,
         "meeting_formatted": "0h 00m",
         "unclassified_meeting_hours": 0.0,
@@ -644,7 +644,6 @@ def _empty_day_payload(target_date: date) -> dict[str, Any]:
                 "label": fmt_clock_hour(h),
                 "worked_min": 0.0,
                 "meeting_min": 0.0,
-                "overtime_min": 0.0,
                 "break_min": 0.0,
                 "total_min": 0.0,
             }
@@ -1017,30 +1016,9 @@ def generate_dashboard_html(
     html = html.replace("__TT_SERVER_TOKEN__", json.dumps(server_token or ""))
     html = html.replace("__TT_DATE_DISPLAY__", _txt("date_display", _txt("date_str", "")))
     html = html.replace("__TT_WORKED__", _txt("worked_formatted", "0h 00m"))
-    html = html.replace("__TT_OVERTIME__", _txt("overtime_formatted", "0h 00m"))
     html = html.replace("__TT_MEETING__", _txt("meeting_formatted", "0h 00m"))
     html = html.replace("__TT_DATA_JSON__", data_json)
     return html
-
-
-def _fetch_my_overtime_requests(api_client: Any, target_date: date) -> list[dict[str, Any]]:
-    """The employee's own overtime requests around the shown day, best effort.
-
-    The dashboard needs them for one reason: a day whose time the Server counts
-    as 0 (an unapproved overtime session) has to be able to say *why*, and the
-    request behind it is the only thing that knows. A week back covers a request
-    still waiting from an earlier day; anything older is not this day's problem.
-
-    Never raises: the Official tab is the day's figures first, and a failed
-    extra read must not take the whole tab down with it.
-    """
-    try:
-        return api_client.list_my_overtime_requests(
-            target_date - timedelta(days=7), target_date
-        )
-    except Exception as exc:  # noqa: BLE001 - display data, never fatal
-        logger.debug("Overtime requests unavailable for the dashboard: %s", exc)
-        return []
 
 
 def _fetch_official_sources(
@@ -1086,6 +1064,20 @@ def _fetch_official_sources(
         return dashboard, timeline, trend_future.result()
 
 
+def _is_client_disconnect(exc: BaseException) -> bool:
+    """True when the browser closed the loopback connection mid-response.
+
+    A closed tab, a page reload or a fetch the page gave up on aborts the
+    socket while the Server is still writing (WinError 10053/10054). That is
+    normal client behaviour, not a dashboard failure, so it must be logged at
+    DEBUG instead of an ERROR with a traceback (it used to flood the error log
+    every time the page was closed while the Server was still fetching data).
+    """
+    if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+        return True
+    return isinstance(exc, OSError) and getattr(exc, "winerror", None) in (10053, 10054, 10058)
+
+
 class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: Any) -> None:
         # SEC-07: never write the bearer token to the dashboard access log.
@@ -1094,6 +1086,16 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
             for a in args
         )
         logger.debug("DashboardServer: %s - " + format, self.client_address[0], *safe)
+
+    def do_GET(self) -> None:
+        try:
+            self._handle_get()
+        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError) as exc:
+            logger.debug(
+                "Dashboard client disconnected before the response was complete (%s): %s",
+                self.path.split("?")[0],
+                exc,
+            )
 
     def _send_official(self, official: dict[str, Any]) -> None:
         """Write one ``/api/official`` payload (fresh or briefly cached)."""
@@ -1105,7 +1107,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def do_GET(self) -> None:
+    def _handle_get(self) -> None:
         client_ip = self.client_address[0]
         if client_ip not in ("127.0.0.1", "localhost", "::1"):
             self.send_error(403, "Forbidden - Local Access Only")
@@ -1178,8 +1180,14 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(html_bytes)
             except Exception as exc:
+                if _is_client_disconnect(exc):
+                    logger.debug("Dashboard client left before the page was sent: %s", exc)
+                    return
                 logger.error("Error generating live dashboard HTML: %s", exc, exc_info=True)
-                self.send_error(500, f"Error: {exc}")
+                try:
+                    self.send_error(500, f"Error: {exc}")
+                except OSError:
+                    logger.debug("Dashboard client was already gone when the 500 was sent.")
             return
 
         if parsed.path == "/api/official":
@@ -1246,7 +1254,6 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     "app_blocks": _app_blocks,
                     "timeline_window": _win,
                     "trend": trend,
-                    "overtime_requests": _fetch_my_overtime_requests(api_client, target_d),
                 }
                 _overlay_open_meeting_on_official(
                     official,
@@ -1255,6 +1262,9 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 )
                 self._send_official(official)
             except Exception as exc:
+                if _is_client_disconnect(exc):
+                    logger.debug("Dashboard client left before /api/official was sent: %s", exc)
+                    return
                 from time_tracker.system.tts_api import TrackerApiError, TrackerReauthenticationRequired
 
                 if isinstance(exc, TrackerReauthenticationRequired):
@@ -1327,13 +1337,19 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(body)
             except Exception as exc:
+                if _is_client_disconnect(exc):
+                    logger.debug("Dashboard client left before /api/data was sent: %s", exc)
+                    return
                 logger.error("Error retrieving live dashboard data: %s", exc, exc_info=True)
                 body = json.dumps({"success": False, "error": "official_dashboard_error", "message": str(exc)}).encode("utf-8")
-                self.send_response(500)
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
+                try:
+                    self.send_response(500)
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                except OSError:
+                    logger.debug("Dashboard client was already gone when the 500 was sent.")
             return
 
         if parsed.path == "/api/ping":

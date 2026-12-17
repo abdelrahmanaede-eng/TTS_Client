@@ -79,7 +79,6 @@ class TestCalculationScenarios(unittest.TestCase):
         events = [day_start + start_offset + i * 60 for i in range(481)]
         m = self._metrics(d, events, [])
         self.assertEqual(m.worked_hours, 8.05)
-        self.assertEqual(m.overtime_hours, 0.0)
 
     def test_partial_5h_workday(self):
         """5 hours of work → 5.05 worked; targets are Server-owned."""
@@ -100,22 +99,6 @@ class TestCalculationScenarios(unittest.TestCase):
         self.assertEqual(m.worked_seconds, 62 * 60)
         self.assertTrue(m.has_activity)
 
-    def test_holiday_with_accepted_overtime(self):
-        """An explicit local overtime record remains distinguishable from activity."""
-        d = date(2026, 11, 9)
-        day_start, _ = get_day_boundaries(d)
-        # 2 hours of activity
-        events = [day_start + 10 * 3600 + i * 60 for i in range(121)]
-        ot_session = {
-            "start_ts": day_start + 10 * 3600,
-            "end_ts": day_start + 12 * 3600,
-            "session_type": "overtime",
-            "source": "auto",
-        }
-        m = self._metrics(d, events, [ot_session])
-        self.assertEqual(m.worked_hours, 0.05)
-        self.assertEqual(m.overtime_hours, 2.0)
-
     def test_meeting_outside_hours_no_overtime_is_unclassified(self):
         """A meeting outside an old local schedule is still observed activity."""
         d = date(2026, 11, 9)  # Monday
@@ -129,7 +112,6 @@ class TestCalculationScenarios(unittest.TestCase):
         }
         m = self._metrics(d, [], [meeting])
         self.assertEqual(m.worked_hours, 1.0)
-        self.assertEqual(m.overtime_hours, 0.0)
         self.assertEqual(m.meeting_hours, 1.0)
         self.assertEqual(m.unclassified_meeting_hours, 0.0)
 
@@ -169,22 +151,6 @@ class TestCalculationScenarios(unittest.TestCase):
         self.assertEqual(b1 - a1, 30 * 60)   # 30 min on Monday
         self.assertEqual(b2 - a2, 90 * 60)   # 90 min on Tuesday
 
-    def test_overtime_on_work_day_outside_window(self):
-        """Activity outside work hours on a work day counts as Overtime when session accepted."""
-        d = date(2026, 11, 9)  # Monday
-        day_start, _ = get_day_boundaries(d)
-        # 1 hour of events from 18:00 to 19:00 (after 17:30 end)
-        events = [day_start + 18 * 3600 + i * 60 for i in range(61)]
-        ot_session = {
-            "start_ts": day_start + 18 * 3600,
-            "end_ts": day_start + 19 * 3600,
-            "session_type": "overtime",
-            "source": "auto",
-        }
-        m = self._metrics(d, events, [ot_session])
-        self.assertEqual(m.worked_hours, 0.05)
-        self.assertEqual(m.overtime_hours, 1.0)
-
     def test_no_double_counting_overlapping_active_and_meeting(self):
         """Active + overlapping meeting = union (no double count)."""
         d = date(2026, 11, 10)  # Tuesday
@@ -209,7 +175,6 @@ class TestCalculationScenarios(unittest.TestCase):
         events = [day_start + 10 * 3600 + i * 60 for i in range(60)]
         m = self._metrics(d, events, [])
         self.assertEqual(m.worked_seconds, 62 * 60)
-        self.assertEqual(m.overtime_hours, 0.0)
         self.assertTrue(m.has_activity)
 
 
@@ -394,7 +359,7 @@ class TestDatabaseScenarios(unittest.TestCase):
 
     def test_manual_source_accepted(self):
         """source='manual' is accepted by the current schema."""
-        sid = self.db.add_past_session("overtime", 100, 200, source="manual")
+        sid = self.db.add_past_session("meeting", 100, 200, source="manual")
         sessions = self.db.get_sessions_between(0, 300)
         s = next(s for s in sessions if s["id"] == sid)
         self.assertEqual(s["source"], "manual")
@@ -426,7 +391,7 @@ class TestDatabaseScenarios(unittest.TestCase):
     def test_close_all_open_sessions_on_quit(self):
         """close_all_open_sessions closes every open session at quit time."""
         self.db.start_session("meeting", "tray", 100)
-        self.db.start_session("overtime", "auto", 200)
+        self.db.start_session("break", "tray", 200)
         count = self.db.close_all_open_sessions(end_ts=9999)
         self.assertEqual(count, 2)
         self.assertEqual(len(self.db.get_all_open_sessions()), 0)

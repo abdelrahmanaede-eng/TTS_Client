@@ -56,7 +56,6 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
         "Total Worked Hours",
         "Total Meeting Hours",
         "Total Break Hours",
-        "Total Overtime Hours",
     ]
     ws_summary.append(sum_headers)
     for col_idx in range(1, len(sum_headers) + 1):
@@ -77,7 +76,6 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
         "Worked Hours",
         "Meeting Hours",
         "Break Hours",
-        "Overtime Hours",
     ]
     ws_daily.append(daily_headers)
     for col_idx in range(1, len(daily_headers) + 1):
@@ -90,7 +88,6 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
     team_worked = 0.0
     team_meeting = 0.0
     team_break = 0.0
-    team_overtime = 0.0
 
     app_durations: dict[str, float] = {}
 
@@ -103,7 +100,6 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
                 emp_worked = 0.0
                 emp_meeting = 0.0
                 emp_break = 0.0
-                emp_ot = 0.0
 
                 for row in ws_in.iter_rows(min_row=2, values_only=True):
                     if not row or not row[0]:
@@ -111,7 +107,7 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
                     if str(row[0]).strip().lower() == "total":
                         continue
 
-                    # row: Date, Day, First, Last, Worked, Meeting, Break, Overtime
+                    # row: Date, Day, First, Last, Worked, Meeting, Break
                     r_date = str(row[0])
                     r_day = str(row[1]) if len(row) > 1 else ""
 
@@ -122,7 +118,6 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
                         r_worked = float(row[4] or 0.0) if len(row) > 4 else 0.0
                         r_meet = float(row[5] or 0.0) if len(row) > 5 else 0.0
                         r_break = float(row[6] or 0.0) if len(row) > 6 else 0.0
-                        r_ot = float(row[7] or 0.0) if len(row) > 7 else 0.0
                     except (TypeError, ValueError):
                         print(f"  Skipping malformed row in {fpath.name}: {row!r}")
                         continue
@@ -130,10 +125,9 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
                     emp_worked += r_worked
                     emp_meeting += r_meet
                     emp_break += r_break
-                    emp_ot += r_ot
 
                     ws_daily.append([
-                        emp_name, r_date, r_day, r_worked, r_meet, r_break, r_ot
+                        emp_name, r_date, r_day, r_worked, r_meet, r_break
                     ])
                     cur_r = ws_daily.max_row
                     for c_idx in range(1, len(daily_headers) + 1):
@@ -151,7 +145,6 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
                     round(emp_worked, 2),
                     round(emp_meeting, 2),
                     round(emp_break, 2),
-                    round(emp_ot, 2),
                 ])
                 cur_r = ws_summary.max_row
                 for c_idx in range(1, len(sum_headers) + 1):
@@ -167,7 +160,6 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
                 team_worked += emp_worked
                 team_meeting += emp_meeting
                 team_break += emp_break
-                team_overtime += emp_ot
 
             if "App Usage" in wb_in.sheetnames:
                 ws_app_in = wb_in["App Usage"]
@@ -194,7 +186,6 @@ def aggregate_employee_reports(folder_path: Path, output_file: Path | None = Non
         round(team_worked, 2),
         round(team_meeting, 2),
         round(team_break, 2),
-        round(team_overtime, 2),
     ])
     tot_row_idx = ws_summary.max_row
     for c_idx in range(1, len(sum_headers) + 1):

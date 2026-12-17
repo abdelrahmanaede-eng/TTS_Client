@@ -107,11 +107,6 @@ def test_shift_eligibility_alone_cannot_authorize_capture() -> None:
     assert policy.capture_allowed is False
 
 
-def test_overtime_eligibility_alone_cannot_authorize_capture() -> None:
-    policy = _policy(Eligibility(True, "overtime", overtime_active=True))
-    assert policy.capture_allowed is False
-
-
 def test_attendance_eligibility_alone_cannot_authorize_capture() -> None:
     # GET api/Attendance/state answers CLOCKED_IN for on-site and mission
     # sessions too, so attendance alone must never open the recording gate.

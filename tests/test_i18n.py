@@ -26,7 +26,7 @@ class TestI18n(unittest.TestCase):
         """Translate basic strings without placeholders."""
         self.assertEqual(t("action_quit", "en"), "Quit")
         self.assertEqual(t("action_quit", "ar"), "خروج")
-        self.assertEqual(t("ot_yes", "ar"), "نعم، سجّل كوقت إضافي")
+        self.assertEqual(t("banner_btn_hide", "ar"), "إخفاء")
         self.assertEqual(t("btn_save_settings", "en"), "Save Settings")
         self.assertEqual(t("btn_save_settings", "ar"), "حفظ الإعدادات")
 

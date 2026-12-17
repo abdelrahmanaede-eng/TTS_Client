@@ -10,6 +10,7 @@ import sys
 import tempfile
 import threading
 import time
+import traceback
 import uuid
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
@@ -42,22 +43,14 @@ from time_tracker.core.missing_clockin_state import (
     MCState,
     MissingClockinStateMachine,
 )
-from time_tracker.core.overtime_policy import (
-    OVERTIME_WINDOW_MINUTES,
-    evaluate_overtime_request,
-    in_hours_projects,
-    outside_window_projects,
-    plan_for_project,
-    utc_now,
-    working_window,
-)
 from time_tracker.core.remote_capture import RemoteSegmentCollector, epoch_from_utc
 from time_tracker.core.remote_eligibility import (
     OFFLINE_CAPTURE_CUTOFF_SECONDS,
     evaluate_capture_policy,
-    is_scheduled_day_off,
+    plan_for_project,
     plan_remote_verdict,
     resolve_shift_window,
+    utc_now,
 )
 from time_tracker.core.meeting_detect import MeetingSignal
 from time_tracker.core.remote_upload import RemoteUploader
@@ -72,7 +65,6 @@ from time_tracker.ui.dialogs import (
     show_pause_dialog_async,
     show_remote_meeting_end_dialog_async,
     show_remote_meeting_start_dialog_async,
-    show_remote_overtime_dialog_async,
     show_settings_dialog_async,
     show_status_summary_dialog_async,
     show_tracker_login_dialog_async,
@@ -90,6 +82,7 @@ from time_tracker.system.logging_setup import (
     set_level,
 )
 from time_tracker.core.tracker import ActivityTracker
+from time_tracker.system.server_hook import notify_server_upload
 from time_tracker.ui.banner import SNOOZE_MINUTES, MissingClockinBanner
 from time_tracker.ui.theme import set_active_theme
 from time_tracker.system.updater import (
@@ -118,8 +111,6 @@ from time_tracker.system.tts_api import (
     TrackerAttendanceState,
     TrackerDayTimeline,
     TrackerHelloData,
-    TrackerOvertimeDecision,
-    TrackerOvertimeRequest,
     TrackerProjectOption,
     TrackerReauthenticationRequired,
     TrackerServerSettings,
@@ -147,15 +138,6 @@ SHIFT_REASON_KEYS = {
     "unavailable": "shift_reason_unavailable",
 }
 
-#: ``db`` setting holding the overtime decisions already announced, so a restart
-#: does not repeat the ones Hello replays (the Server keeps them for a while).
-NOTIFIED_OVERTIME_DECISIONS_SETTING = "notified_overtime_decisions"
-NOTIFIED_OVERTIME_DECISIONS_LIMIT = 100
-#: One-shot flag for the access-token refresh that makes the Server link this
-#: device to the token (``tracker_device_id`` claim). The Server's no-contact
-#: auto clock-out only applies to tokens that carry the claim, and a token
-#: issued before that rule has none — while the client only refreshes on a 401,
-#: which may never arrive for a long-lived token.
 DEVICE_CLAIM_REFRESHED_SETTING = "device_claim_refreshed_v1"
 HELLO_REFRESH_SECONDS = 600
 SERVER_AUTHORITY_MAX_AGE_SECONDS = 150
@@ -175,6 +157,17 @@ QUIT_CLOCKOUT_MEETING_REASON = "Auto clock-out: TTS Desktop closed during a meet
 #: How long Quit may wait for that clock-out before exiting anyway. A quit is
 #: the employee's decision; it may never hang on the network.
 QUIT_CLOCKOUT_TIMEOUT_SECONDS = 6
+#: Hard ceiling for the whole quit teardown. The network calls above are each
+#: bounded by QUIT_CLOCKOUT_TIMEOUT_SECONDS (6 s) and a healthy teardown ends
+#: in well under a second, so this only fires when the tray loop itself refuses
+#: to stop (the 2026-12-17 hang: ``icon.stop()`` did not end ``icon.run()``).
+#: When it fires, every thread stack is written to the log and the process is
+#: terminated for real, so Quit can never leave a zombie process behind.
+QUIT_TEARDOWN_WATCHDOG_SECONDS = 20
+#: A second Quit click after this long means the first teardown is stuck, so
+#: the process is forced to exit at once instead of silently ignoring the click
+#: (every Quit click used to be a no-op once ``_quit_in_progress`` was set).
+QUIT_RETRY_FORCE_EXIT_AFTER_SECONDS = 8
 #: How often the tray re-reads the Server's worked total for today. The number
 #: only has to cover the gap the local database cannot see (a reinstall, a
 #: repaired profile, a day captured on another machine), so it is deliberately
@@ -479,7 +472,9 @@ class TrayApp:
             db, grace_seconds=int(getattr(config, "grace_period_seconds", 180) or 180)
         )
         self._remote_uploader = (
-            RemoteUploader(db, api_client) if api_client is not None else None
+            RemoteUploader(db, api_client, on_uploaded=self._on_remote_uploaded)
+            if api_client is not None
+            else None
         )
         self.tracker.set_launch_mode(self.launch_mode)
         self.tracker.set_server_eligible(False)
@@ -505,12 +500,6 @@ class TrayApp:
         self._employee_name_user_id: str | None = None
         self._clockout_notifications_seen: set[str] = set()
         self._notified_remote_active_ids: set[str] = set()
-        #: Remote sessions announced as *remote overtime* (a session opened on
-        #: a day the Server says has no shift). The Server books such time as
-        #: overtime, never as an ordinary clock-in, so the toast and the banner
-        #: must not speak the normal "working Remote / clock in again" wording.
-        self._notified_remote_overtime_ids: set[str] = set()
-        self._remote_overtime_banner_attendance_id: str | None = None
         #: Remote sessions already reported as "the project's desktop tracker is
         #: off", so the employee hears it once per session instead of every poll.
         self._notified_tracker_off_ids: set[str] = set()
@@ -560,10 +549,6 @@ class TrayApp:
         #: One-shot notice that recording stopped because the Server has been
         #: unreachable for `OFFLINE_CAPTURE_CUTOFF_SECONDS`.
         self._offline_capture_notified: bool = False
-        self._notified_overtime_ids: set[str] = set()
-        self._notified_overtime_decisions: set[tuple[str, str]] = (
-            self._load_notified_overtime_decisions()
-        )
         self._remote_sync_failed: bool = False
         self._official_day_timelines: dict[str, TrackerDayTimeline] = {}
         #: Last ``(isFinal, resultVersion)`` seen per work date in ``Hello.days``,
@@ -577,20 +562,20 @@ class TrayApp:
         self._reauth_lock = threading.Lock()
         self._reauth_in_progress = False
         self._quit_in_progress = False
+        #: When the current quit started (monotonic), so a second click can tell
+        #: a slow-but-healthy teardown from a stuck one.
+        self._quit_started_monotonic: float | None = None
+        #: Watchdog that guarantees the process exits even if the tray loop never
+        #: returns from ``icon.run()`` after ``icon.stop()``.
+        self._quit_watchdog: threading.Timer | None = None
         #: Set once the tracker loop was stopped for a quit and its open
         #: sessions were closed locally; ``_finish_quit`` must not stop it twice.
         self._tracker_stopped = False
         #: Quit reads the running meeting once from the Server, even when both
-        #: quit paths (plain and quit-during-overtime) run. The ids it closed
+        #: quit paths run. The ids it closed
         #: are kept so a stale hub snapshot cannot close the same row twice.
         self._quit_meeting_checked = False
         self._quit_closed_attendance_ids: set[str] = set()
-        # One overtime flow at a time. A double click on the menu used to open
-        # two pickers, and a double click on the dialog's Start button filed two
-        # requests: neither endpoint carries an idempotency key (FR-09).
-        self._overtime_flow_lock = threading.Lock()
-        self._overtime_dialog_opening = False
-        self._overtime_submit_in_progress = False
         self.signalr_client = (
             TrackerSignalRClient(
                 api_client,
@@ -600,7 +585,6 @@ class TrayApp:
                 on_relogin_required=self._on_signalr_relogin_required,
                 on_status_changed=self._on_signalr_status_changed,
                 on_day_final=self._on_signalr_day_final,
-                on_overtime_request_changed=self._on_signalr_overtime_request_changed,
                 on_session_closed=self._on_signalr_session_closed,
             )
             if api_client is not None
@@ -959,21 +943,6 @@ class TrayApp:
             MenuItem(label_current, None, enabled=False),
         )
 
-        # Overtime is hidden/disabled in Remote mode (not used for remote work).
-        if self._active_overtime() is not None:
-            overtime_item = MenuItem(
-                mt("action_stop_overtime", lang, project=self._overtime_project_name()),
-                lambda icon, item: self._stop_remote_overtime(),
-                visible=lambda item: not self.tracker.remote_work_session_active,
-            )
-        else:
-            overtime_item = MenuItem(
-                mt("action_start_overtime", lang),
-                lambda icon, item: self._start_remote_overtime(),
-                enabled=lambda item: self.api_client is not None and self.auth_session is not None,
-                visible=lambda item: not self.tracker.remote_work_session_active,
-            )
-
         # A running shift without a Clock-in is the only state where the prompt
         # applies. The entry is the way back after "hide" (✕) or after
         # "I don't want to record work", so the employee is never left without
@@ -1015,7 +984,6 @@ class TrayApp:
                 lambda icon, item: self._toggle_pause(),
                 enabled=lambda item: pause_enabled,
             ),
-            overtime_item,
             # 3. Reports & Utilities
             MenuItem(mt("action_dashboard", lang), lambda icon, item: self._open_dashboard()),
             MenuItem(mt("action_open_logs", lang), lambda icon, item: self._open_log_folder()),
@@ -1126,7 +1094,6 @@ class TrayApp:
         self._sync_remote_work_snapshot(snapshot.session, "hello")
         self._report_closed_session_from_hello(snapshot.session, had_active_session)
         self._report_last_closed_session_from_hello(snapshot, had_active_session)
-        self._announce_overtime_decisions(snapshot.recent_overtime_decisions)
         self._apply_hello_days(snapshot.days)
         self._on_server_state_change()
         # The hub just (re)opened: push whatever accumulated while it was down
@@ -1253,19 +1220,6 @@ class TrayApp:
             getattr(closed, "close_reason", None) or "unknown",
         )
         self._on_notification(message, title)
-
-    def _announce_overtime_decisions(
-        self,
-        decisions: tuple[TrackerOvertimeDecision, ...],
-    ) -> None:
-        """Announce decisions made while the Desktop was closed (Hello replay).
-
-        ``_on_signalr_overtime_request_changed`` already dedupes (and now
-        persists) the keys, so a decision is announced exactly once across
-        restarts and hub reconnects.
-        """
-        for decision in decisions or ():
-            self._on_signalr_overtime_request_changed(decision)
 
     def _apply_hello_days(self, days: Any) -> None:
         """Refresh the official timeline of a finished day that changed.
@@ -1541,34 +1495,16 @@ class TrayApp:
                 tracker_allowed=True,
             )
             att_id = str(session.attendance_id)
-            day_off = self._scheduled_day_off()
             with self._server_state_lock:
                 already_notified = att_id in self._notified_remote_active_ids
                 if not already_notified:
                     self._notified_remote_active_ids.add(att_id)
-                    if day_off:
-                        self._notified_remote_overtime_ids.add(att_id)
             if not already_notified:
                 project_label = self._hub_session_project_name(session)
-                if day_off:
-                    # No shift today: the Server books this session as
-                    # remote overtime. Saying "working Remote" and later
-                    # asking for a clock-in would both be wrong (D3/FR-12).
-                    message, title = self._remote_overtime_notification(project_label)
-                    self._on_notification(message, title)
-                    dispatch_to_ui(
-                        lambda: self._show_remote_overtime_banner(
-                            self.config.language,
-                            project_label,
-                            att_id,
-                            getattr(session, "check_in_utc", None),
-                        )
-                    )
-                else:
-                    self._on_notification(
-                        t("notif_remote_active", self.config.language, project=project_label),
-                        t("notif_remote_active_title", self.config.language),
-                    )
+                self._on_notification(
+                    t("notif_remote_active", self.config.language, project=project_label),
+                    t("notif_remote_active_title", self.config.language),
+                )
             self._evaluate_capture_eligibility()
             return
 
@@ -1611,61 +1547,6 @@ class TrayApp:
             name="TrackerFinalizedDayRefresh",
             daemon=True,
         ).start()
-
-    def _on_signalr_overtime_request_changed(self, decision: TrackerOvertimeDecision) -> None:
-        """FR-17.7: announce the Server's approval or rejection, once per decision.
-
-        The Server owns the decision; the Desktop only reports it. ``Pending``
-        and any other status stay silent, so re-sending the same request does
-        not turn into a notification.
-        """
-        status = (decision.status or "").strip().casefold()
-        if status == "approved":
-            key = (decision.request_id, "approved")
-            message_key, title_key = "notif_overtime_approved", "notif_overtime_approved_title"
-        elif status == "rejected":
-            key = (decision.request_id, "rejected")
-            message_key, title_key = "notif_overtime_rejected", "notif_overtime_rejected_title"
-        else:
-            return
-        with self._server_state_lock:
-            if key in self._notified_overtime_decisions:
-                return
-            self._notified_overtime_decisions.add(key)
-        self._persist_notified_overtime_decisions()
-        language = self.config.language
-        self._on_notification(
-            t(message_key, language, request_id=decision.request_id),
-            t(title_key, language),
-        )
-
-    def _load_notified_overtime_decisions(self) -> set[tuple[str, str]]:
-        """Read the decisions already announced on this machine.
-
-        Without it, ``Hello.recentOvertimeDecisions`` would re-announce an old
-        approval or rejection on every start, because the in-memory set dies
-        with the process.
-        """
-        try:
-            raw = self.db.get_setting(NOTIFIED_OVERTIME_DECISIONS_SETTING)
-            payload = json.loads(raw) if raw else []
-        except Exception:
-            logger.debug("Could not read the announced overtime decisions.", exc_info=True)
-            return set()
-        decisions: set[tuple[str, str]] = set()
-        if isinstance(payload, list):
-            for item in payload:
-                if isinstance(item, list) and len(item) == 2:
-                    decisions.add((str(item[0]), str(item[1])))
-        return decisions
-
-    def _persist_notified_overtime_decisions(self) -> None:
-        with self._server_state_lock:
-            keys = list(self._notified_overtime_decisions)[-NOTIFIED_OVERTIME_DECISIONS_LIMIT:]
-        try:
-            self.db.set_setting(NOTIFIED_OVERTIME_DECISIONS_SETTING, json.dumps(keys))
-        except Exception:
-            logger.debug("Could not persist the announced overtime decisions.", exc_info=True)
 
     def _refresh_finalized_day(self, payload: dict[str, Any]) -> bool:
         api_client = self.api_client
@@ -1907,8 +1788,6 @@ class TrayApp:
         lang: str,
         project_name: str | None,
         attendance_id: str | None,
-        *,
-        overtime: bool = False,
     ) -> None:
         """Switch the banner to success mode (or create it). UI thread only."""
         with self._mc_banner_lock:
@@ -1932,7 +1811,6 @@ class TrayApp:
                         started_at,
                         lang,
                         day_total_provider=day_total_provider,
-                        overtime=overtime,
                     )
                     return
                 root = get_ui_root()
@@ -1949,66 +1827,10 @@ class TrayApp:
                     started_at,
                     lang,
                     day_total_provider=day_total_provider,
-                    overtime=overtime,
                 )
                 self._mc_banner = banner
             except Exception as exc:
                 logger.exception("Could not show Remote Active Banner: %s", exc)
-
-    def _show_remote_overtime_banner(
-        self,
-        lang: str,
-        project_name: str | None,
-        attendance_id: str,
-        started_at_utc: str | None = None,
-    ) -> None:
-        """Show the live overtime banner on a day with no scheduled shift.
-
-        The missing-clock-in state machine stays IDLE/SHIFT_ENDED on such a day
-        (no window to be "inside" of), so its REMOTE_ACTIVE path never paints a
-        banner. Without this call the employee would see a toast that vanishes
-        and no persistent proof that the time is being counted as overtime.
-        """
-        self._remote_overtime_banner_attendance_id = attendance_id
-        self._show_remote_active_banner(
-            lang, project_name, attendance_id, overtime=True
-        )
-        # Keep the banner's own start time from the session when the state
-        # machine did not record it (no REMOTE_ACTIVE transition on a day off).
-        if started_at_utc:
-            with self._mc_banner_lock:
-                info = self._mc_state_machine.remote_active_info
-                if info is None or info.attendance_id != attendance_id:
-                    self._mc_state_machine.set_remote_active(
-                        attendance_id, project_name, started_at_utc
-                    )
-
-    def _show_remote_overtime_closed_banner(
-        self, lang: str, project_name: str | None
-    ) -> None:
-        """Leave the overtime result on screen until the employee returns.
-
-        A toast is gone before they come back from a ten-minute absence; a
-        persistent, read-only banner is how the "on return" surface is met
-        without asking for an ordinary clock-in that does not apply.
-        """
-        with self._mc_banner_lock:
-            try:
-                root = get_ui_root()
-                if root is None:
-                    return
-                banner = self._mc_banner
-                if banner is None:
-                    banner = MissingClockinBanner(
-                        root,
-                        lang=lang,
-                        project_name=project_name,
-                        on_hide=self._handle_mc_hide,
-                    )
-                    self._mc_banner = banner
-                banner.switch_to_remote_overtime_closed(project_name, lang)
-            except Exception as exc:
-                logger.exception("Could not show Remote Overtime result banner: %s", exc)
 
     def _close_mc_banner(self) -> None:
         """Close the banner. Runs on the UI thread."""
@@ -2286,40 +2108,6 @@ class TrayApp:
         cached = _clean_project_name((row or {}).get("name"))
         return cached or None
 
-    def _scheduled_day_off(self) -> bool:
-        """True when the Server has confirmed today has no scheduled shift.
-
-        A remote session on such a day is booked as remote overtime, not as an
-        ordinary clock-in (D3 / FR-12). Both the open-session and the clock-out
-        wording depend on this, so the answer is read from the same authoritative
-        values the eligibility poll uses — never from local weekday guesses.
-        """
-        with self._server_state_lock:
-            snapshot = getattr(self, "_server_snapshot", None)
-            plans = getattr(self, "_remote_plans", ()) or ()
-        if snapshot is None:
-            return False
-        return is_scheduled_day_off(snapshot.shift, plans, datetime.now(timezone.utc))
-
-    def _remote_overtime_notification(
-        self,
-        project_name: str | None,
-        *,
-        closed: bool = False,
-    ) -> tuple[str, str]:
-        """Wording for a no-shift remote session (open or just closed)."""
-        lang = self.config.language
-        project_label = str(project_name or "").strip() or t("menu_project_none", lang)
-        if closed:
-            return (
-                t("notif_remote_overtime_clockout", lang, project=project_label),
-                t("notif_remote_overtime_clockout_title", lang),
-            )
-        return (
-            t("notif_remote_overtime_active", lang, project=project_label),
-            t("notif_remote_overtime_active_title", lang),
-        )
-
     def _refresh_capture_authority(self) -> bool:
         api_client = self.api_client
         if api_client is None:
@@ -2341,7 +2129,7 @@ class TrayApp:
                 logger,
                 logging.WARNING,
                 "eligibility_refresh",
-                "Could not refresh attendance/overtime eligibility "
+                "Could not refresh attendance eligibility "
                 "(status=%s, code=%s): %s",
                 exc.status_code,
                 exc.code,
@@ -2356,7 +2144,7 @@ class TrayApp:
                     self._attendance_state_status = "error"
                     self._attendance_state_received_monotonic = None
         except Exception:
-            logger.exception("Unexpected failure refreshing attendance/overtime eligibility.")
+            logger.exception("Unexpected failure refreshing attendance eligibility.")
             with self._server_state_lock:
                 self._attendance_state = None
                 self._attendance_state_status = "error"
@@ -2646,12 +2434,6 @@ class TrayApp:
             attendance_active=(
                 attendance_state.attendance_active if attendance_is_authoritative and attendance_state else False
             ),
-            server_overtime_active=(
-                attendance_state.can_clock_in_with_overtime if attendance_is_authoritative and attendance_state else False
-            ),
-            server_overtime_request_id=(
-                attendance_state.overtime_request_id if attendance_is_authoritative and attendance_state else None
-            ),
             tracking_enabled=(
                 snapshot.settings.tracking_enabled
                 if settings_are_authoritative and snapshot and snapshot.settings
@@ -2683,12 +2465,11 @@ class TrayApp:
             or result.reason != getattr(self, "_last_eligibility_reason", None)
         ):
             logger.info(
-                "Server capture eligibility: eligible=%s reason=%s (shift=%s attendance=%s overtime=%s)",
+                "Server capture eligibility: eligible=%s reason=%s (shift=%s attendance=%s)",
                 result.eligible,
                 result.reason,
                 result.shift_active,
                 result.attendance_active,
-                result.overtime_active,
             )
             self._last_eligibility_logged = result.eligible
             self._last_eligibility_reason = result.reason
@@ -2705,7 +2486,6 @@ class TrayApp:
             capture_allowed=policy.capture_allowed,
             remote_session_active=remote_session_active,
             attendance_active=bool(getattr(attendance_state, "attendance_active", False)),
-            overtime_active=bool(result.overtime_active),
         )
         self._notify_offline_capture_stop(
             remote_session_active=remote_session_active,
@@ -2738,7 +2518,7 @@ class TrayApp:
         result: Any,
         attendance_state: Any,
     ) -> None:
-        """Emit one-shot notifications for Outside Shift and Overtime status.
+        """Emit one-shot notifications for Outside Shift status.
 
         The Missing Clock-in toast is owned by MissingClockinStateMachine so it
         is emitted exactly once per shift alongside the banner.
@@ -2746,7 +2526,7 @@ class TrayApp:
         if hello_is_authoritative and attendance_is_authoritative:
             missing_clockin = bool(result.shift_active and not result.attendance_active)
             outside_shift = bool(
-                not result.shift_active and not result.attendance_active and not result.overtime_active
+                not result.shift_active and not result.attendance_active
             )
             with self._server_state_lock:
                 self._missing_clockin_notified = missing_clockin
@@ -2763,19 +2543,6 @@ class TrayApp:
                     t("notif_outside_shift_title", self.config.language),
                 )
 
-        if attendance_is_authoritative and attendance_state is not None:
-            if getattr(attendance_state, "can_clock_in_with_overtime", False):
-                ot_id = str(getattr(attendance_state, "overtime_request_id", None) or "active")
-                with self._server_state_lock:
-                    should_notify_ot = ot_id not in self._notified_overtime_ids
-                    if should_notify_ot:
-                        self._notified_overtime_ids.add(ot_id)
-                if should_notify_ot:
-                    self._on_notification(
-                        t("notif_overtime_active", self.config.language, request_id=ot_id),
-                        t("notif_overtime_active_title", self.config.language),
-                    )
-
     def _notify_shift_end(
         self,
         *,
@@ -2783,7 +2550,6 @@ class TrayApp:
         capture_allowed: bool,
         remote_session_active: bool,
         attendance_active: bool,
-        overtime_active: bool = False,
     ) -> None:
         """Say once that the work day is over — and whether recording stopped.
 
@@ -2799,10 +2565,9 @@ class TrayApp:
         * inside a known shift window that has actually just ended — a Desktop
           started at 21:00 must not announce a 17:00 shift end as news;
         * while something is still open (capture, a hub session, an attendance),
-          so an employee who clocked out at noon hears nothing at 17:00;
-        * never during approved overtime, where the work day has not ended.
+          so an employee who clocked out at noon hears nothing at 17:00.
         """
-        if shift_end is None or overtime_active:
+        if shift_end is None:
             return
         now_utc = datetime.now(timezone.utc)
         if now_utc < shift_end:
@@ -2937,7 +2702,7 @@ class TrayApp:
             self._eligibility_watch_thread.start()
 
     def _eligibility_watch_worker(self) -> None:
-        """Refresh authoritative shift, attendance, and overtime state."""
+        """Refresh authoritative shift and attendance state."""
         last_hello = 0.0
         while not self._eligibility_watch_stop_event.is_set():
             self._refresh_capture_authority()
@@ -2977,36 +2742,6 @@ class TrayApp:
                 self._evaluate_away_clockout()
             except Exception:
                 logger.exception("Away clock-out watch failed; retrying on the next tick.")
-
-    def _any_open_attendance(self) -> bool:
-        """Is *any* attendance open on the Server — on site, mission or remote?
-
-        The overtime rules need exactly this: a new overtime request opens a
-        second attendance, so it must be refused while any session is open.
-        That is the opposite of the clock-out path, which may only ever name the
-        hub's own session (INT-001), so the two questions are answered by two
-        different helpers on purpose.
-        """
-        with self._server_state_lock:
-            state = self._attendance_state
-            status = self._attendance_state_status
-            received = self._attendance_state_received_monotonic
-            snapshot = self._server_snapshot
-        if (
-            state is not None
-            and status == "ready"
-            and received is not None
-            and time.monotonic() - received <= SERVER_AUTHORITY_MAX_AGE_SECONDS
-        ):
-            # A fresh answer is the authority in both directions. It used to be
-            # consulted only when it said "open": a fresh "clocked out" then fell
-            # through to the Hello snapshot, which goes stale on its own — a phone
-            # clock-out arrives without a SessionChanged — and Start Overtime was
-            # refused with "You are clocked in on "None"" (bug F8, E2E
-            # 2026-12-11).
-            return bool(getattr(state, "attendance_active", False))
-        session = snapshot.session if snapshot is not None else None
-        return bool(session is not None and getattr(session, "is_open", False))
 
     def _active_attendance(self) -> tuple[str | None, float | None]:
         """The attendance this Desktop may close on its own, and its start time.
@@ -3106,19 +2841,9 @@ class TrayApp:
         ).start()
 
     def _auto_clockout_worker(self, attendance_id: str, away_seconds: int) -> None:
-        """Flush -> clock out -> upload -> refresh. Same order as overtime."""
+        """Flush -> clock out -> upload -> refresh."""
         lang = self.config.language
         api_client = self.api_client
-        # Read the day-off answer while the open session and the plans are
-        # still authoritative. After the clock-out the session is gone from
-        # the hub, so this is the last reliable moment to know that the time
-        # just worked is booked by the Server as remote overtime.
-        overtime_close = self._scheduled_day_off()
-        with self._server_state_lock:
-            _ot_snapshot = self._server_snapshot
-        overtime_project = self._hub_session_project_name(
-            getattr(_ot_snapshot, "session", None)
-        )
         prev_project_id, prev_project_name = self._active_session_project()
         try:
             if api_client is None:
@@ -3217,19 +2942,10 @@ class TrayApp:
             logger.info(
                 "AwayClockOut: attendance %s closed after %ss away.", attendance_id, away_seconds
             )
-            if overtime_close:
-                message, title = self._remote_overtime_notification(
-                    overtime_project, closed=True
-                )
-                self._on_notification(message, title)
-                dispatch_to_ui(
-                    lambda: self._show_remote_overtime_closed_banner(lang, overtime_project)
-                )
-            else:
-                self._on_notification(
-                    t("notif_auto_clockout_away", lang, minutes=max(1, away_seconds // 60)),
-                    t("notif_auto_clockout_title", lang),
-                )
+            self._on_notification(
+                t("notif_auto_clockout_away", lang, minutes=max(1, away_seconds // 60)),
+                t("notif_auto_clockout_title", lang),
+            )
 
             try:
                 if self._remote_uploader is not None:
@@ -3298,7 +3014,7 @@ class TrayApp:
         lang = self.config.language
         api_client = self.api_client
         if api_client is None:
-            dispatch_to_ui(lambda: callback([], t("remote_ot_not_signed_in", lang)))
+            dispatch_to_ui(lambda: callback([], t("banner_not_signed_in", lang)))
             return
 
         def worker() -> None:
@@ -3321,7 +3037,7 @@ class TrayApp:
                         filtered.append((pid, str(option.name)))
                 dispatch_to_ui(lambda: callback(filtered, None))
             except TrackerApiError as exc:
-                msg = self._overtime_error_message(exc)
+                msg = self._server_error_message(exc)
                 dispatch_to_ui(lambda: callback([], msg))
             except Exception as exc:
                 logger.warning("Could not load auto-clockout clock-in options: %s", exc)
@@ -3343,7 +3059,7 @@ class TrayApp:
         lang = self.config.language
         api_client = self.api_client
         if api_client is None:
-            dispatch_to_ui(lambda: report_error(t("remote_ot_not_signed_in", lang)))
+            dispatch_to_ui(lambda: report_error(t("banner_clockin_failed", lang)))
             return
 
         def worker() -> None:
@@ -3356,7 +3072,7 @@ class TrayApp:
                         result.message or t("banner_clockin_failed", lang),
                     )
             except TrackerApiError as exc:
-                msg = self._overtime_error_message(exc)
+                msg = self._server_error_message(exc)
                 dispatch_to_ui(lambda: report_error(msg))
                 return
             except Exception as exc:
@@ -3549,6 +3265,26 @@ class TrayApp:
         while not self._remote_sync_stop_event.wait(REMOTE_SYNC_INTERVAL_SECONDS):
             self._remote_sync_once()
 
+    def _on_remote_uploaded(self, counts: dict[str, int]) -> None:
+        if not any(counts.values()):
+            return
+        try:
+            with self._server_state_lock:
+                display_name = self._employee_display_name
+            session = (
+                self.api_client.session
+                if self.api_client is not None
+                else self.auth_session
+            )
+            username = session.username if session else None
+            email = (session.email if session else None) or (
+                session.profile.email if session else ""
+            )
+            employee = display_name or username or email or ""
+            notify_server_upload(employee)
+        except Exception as exc:
+            logger.debug("Could not start the local Server capture: %s", exc)
+
     def _update_remote_sync_status(self, failed: bool) -> None:
         """Update sync failure state, notify once on failure, and refresh the tray menu on change."""
         with self._server_state_lock:
@@ -3724,12 +3460,11 @@ class TrayApp:
                 self._refresh_employee_name(api_client)
             # The same Hello news the hub path announces: with the hub down (or
             # before it reconnects) this HTTP Hello is the only place a closed
-            # session or an overtime decision arrives (INT-037).
+            # session arrives (INT-037).
             had_active_session = bool(getattr(self, "_had_active_remote_session", False))
             self._sync_remote_work_snapshot(snapshot.session, "hello" if load_hello else "poll")
             if load_hello:
                 self._report_last_closed_session_from_hello(snapshot, had_active_session)
-                self._announce_overtime_decisions(snapshot.recent_overtime_decisions)
                 self._apply_hello_days(snapshot.days)
                 # The token may have been renewed since the run started (a
                 # degraded start, INT-007), so the account is re-read before any
@@ -3911,52 +3646,6 @@ class TrayApp:
             except Exception as exc:
                 logger.warning("Notification error: %s", exc)
 
-    # ------------------------------------------------------------------
-    # Desktop Remote Overtime (FR-01.3 + automatic clock-out)
-    # ------------------------------------------------------------------
-    def _active_overtime(self) -> tuple[str, str] | None:
-        """Return ``(attendance_id, overtime_request_id)`` from fresh Server state.
-
-        Overtime is never inferred from local data: both an active attendance
-        and a Server-owned overtime request id are required.
-        """
-        with self._server_state_lock:
-            state = self._attendance_state
-            status = self._attendance_state_status
-            received = self._attendance_state_received_monotonic
-            snapshot = self._server_snapshot
-        is_fresh = (
-            state is not None
-            and status == "ready"
-            and received is not None
-            and time.monotonic() - received <= SERVER_AUTHORITY_MAX_AGE_SECONDS
-        )
-        if not is_fresh or state is None:
-            return None
-        if not state.attendance_active or not state.overtime_request_id:
-            return None
-        session = snapshot.session if snapshot is not None else None
-        attendance_id = state.attendance_id or (
-            str(session.attendance_id) if session is not None and session.is_open else None
-        )
-        if not attendance_id:
-            return None
-        return str(attendance_id), str(state.overtime_request_id)
-
-    def _overtime_project_name(self) -> str:
-        with self._server_state_lock:
-            snapshot = self._server_snapshot
-        session = snapshot.session if snapshot is not None else None
-        if session is not None and session.project_name:
-            return str(session.project_name)
-        try:
-            active_remote = self.db.get_active_remote_work_session()
-            if active_remote and active_remote.get("project_name"):
-                return str(active_remote["project_name"])
-        except Exception:
-            logger.debug("Could not read the active remote project label", exc_info=True)
-        return t("menu_project_none", self.config.language)
-
     def _active_session_project(self) -> tuple[str | None, str | None]:
         """Return ``(project_id, project_name)`` of the session in progress.
 
@@ -3986,521 +3675,20 @@ class TrayApp:
             )
         return (None, None)
 
-    def _overtime_error_message(self, exc: TrackerApiError) -> str:
+    def _server_error_message(self, exc: TrackerApiError) -> str:
         lang = self.config.language
         code = str(exc.code or "")
         translated = t(code, lang)
         if translated != code:
             return translated
         if code == "network_error" or exc.status_code is None:
-            return t("overtime.network_error", lang)
-        return t("overtime.generic", lang, code=code or "http_error", message=exc.message)
+            return t("banner_retry_network_error", lang)
+        return exc.message or t("banner_clockin_failed", lang)
 
     def _remote_plans_snapshot(self) -> tuple[Any, ...]:
         """The cached per-project attendance plans (empty until the Server answers)."""
         with self._server_state_lock:
             return tuple(getattr(self, "_remote_plans", ()) or ())
-
-    def _overtime_plans(self, api_client: Any) -> tuple[Any, ...]:
-        """Plans for the overtime rules, fetched once while the cache is empty.
-
-        The cache is refreshed with every Hello, so a failure here only means
-        "hours unknown" for this dialog — never a blocked overtime request.
-        """
-        plans = self._remote_plans_snapshot()
-        if plans:
-            return plans
-        try:
-            plans = tuple(api_client.get_my_attendance_plans())
-        except Exception as exc:
-            logger.info("Could not load the attendance plans for the overtime rules: %s", exc)
-            return ()
-        with self._server_state_lock:
-            self._remote_plans = plans
-        return plans
-
-    def _overtime_open_session_block(self) -> str | None:
-        """Why an open session blocks a new overtime request, or ``None``.
-
-        An overtime request opens a *new* attendance, so any session already
-        open — on site, mission, remote or another overtime — has to be closed
-        first (rule 1 of ``core/overtime_policy``). The Server would answer
-        ``overtime.conflicting_attendance``; saying it before the employee
-        picks a project and writes a reason is the whole point.
-        """
-        lang = self.config.language
-        verdict = evaluate_overtime_request(
-            now_utc=utc_now(),
-            attendance_active=self._any_open_attendance(),
-        )
-        if verdict.allowed:
-            return None
-        _project_id, project_name = self._active_session_project()
-        return t(
-            "overtime.clocked_in_blocked",
-            lang,
-            project=project_name or t("menu_project_none", lang),
-        )
-
-    def _overtime_working_hours_block(self, option: Any, plans: Any) -> str | None:
-        """Why ``option`` is inside its own working hours now, or ``None``.
-
-        Overtime is the work done outside a project's schedule: at 15:00 on a
-        13:00-17:00 project the employee is meant to clock in and work, not to
-        file overtime for an hour the project already pays for.
-        """
-        plan = plan_for_project(plans, getattr(option, "project_id", None))
-        window = working_window(plan, utc_now(), self.config.language)
-        if window is None:
-            return None
-        name = str(getattr(option, "name", "") or "").strip() or str(option.project_id)
-        return t(
-            "overtime.working_hours_blocked",
-            self.config.language,
-            projects=f"{name} ({window.label})",
-        )
-
-    def _start_remote_overtime(self) -> None:
-        """Fetch allowed projects off the UI thread, then open the dialog."""
-        if self.tracker.remote_work_session_active:
-            return
-        lang = self.config.language
-        if self.api_client is None or self.auth_session is None:
-            show_info_dialog_async(
-                t("remote_ot_error_title", lang),
-                t("remote_ot_not_signed_in", lang),
-                lang=lang,
-                is_success=False,
-            )
-            return
-        if self._active_overtime() is not None:
-            show_info_dialog_async(
-                t("remote_ot_error_title", lang),
-                t("remote_ot_project_change_blocked", lang),
-                lang=lang,
-                is_success=False,
-            )
-            return
-        # Rule 1 — "a session that is already open has to be closed first" — is
-        # checked in the worker below, *after* it refreshes the attendance state.
-        # It used to be checked here, on the menu click, against a state that
-        # could be up to SERVER_AUTHORITY_MAX_AGE_SECONDS old: right after a
-        # clock-out Start Overtime was refused with "You are clocked in on
-        # "None"" until that cache aged out (bug F8, E2E 2026-12-11). A refresh
-        # costs one request, so it cannot run on the tray thread.
-        # A second click while the picker is being prepared would open a second
-        # picker (and could file a second request). One flow at a time.
-        with self._overtime_flow_lock:
-            if self._overtime_dialog_opening or self._overtime_submit_in_progress:
-                logger.debug("Ignoring a second overtime start while one is in flight.")
-                return
-            self._overtime_dialog_opening = True
-        threading.Thread(
-            target=self._prepare_remote_overtime_dialog,
-            name="RemoteOvertimeOptions",
-            daemon=True,
-        ).start()
-
-    def _finish_overtime_dialog_opening(self) -> None:
-        with self._overtime_flow_lock:
-            self._overtime_dialog_opening = False
-
-    def _prepare_remote_overtime_dialog(self) -> None:
-        try:
-            self._prepare_remote_overtime_dialog_inner()
-        finally:
-            # The picker is on screen (or the flow failed); the submit guard now
-            # covers the rest of the flow.
-            self._finish_overtime_dialog_opening()
-
-    def _prepare_remote_overtime_dialog_inner(self) -> None:
-        api_client = self.api_client
-        lang = self.config.language
-        if api_client is None:
-            return
-        self._refresh_capture_authority()
-        if self._active_overtime() is not None:
-            show_info_dialog_async(
-                t("remote_ot_error_title", lang),
-                t("remote_ot_project_change_blocked", lang),
-                lang=lang,
-                is_success=False,
-            )
-            return
-        clocked_in_block = self._overtime_open_session_block()
-        if clocked_in_block is not None:
-            show_info_dialog_async(
-                t("overtime.not_available_title", lang),
-                clocked_in_block,
-                lang=lang,
-                is_success=False,
-            )
-            return
-        try:
-            # Every project the Server offers is offered here (INT-006,
-            # 2026-12-09). The old filter dropped on-site projects because a
-            # remote-only Desktop could not record them — but a session the
-            # Server authorizes with ``trackerAllowed`` is recorded whatever the
-            # plan says, so an on-site project can now carry overtime too and
-            # must be selectable. ``in_hours_projects`` below still drops the
-            # projects that are inside their working hours right now.
-            options = api_client.get_clock_in_options()
-        except TrackerApiError as exc:
-            logger.warning("Could not load remote clock-in options (%s): %s", exc.code, exc.message)
-            show_info_dialog_async(
-                t("remote_ot_error_title", lang),
-                self._overtime_error_message(exc),
-                lang=lang,
-                is_success=False,
-            )
-            return
-        except Exception as exc:
-            logger.exception("Unexpected failure loading remote clock-in options.")
-            show_info_dialog_async(
-                t("remote_ot_error_title", lang),
-                t("overtime.generic", lang, code="unexpected", message=str(exc)),
-                lang=lang,
-                is_success=False,
-            )
-            return
-
-        if not options:
-            # The Server offered no project at all. Say so instead of opening a
-            # project picker with no project in it. (It used to be blamed on the
-            # on-site work type; since 2026-12-09 an on-site project is a
-            # legitimate overtime project, so the empty answer means exactly
-            # what it says.)
-            show_info_dialog_async(
-                t("remote_ot_error_title", lang),
-                t("overtime.no_project_available", lang),
-                lang=lang,
-                is_success=False,
-            )
-            return
-
-        # Rule 2: overtime is the work done outside a project's schedule, so a
-        # project that is inside its working hours right now is not an overtime
-        # project at all — it is where the employee should clock in and work.
-        plans = self._overtime_plans(api_client)
-        now = utc_now()
-        options, in_hours = in_hours_projects(plans, options, now, self.config.language)
-        if in_hours:
-            logger.info(
-                "Overtime picker: %d project(s) inside their working hours now: %s",
-                len(in_hours),
-                ", ".join(in_hours),
-            )
-        # Rule 3: the Server accepts an overtime request only up to two hours
-        # before a shift starts or after it ends. A project outside that window
-        # used to be offered anyway and then refused on Start with
-        # ``overtime.outside_window`` (bug F10, E2E 2026-12-11), so drop it
-        # before the employee writes a reason for a request that cannot be filed.
-        options, outside_window = outside_window_projects(
-            plans, options, now, lang=self.config.language
-        )
-        if outside_window:
-            logger.info(
-                "Overtime picker: %d project(s) outside the before/after shift window: %s",
-                len(outside_window),
-                ", ".join(outside_window),
-            )
-        if not options:
-            # Both rules can empty the list at once. The working-hours answer
-            # comes first because it tells the employee to clock in and work —
-            # the action they can actually take right now.
-            def _fmt_projects(items: list[str]) -> str:
-                if str(lang or "en").strip().lower().startswith("ar"):
-                    return "\n".join(f"• {item}" for item in items)
-                return ", ".join(items)
-
-            if in_hours:
-                message = t("overtime.working_hours_blocked", lang, projects=_fmt_projects(in_hours))
-            else:
-                hours = int(OVERTIME_WINDOW_MINUTES // 60)
-                message = t(
-                    "overtime.shift_window_blocked",
-                    lang,
-                    projects=_fmt_projects(outside_window),
-                    before=hours,
-                    after=hours,
-                )
-            show_info_dialog_async(
-                t("overtime.not_available_title", lang), message, lang=lang, is_success=False
-            )
-            return
-
-        pending_request_id: str | None = None
-        with self._server_state_lock:
-            state = self._attendance_state
-        if state is not None and state.can_clock_in_with_overtime and state.overtime_request_id:
-            pending_request_id = str(state.overtime_request_id)
-
-        show_remote_overtime_dialog_async(
-            options,
-            self._handle_remote_overtime_start,
-            pending_overtime_request_id=pending_request_id,
-            lang=lang,
-        )
-
-    def _handle_remote_overtime_start(
-        self,
-        option: TrackerProjectOption,
-        reason: str,
-        pending_request_id: str | None,
-        report_error: Callable[[str], None],
-        close_dialog: Callable[[], None],
-    ) -> None:
-        """The dialog callback runs on the UI thread; do the work in a worker."""
-        lang = self.config.language
-        # Claimed on the UI thread, before the worker starts, so two clicks in
-        # the same tick cannot both get through (POST overtime-requests and
-        # POST WorkFromHome have no idempotency key).
-        with self._overtime_flow_lock:
-            if self._overtime_submit_in_progress:
-                report_error(t("overtime.in_progress", lang))
-                return
-            self._overtime_submit_in_progress = True
-        threading.Thread(
-            target=self._remote_overtime_worker,
-            args=(option, reason, pending_request_id, report_error, close_dialog),
-            name="RemoteOvertimeStart",
-            daemon=True,
-        ).start()
-
-    def _finish_overtime_submit(self) -> None:
-        with self._overtime_flow_lock:
-            self._overtime_submit_in_progress = False
-
-    def _remote_overtime_worker(
-        self,
-        option: TrackerProjectOption,
-        reason: str,
-        pending_request_id: str | None,
-        report_error: Callable[[str], None],
-        close_dialog: Callable[[], None],
-    ) -> None:
-        try:
-            self._remote_overtime_worker_inner(
-                option, reason, pending_request_id, report_error, close_dialog
-            )
-        finally:
-            self._finish_overtime_submit()
-
-    def _remote_overtime_worker_inner(
-        self,
-        option: TrackerProjectOption,
-        reason: str,
-        pending_request_id: str | None,
-        report_error: Callable[[str], None],
-        close_dialog: Callable[[], None],
-    ) -> None:
-        api_client = self.api_client
-        lang = self.config.language
-        if api_client is None:
-            report_error(t("remote_ot_not_signed_in", lang))
-            return
-        # FR-09.5: switching projects requires a Clock-out first. The Desktop has
-        # no project switcher, so picking a different project here is the only
-        # way a switch can be attempted during an active session — say so plainly
-        # instead of letting the Server answer with a generic conflict.
-        current_project_id, current_project_name = self._active_session_project()
-        if current_project_id is not None and str(option.project_id) != current_project_id:
-            message = t(
-                "overtime.project_switch_blocked",
-                lang,
-                project=current_project_name or t("menu_project_none", lang),
-            )
-            self._on_notification(message, t("notif_project_switch_blocked_title", lang))
-            report_error(message)
-            return
-        # Rules 1 and 2 are re-checked here, not only when the picker opened:
-        # the dialog can sit on screen while the employee clocks in from the
-        # phone or while their working day starts. This is the check the filed
-        # request is actually judged by.
-        clocked_in_block = self._overtime_open_session_block()
-        if clocked_in_block is not None:
-            report_error(clocked_in_block)
-            return
-        working_hours_block = self._overtime_working_hours_block(
-            option, self._overtime_plans(api_client)
-        )
-        if working_hours_block is not None:
-            logger.info(
-                "Overtime refused locally: project %s is inside its working hours.",
-                option.project_id,
-            )
-            report_error(working_hours_block)
-            return
-        try:
-            if pending_request_id:
-                # Recover from a network failure after the request was created:
-                # reuse the existing request instead of creating a duplicate.
-                overtime_request = TrackerOvertimeRequest(
-                    request_id=int(pending_request_id),
-                    category="",
-                    status="",
-                    reason=reason,
-                    can_clock_in=True,
-                    project_id=option.project_id,
-                    work_type=option.work_type,
-                )
-            else:
-                overtime_request = api_client.create_overtime_request(option.project_id, reason)
-                if not overtime_request.can_clock_in:
-                    raise TrackerApiError(
-                        200,
-                        "overtime.clock_in_blocked",
-                        t("overtime.clock_in_blocked", lang),
-                    )
-            if _is_on_site_work_type(overtime_request.work_type or option.work_type):
-                # No client-side refusal here (INT-006, 2026-12-09). It used to
-                # block every on-site project, but the Server authorizes the
-                # session itself and accepts a remote clock-in on an on-site
-                # project — so the Server's answer, not this guess, decides.
-                logger.info(
-                    "Overtime clock-in on an on-site project (%s); the Server decides.",
-                    overtime_request.work_type or option.work_type,
-                )
-            clock_in = api_client.clock_in_remote_overtime(
-                option.project_id,
-                overtime_request.request_id,
-            )
-            if not clock_in.success or not clock_in.attendance_id:
-                # The Server refuses attendance on a project that stopped
-                # accepting it. Report it as its own condition (not a generic
-                # "blocked") and never retry: the next dialog open fetches a
-                # fresh `clock-in/options`, which excludes archived projects.
-                if str(clock_in.status or "") in CLOSED_PROJECT_STATUSES:
-                    raise TrackerApiError(
-                        200,
-                        "overtime.project_closed",
-                        clock_in.message
-                        or t("overtime.project_closed", lang, project=option.name),
-                    )
-                raise TrackerApiError(
-                    200,
-                    "overtime.clock_in_blocked",
-                    clock_in.message or t("overtime.clock_in_blocked", lang),
-                )
-        except TrackerApiError as exc:
-            logger.warning("Remote overtime start failed (%s): %s", exc.code, exc.message)
-            report_error(self._overtime_error_message(exc))
-            return
-        except (TypeError, ValueError) as exc:
-            logger.warning("Invalid overtime request identifier: %s", exc)
-            report_error(t("overtime.generic", lang, code="invalid_response", message=str(exc)))
-            return
-        except Exception as exc:
-            logger.exception("Unexpected failure starting remote overtime.")
-            report_error(t("overtime.generic", lang, code="unexpected", message=str(exc)))
-            return
-
-        # Act immediately: do not wait for SignalR or fallback polling.
-        self._refresh_capture_authority()
-        self._start_server_request(load_hello=False)
-        self._on_notification(
-            t("remote_ot_started", lang, project=option.name),
-            t("remote_ot_success_title", lang),
-        )
-        self._on_server_state_change()
-        close_dialog()
-
-    def _stop_remote_overtime(self) -> None:
-        active = self._active_overtime()
-        if active is None:
-            # No Server-side session: still drain any locally held segments.
-            self._request_remote_flush()
-            return
-        threading.Thread(
-            target=self._stop_overtime_worker,
-            args=active,
-            name="RemoteOvertimeStop",
-            daemon=True,
-        ).start()
-
-    def _stop_overtime_worker(
-        self,
-        attendance_id: str,
-        overtime_request_id: str,
-        *,
-        reason: str = "Stopped overtime from TTS Desktop",
-        timeout: int | None = None,
-    ) -> bool:
-        """Flush -> clock out -> force upload -> refresh Server state.
-
-        Returns ``True`` only when the Server confirmed the clock-out, so a
-        caller that must not leave the session open (the quit path) can tell
-        "closed" from "we tried". ``reason``/``timeout`` let that caller speak
-        for itself instead of borrowing the menu wording and blocking forever.
-        """
-        lang = self.config.language
-        api_client = self.api_client
-        if api_client is None:
-            self._on_notification(t("remote_ot_not_signed_in", lang), t("remote_ot_error_title", lang))
-            return False
-
-        try:
-            self._remote_collector.flush(int(time.time()), str(attendance_id))
-        except Exception as exc:
-            # Local segments remain in the SQLite outbox; never discard them.
-            logger.warning("Could not flush overtime segments before clock-out: %s", exc)
-
-        try:
-            try:
-                numeric_attendance_id = int(attendance_id)
-            except (TypeError, ValueError) as exc:
-                raise TrackerApiError(
-                    200,
-                    "invalid_response",
-                    f"Attendance id {attendance_id!r} is not numeric.",
-                ) from exc
-            result = api_client.clock_out_remote(
-                numeric_attendance_id, reason=reason, timeout=timeout
-            )
-            if not result.success:
-                raise TrackerApiError(
-                    200,
-                    "clock_out_failed",
-                    result.message or "The server did not confirm the clock-out.",
-                )
-        except TrackerApiError as exc:
-            logger.warning("Remote overtime clock-out failed (%s): %s", exc.code, exc.message)
-            self._on_notification(self._overtime_error_message(exc), t("remote_ot_error_title", lang))
-            self._refresh_capture_authority()
-            self._on_server_state_change()
-            return False
-        except Exception:
-            logger.exception("Unexpected failure during remote overtime clock-out.")
-            self._on_notification(
-                t("overtime.network_error", lang), t("remote_ot_error_title", lang)
-            )
-            self._refresh_capture_authority()
-            self._on_server_state_change()
-            return False
-
-        # The clock-out is confirmed: drain every pending segment immediately so
-        # the Employee Dashboard shows the overtime hours on its next refresh.
-        try:
-            if self._remote_uploader is not None:
-                self._remote_uploader.upload_pending(force=True)
-                failed = (
-                    self._remote_uploader.last_upload_failed
-                    or self.db.has_failed_remote_outbox()
-                )
-                self._update_remote_sync_status(failed)
-        except Exception as exc:
-            logger.warning("Could not upload overtime segments after clock-out: %s", exc)
-            self._update_remote_sync_status(True)
-
-        self._refresh_capture_authority()
-        self._sync_remote_work_snapshot(None, "clock_out")
-        clear_dashboard_cache()
-        self._on_notification(
-            t("remote_ot_stopped", lang),
-            t("remote_ot_success_title", lang),
-        )
-        self._on_server_state_change()
-        return True
 
     # ---------------------------------------------------------
     # Remote Meeting Project-Switching Flow
@@ -4824,19 +4012,31 @@ class TrayApp:
         )
 
     def _open_dashboard(self) -> None:
-        try:
-            open_dashboard(
-                self.db,
-                self.config,
-                target_date=date.today(),
-                api_client=self.api_client,
+        """Open the dashboard without blocking the tray / Tk UI thread.
+
+        Generating the page asks the Server for data and can take seconds when
+        the Server is slow. Running that on the UI thread froze the status
+        dialog (the 2026-12-17 log: 2.75 s on ``TimeTrackerUIThread``), so the
+        work runs on a short-lived worker and reports back by notification.
+        """
+        def _worker() -> None:
+            try:
+                open_dashboard(
+                    self.db,
+                    self.config,
+                    target_date=date.today(),
+                    api_client=self.api_client,
+                )
+            except Exception as exc:
+                logger.error("Error opening dashboard: %s", exc)
+                self._on_notification(f"Could not open dashboard: {exc}", "BUSSMA_TTS")
+                return
+            self._on_notification(
+                t("notif_dashboard_opened", self.config.language),
+                "BUSSMA_TTS",
             )
-            if self._icon:
-                self._icon.notify(t("notif_dashboard_opened", self.config.language), "BUSSMA_TTS")
-        except Exception as exc:
-            logger.error("Error opening dashboard: %s", exc)
-            if self._icon:
-                self._icon.notify(f"Could not open dashboard: {exc}", "BUSSMA_TTS")
+
+        threading.Thread(target=_worker, name="DashboardOpen", daemon=True).start()
 
     def _resolve_update_source(self) -> str:
         source = (getattr(self.config, "update_source_path", "") or "").strip()
@@ -4955,6 +4155,8 @@ class TrayApp:
             if self._quit_in_progress:
                 return
             self._quit_in_progress = True
+            self._quit_started_monotonic = time.monotonic()
+        self._arm_quit_watchdog()
         self._finish_quit()
 
     def _check_update_manual(self) -> None:
@@ -5192,27 +4394,42 @@ class TrayApp:
         logger.info("Quit requested via tray menu.")
         with self._server_state_lock:
             if self._quit_in_progress:
-                return
-            self._quit_in_progress = True
-        if self._active_overtime() is not None and self.api_client is not None:
-            lang = self.config.language
-            answer = win32_message_box(
-                t("remote_ot_quit_title", lang),
-                t("remote_ot_quit_message", lang),
-                0x04 | 0x20,
-            )
-            if answer != 6:  # IDNO: keep the application running.
-                with self._server_state_lock:
-                    self._quit_in_progress = False
-                return
-            threading.Thread(
-                target=self._quit_after_overtime_stop,
-                name="RemoteOvertimeQuit",
-                daemon=True,
-            ).start()
+                already_running = True
+                started = getattr(self, "_quit_started_monotonic", None)
+            else:
+                already_running = False
+                self._quit_in_progress = True
+                self._quit_started_monotonic = time.monotonic()
+                started = self._quit_started_monotonic
+        if already_running:
+            # The 2026-12-17 hang: the first quit stopped the tracker and then
+            # stalled, and every later Quit click returned here and did
+            # nothing. A second deliberate click now means "close now": dump
+            # the stacks so the stall is diagnosable and terminate the process.
+            elapsed = None if started is None else time.monotonic() - started
+            if getattr(self, "_icon", None) is not None and (
+                elapsed is None or elapsed >= QUIT_RETRY_FORCE_EXIT_AFTER_SECONDS
+            ):
+                self._force_exit(
+                    "Quit requested again while the previous quit teardown had not "
+                    f"finished after {elapsed or 0.0:.1f}s"
+                )
+            else:
+                logger.warning(
+                    "Quit requested again while the previous quit is still finishing; ignoring."
+                )
             return
-        self._clock_out_before_quit()
-        self._finish_quit()
+        # Arm before any network call: a stuck DNS lookup or a tray loop that
+        # never returns must not keep the process alive either.
+        self._arm_quit_watchdog()
+        try:
+            self._clock_out_before_quit()
+        except Exception:
+            # A failure in the clock-out step must never skip the teardown:
+            # the tracker is already stopped and the session is closed locally.
+            logger.exception("Quit: clock-out step failed; continuing to teardown.")
+        finally:
+            self._finish_quit()
 
     def _stop_tracker_for_quit(self) -> None:
         """Stop the tracker loop and close its open sessions before any network call.
@@ -5386,7 +4603,7 @@ class TrayApp:
     def _record_quit_clockout(self, attendance_id: str) -> None:
         """Remember that *we* closed the session, so the next start explains it.
 
-        Shared by both quit paths (plain quit and quit-during-overtime) so they
+        Shared by the quit path so it
         cannot drift: the close is always ours, always ``reason="quit"``, and it
         always suppresses the Server's own clock-out notification for the same
         attendance.
@@ -5396,54 +4613,93 @@ class TrayApp:
             self._clockout_notifications_seen.add(attendance_id)
         logger.info("Quit: attendance %s closed; the next start will say so.", attendance_id)
 
-    def _quit_after_overtime_stop(self) -> None:
-        """Auto clock-out (with flush/upload) before closing the tray icon.
-
-        Quitting during overtime takes the overtime stop's own clock-out, which
-        is why it is handed the quit's reason and timeout: without them this
-        branch closed the session while the Server still owed the "you were
-        clocked out when TTS closed" record, and it could block the quit on a
-        dead network. When that clock-out cannot be confirmed, the ordinary
-        bounded quit clock-out gets one more try; ``_finish_quit`` runs either
-        way.
-        """
-        closed = False
-        try:
-            # Local sessions close before the network stop below: the updater
-            # can terminate this process mid-exit.
-            self._stop_tracker_for_quit()
-            self._clock_out_live_meeting_before_quit()
-            active = self._active_overtime()
-            if active is not None:
-                # Same line the plain quit writes, so the log reads the same
-                # whichever way the employee closed the app.
-                logger.info("Quit: closing attendance %s before exit.", active[0])
-                closed = self._stop_overtime_worker(
-                    active[0],
-                    active[1],
-                    reason=QUIT_CLOCKOUT_REASON,
-                    timeout=QUIT_CLOCKOUT_TIMEOUT_SECONDS,
-                )
-                if closed:
-                    self._record_quit_clockout(active[0])
-            if not closed:
-                self._clock_out_before_quit()
-        finally:
-            self._finish_quit()
-
     def _finish_quit(self) -> None:
+        """Stop every background part of the app and let the tray loop exit.
+
+        Each step is logged and guarded on its own: a failure in one step must
+        never skip the rest, and a stalled tray loop must never keep the
+        process alive (the watchdog armed here forces the exit).
+        """
+        self._arm_quit_watchdog()
+        logger.info("Quit: teardown starting.")
         self._server_poll_stop_event.set()
         self._away_watch_stop_event.set()
         self._auto_update_stop_event.set()
-        self._stop_tracker_for_quit()
+        try:
+            self._stop_tracker_for_quit()
+        except Exception:
+            logger.exception("Quit: stopping the tracker failed during teardown.")
         # Release the cached SQLite handle (PERF-02) so the WAL is checkpointed
         # and the file is not left open while the process exits.
         try:
             self.db.close()
         except Exception:
-            logger.debug("Ignored exception on a best-effort path", exc_info=True)
-        if self._icon:
-            self._icon.stop()
+            logger.warning("Quit: could not close the database cleanly.", exc_info=True)
+        try:
+            if self._icon:
+                self._icon.stop()
+                logger.info("Quit: tray icon stop requested.")
+        except Exception:
+            logger.exception("Quit: stopping the tray icon failed.")
+        logger.info("Quit: teardown finished; waiting for the tray loop to exit.")
+
+    def _arm_quit_watchdog(self) -> None:
+        """Guarantee the process exits even if ``icon.run()`` never returns.
+
+        Only armed when a real tray icon is running: the watchdog terminates
+        the process with ``os._exit``, which is exactly what is wanted in the
+        installed app and must never happen in headless tests.
+        """
+        if getattr(self, "_icon", None) is None:
+            return
+        with self._server_state_lock:
+            if getattr(self, "_quit_watchdog", None) is not None:
+                return
+            timer = threading.Timer(
+                QUIT_TEARDOWN_WATCHDOG_SECONDS, self._on_quit_watchdog_timeout
+            )
+            timer.name = "QuitWatchdog"
+            timer.daemon = True
+            self._quit_watchdog = timer
+            timer.start()
+
+    def _on_quit_watchdog_timeout(self) -> None:
+        self._force_exit(
+            f"quit teardown did not finish within {QUIT_TEARDOWN_WATCHDOG_SECONDS}s"
+        )
+
+    def _force_exit(self, reason: str) -> None:
+        """Write every thread stack to the log, flush it, and exit for real."""
+        try:
+            logger.critical("Quit: forcing process exit — %s.", reason)
+            self._dump_all_thread_stacks(reason)
+        except Exception:
+            pass
+        finally:
+            try:
+                logging.shutdown()
+            except Exception:
+                pass
+            os._exit(0)
+
+    @staticmethod
+    def _dump_all_thread_stacks(reason: str) -> None:
+        """Log the stack of every live thread so a stalled quit names its line."""
+        try:
+            frames = sys._current_frames()
+            names = {t.ident: t.name for t in threading.enumerate()}
+            for ident, frame in frames.items():
+                name = names.get(ident, f"thread-{ident}")
+                stack = "".join(traceback.format_stack(frame))
+                logger.critical(
+                    "Quit stack (%s) — thread %s (id=%s):\n%s",
+                    reason,
+                    name,
+                    ident,
+                    stack.rstrip(),
+                )
+        except Exception:
+            logger.warning("Quit: could not dump thread stacks.", exc_info=True)
 
     def _hook_icon_menu_events(self) -> None:
         """Safely intercept right-clicks to refresh the menu before it opens

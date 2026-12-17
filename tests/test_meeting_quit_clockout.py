@@ -186,22 +186,6 @@ class TestQuitClosesTheMeeting:
         calls = app.api_client.clock_out_remote.call_args_list
         assert [call.args[0] for call in calls] == [412, 900]
 
-    def test_quit_during_overtime_also_ends_the_meeting(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        app = _make_tray(tmp_path, monkeypatch)
-        app.api_client.get_live_meeting.return_value = _meeting()
-        app._active_overtime = lambda: ("900", "456")  # type: ignore[method-assign]
-        app._sync_remote_work_snapshot = lambda session, source: None  # type: ignore[method-assign]
-        app._stop_overtime_worker = lambda *a, **k: True  # type: ignore[method-assign]
-        finished: list[bool] = []
-        app._finish_quit = lambda: finished.append(True)  # type: ignore[method-assign]
-
-        app._quit_after_overtime_stop()
-
-        assert app.api_client.clock_out_remote.call_args.args == (412,)
-        assert finished == [True]
-
     def test_the_running_meeting_is_read_only_once(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:

@@ -5116,3 +5116,36 @@ back revealed it.
   test_the_day_says_what_is_awaiting_approval` now asserts the card sits after
   `view-official` and not in Summary/Timeline, and that the Official fetch
   calls `renderPendingApprovals()`.
+
+---
+
+## 103. Overtime is removed from the Desktop (2026-12-17)
+
+### Report
+The owner decided that Overtime is handled entirely by the Mobile app and the
+Server: "شيل كل كود و كل logic وتوثيق ... سيبة بس في ال dashboard علشان لو
+السيرفر بعتة يتعرض عندي و لكن في اخر tab بتاعة tts server مش في اول اتنين".
+
+### Decision
+- **Removed from the Desktop:** the overtime state machine and policy module
+  (`core/overtime_policy.py`), overtime requests/clock-in endpoints and DTOs
+  (`create_overtime_request`, `clock_in_remote_overtime`,
+  `list_my_overtime_requests`, `TrackerOvertimeRequest`,
+  `TrackerOvertimeDecision`), the `OvertimeRequestChanged` hub event,
+  `recentOvertimeDecisions` in `Hello`, all overtime dialogs/prompts/tray
+  actions/notifications, overtime i18n keys, overtime sessions in the
+  calculator (`DayMetrics.overtime_seconds`/`overtime_hours`), and overtime
+  fields from the local dashboard payload.
+- **Kept only for display in the Dashboard's last tab (Official TTS Server):**
+  the Overtime KPI card reads the Server's `overtimeMinutes` and shows it when
+  the Server sends it. The Server's overtime segments are still parsed by
+  `tts_api` so the page can hide them in the Summary and Timeline tabs
+  (`HIDDEN_BLOCK_TYPES` / `HIDDEN_LOG_CATEGORIES`).
+- **Database compatibility:** `sessions.session_type` keeps `overtime` in its
+  CHECK constraint and `daily_summary.overtime_sec` stays in the schema so
+  existing databases open unchanged; the app never writes an overtime session
+  and always writes `overtime_sec = 0`. Any legacy overtime row is local-only
+  (never uploaded).
+- **Documentation:** README, USER_GUIDE, test_checklist, DB_SCHEMA,
+  REMAINING_WORK and the Arabic features report (PDF rebuilt, version 1.9.7)
+  were updated; the overtime implementation plan was deleted.

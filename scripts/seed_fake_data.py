@@ -151,33 +151,6 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
         day_base = datetime.datetime.combine(curr, datetime.time(0, 0, 0))
 
         if not is_work_day:
-            # Weekend day (e.g. Fri or Sat)
-            # Add an occasional overtime on one Saturday
-            if weekday_name == "Sat" and curr == today - datetime.timedelta(days=8):
-                logger.info("Adding weekend overtime for %s (Saturday)", curr)
-                ot_start = int(day_base.replace(hour=11, minute=0).timestamp())
-                ot_end = int(day_base.replace(hour=13, minute=15).timestamp())
-                ot_pid = project_map["DevOps & Cloud Infra"]
-                db.add_past_session(
-                    session_type="overtime",
-                    start_ts=ot_start,
-                    end_ts=ot_end,
-                    source="manual",
-                    note="Production server migration and DB indexing",
-                    project_id=ot_pid,
-                )
-                total_sessions_created += 1
-
-                # Events during overtime
-                ot_remote = project_remote["DevOps & Cloud Infra"]
-                ev_list = []
-                for ts in range(ot_start, ot_end, 30):
-                    app = pick_app_for_project("DevOps & Cloud Infra")
-                    ev_list.append((ts, app, "input", ot_pid, ot_remote))
-                db.record_input_events_batch(ev_list)
-                total_events_created += len(ev_list)
-                aggregate_day(db, config, curr, recompute=True)
-
             curr += datetime.timedelta(days=1)
             continue
 
@@ -189,10 +162,8 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
         # Standup / Meeting: 10:00 - 10:45
         # Lunch Break: 13:00 - 13:45
         # Optional afternoon meeting: 15:30 - 16:15 (on Mon, Wed)
-        # End: 17:30 (or overtime until 18:30 on Tue, Thu)
+        # End: 17:30
         # For today: up to current hour (approx 14:15)
-
-        end_limit_hour = 14 if is_today else 18
 
         # Morning start around 09:25 - 09:35
         work_start_dt = day_base.replace(hour=9, minute=random.randint(25, 35))
@@ -252,36 +223,7 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
             )
             total_sessions_created += 1
 
-        # 4. Overtime session (on select days, e.g. Tue and Thu when not today)
-        has_overtime = (weekday_name in ("Tue", "Thu")) and (not is_today)
-        if has_overtime:
-            ot_start = int(day_base.replace(hour=17, minute=30).timestamp())
-            ot_end = int(day_base.replace(hour=18, minute=random.randint(30, 50)).timestamp())
-            ot_proj = project_map[random.choice(["Bussma Mobile App", "ERP Backend Integration"])]
-            db.add_past_session(
-                session_type="overtime",
-                start_ts=ot_start,
-                end_ts=ot_end,
-                source="manual",
-                note=random.choice([
-                    "Urgent release deployment & smoke testing",
-                    "Critical bug fixing for client demo",
-                    "Sprint milestone delivery completion",
-                ]),
-                project_id=ot_proj,
-            )
-            total_sessions_created += 1
-
-            # Overtime events
-            ot_events = []
-            for ts in range(ot_start, ot_end, random.choice([25, 35])):
-                proj_name = [k for k, v in project_map.items() if v == ot_proj][0]
-                app = pick_app_for_project(proj_name)
-                ot_events.append((ts, app, "input", ot_proj, project_remote[proj_name]))
-            db.record_input_events_batch(ot_events)
-            total_events_created += len(ot_events)
-
-        # 5. Regular input events throughout the day
+        # 4. Regular input events throughout the day
         # Working chunks:
         # chunk 1: work_start to m1_start (09:30 - 10:00)
         # chunk 2: m1_end to b_start (10:45 - 13:00)
@@ -331,11 +273,10 @@ def seed_database(days_back: int = 14, backup: bool = True) -> None:
         # Aggregate day into daily_summary
         summary_res = aggregate_day(db, config, curr, recompute=True)
         worked_h = round(summary_res["worked_sec"] / 3600.0, 1)
-        ot_h = round(summary_res["overtime_sec"] / 3600.0, 1)
         m_h = round(summary_res["meeting_sec"] / 3600.0, 1)
         logger.info(
-            "--> %s summary: Worked: %sh | Overtime: %sh | Meetings: %sh | Events: %d",
-            curr, worked_h, ot_h, m_h, len(day_events)
+            "--> %s summary: Worked: %sh | Meetings: %sh | Events: %d",
+            curr, worked_h, m_h, len(day_events)
         )
 
         curr += datetime.timedelta(days=1)

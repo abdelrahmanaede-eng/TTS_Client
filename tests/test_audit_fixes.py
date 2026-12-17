@@ -107,16 +107,12 @@ class _MockEnv:
 # ---------------------------------------------------------------------------
 
 class TestBreakAccounting(unittest.TestCase):
-    def test_eight_hours_work_plus_two_hours_overtime_has_no_break(self) -> None:
-        """D2: an 8 h shift followed by 2 h of overtime has no unworked time."""
+    def test_ten_hours_of_activity_has_no_break(self) -> None:
+        """D2: ten hours of continuous activity has no unworked time."""
         d = date(2026, 11, 9)
-        # Activity across the shift (09:30–17:30) and through the overtime.
         events = [_ts(d, 9, 30) + i * 60 for i in range(10 * 60 + 1)]
-        ot = _session("overtime", _ts(d, 17, 30), _ts(d, 19, 30), source="auto")
-        m = _metrics(d, events, [ot])
-        self.assertEqual(m.worked_seconds, 8 * 3600 + 180)
-        self.assertEqual(m.overtime_seconds, 2 * 3600)
-        # The evening is overtime, never break.
+        m = _metrics(d, events, [])
+        self.assertEqual(m.worked_seconds, 10 * 3600 + 180)
         self.assertEqual(m.break_seconds, 0)
 
     def test_idle_gaps_are_not_inferred_as_breaks(self) -> None:
@@ -135,7 +131,7 @@ class TestBreakAccounting(unittest.TestCase):
         m = _metrics(d, events, [brk])
         self.assertEqual(m.break_seconds, 0)
 
-    def test_worked_overtime_break_stay_disjoint_on_random_days(self) -> None:
+    def test_worked_meeting_break_stay_disjoint_on_random_days(self) -> None:
         """D2/D1 invariants hold for random event and session mixes."""
         rng = random.Random(20261109)
         for _ in range(25):
@@ -150,20 +146,17 @@ class TestBreakAccounting(unittest.TestCase):
                 s = _ts(d, 10, 0) + rng.randrange(0, 3600)
                 sessions.append(_session("meeting", s, s + rng.randrange(600, 5400)))
             if rng.random() < 0.4:
-                s = _ts(d, 18, 0) + rng.randrange(0, 1800)
-                sessions.append(_session("overtime", s, s + rng.randrange(600, 7200)))
-            if rng.random() < 0.4:
                 s = _ts(d, 12, 0) + rng.randrange(0, 1800)
                 sessions.append(_session("break", s, s + rng.randrange(300, 3600)))
 
             m = _metrics(d, events, sessions)
             self.assertLessEqual(
                 m.meeting_seconds,
-                m.worked_seconds + m.overtime_seconds + m.unclassified_meeting_seconds + 1,
+                m.worked_seconds + m.unclassified_meeting_seconds + 1,
             )
             self.assertLessEqual(m.break_seconds, 24 * 3600)
             # Nothing is negative.
-            self.assertGreaterEqual(min(m.worked_seconds, m.overtime_seconds, m.break_seconds), 0)
+            self.assertGreaterEqual(min(m.worked_seconds, m.break_seconds), 0)
 
 
 # ---------------------------------------------------------------------------
@@ -178,24 +171,14 @@ class TestScheduleFreeClassification(unittest.TestCase):
         m = _metrics(saturday, [], [meeting])
         self.assertTrue(m.has_activity)
         self.assertEqual(m.worked_seconds, 2 * 3600)
-        self.assertEqual(m.overtime_seconds, 0)
         # The meeting itself is still reported.
         self.assertEqual(m.meeting_seconds, 2 * 3600)
-
-    def test_explicit_overtime_interval_remains_separately_recorded(self) -> None:
-        saturday = date(2026, 11, 7)
-        meeting = _session("meeting", _ts(saturday, 10, 0), _ts(saturday, 12, 0))
-        ot = _session("overtime", _ts(saturday, 10, 0), _ts(saturday, 12, 0), source="auto")
-        m = _metrics(saturday, [], [meeting, ot])
-        self.assertEqual(m.worked_seconds, 0)
-        self.assertEqual(m.overtime_seconds, 2 * 3600)
 
     def test_activity_is_not_classified_by_local_holiday(self) -> None:
         d = date(2026, 11, 9)
         events = [_ts(d, 10, 0) + i * 60 for i in range(60)]
         m = _metrics(d, events, [])
         self.assertEqual(m.worked_seconds, 62 * 60)
-        self.assertEqual(m.overtime_seconds, 0)
 
 
 # ---------------------------------------------------------------------------
@@ -483,13 +466,13 @@ class TestQuitAndBackups(unittest.TestCase):
             db = Database(Path(tmp) / "q.db")
             last_input = 1_700_000_000
             now = last_input + 1800
-            db.start_session("overtime", "auto", last_input - 600)
-            db.start_session("meeting", "tray", last_input - 300)
+            db.start_session("meeting", "auto", last_input - 600)
+            db.start_session("break", "tray", last_input - 300)
             closed = db.close_all_open_sessions(now, auto_end_ts=last_input)
             self.assertEqual(closed, 2)
             sessions = {s["session_type"]: s for s in db.get_sessions_between(0, now + 60)}
-            self.assertEqual(sessions["overtime"]["end_ts"], last_input)
-            self.assertEqual(sessions["meeting"]["end_ts"], now)
+            self.assertEqual(sessions["meeting"]["end_ts"], last_input)
+            self.assertEqual(sessions["break"]["end_ts"], now)
 
     def test_backup_pruning_keeps_newest(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

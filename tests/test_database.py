@@ -221,7 +221,7 @@ class TestDatabase(unittest.TestCase):
             self.assertGreater(backup_file.stat().st_size, 0)
 
             # Close all on quit
-            db.start_session("overtime", "auto", 400)
+            db.start_session("break", "tray", 400)
             count = db.close_all_open_sessions(end_ts=500)
             self.assertEqual(count, 1)
             self.assertEqual(len(db.get_all_open_sessions()), 0)
@@ -509,25 +509,21 @@ class TestClientSessionOutbox(unittest.TestCase):
             self.assertIsNotNone(row)
             self.assertEqual(row["state"], "pending")
 
-    def test_closed_meetings_and_overtime_are_queued_too(self) -> None:
-        """INT-019: only ``break`` was queued, so the dashboard showed 0/0."""
+    def test_closed_meetings_are_queued_and_breaks_stay_local(self) -> None:
+        """INT-019: only meetings are uploaded; a break never leaves the device."""
         with tempfile.TemporaryDirectory() as tmp_dir:
             db = Database(Path(tmp_dir) / "data.db")
             base = 1_764_000_000
             meeting = db.start_session(session_type="meeting", source="auto", start_ts=base)
             db.end_session("meeting", base + 600)
-            overtime = db.start_session(session_type="overtime", source="auto", start_ts=base + 700)
-            db.end_session("overtime", base + 1_300)
+            brk = db.start_session(session_type="break", source="tray", start_ts=base + 700)
+            db.end_session("break", base + 1_300)
 
-            self.assertEqual(db.sync_client_session_outbox(), 2)
-            types = {
-                json.loads(row["payload_json"])["type"]
-                for row in (
-                    db.get_client_session_outbox_row(meeting),
-                    db.get_client_session_outbox_row(overtime),
-                )
-            }
-            self.assertEqual(types, {"meeting", "overtime"})
+            self.assertEqual(db.sync_client_session_outbox(), 1)
+            row = db.get_client_session_outbox_row(meeting)
+            self.assertIsNotNone(row)
+            self.assertEqual(json.loads(row["payload_json"])["type"], "meeting")
+            self.assertIsNone(db.get_client_session_outbox_row(brk))
 
     def test_an_already_synced_row_keeps_the_key_it_was_created_with(self) -> None:
         """A resend must not re-key a row the Server already stores."""
@@ -604,24 +600,11 @@ class TestClientSessionOutbox(unittest.TestCase):
             self.assertEqual(resent["startTs"], base)
             self.assertEqual(resent["endTs"], base + 600)
 
-    def test_non_meeting_rows_never_carry_meeting_project_id(self) -> None:
-        import sqlite3
-
+    def test_break_rows_are_never_queued_to_the_outbox(self) -> None:
         with tempfile.TemporaryDirectory() as tmp_dir:
             db = Database(Path(tmp_dir) / "data.db")
             base = 1_764_000_000
-            overtime = db.start_session(session_type="overtime", source="tray", start_ts=base)
-            conn = sqlite3.connect(db.db_path)
-            try:
-                conn.execute(
-                    "UPDATE sessions SET meeting_project_id = 12, remote_project_id = 7 WHERE id = ?",
-                    (overtime,),
-                )
-                conn.commit()
-            finally:
-                conn.close()
-            db.end_session("overtime", base + 600)
-            db.sync_client_session_outbox()
-            payload = json.loads(db.get_client_session_outbox_row(overtime)["payload_json"])
-            self.assertNotIn("meetingProjectId", payload)
-            self.assertEqual(payload["remoteProjectId"], 7)
+            brk = db.start_session(session_type="break", source="tray", start_ts=base)
+            db.end_session("break", base + 600)
+            self.assertEqual(db.sync_client_session_outbox(), 0)
+            self.assertIsNone(db.get_client_session_outbox_row(brk))

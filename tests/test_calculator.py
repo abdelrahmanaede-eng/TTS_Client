@@ -104,7 +104,6 @@ class TestCalculatorCore(unittest.TestCase):
 
         self.assertEqual(metrics.worked_seconds, 7380)
         self.assertEqual(metrics.worked_hours, 2.05)
-        self.assertEqual(metrics.overtime_seconds, 0)
 
     def test_weekend_activity_is_not_classified_by_local_calendar(self) -> None:
         """A local weekday setting cannot suppress activity on a Friday."""
@@ -114,30 +113,12 @@ class TestCalculatorCore(unittest.TestCase):
         # 2 hours of activity from 10:00 to 12:00
         events = [day_start + 10 * 3600 + i * 60 for i in range(121)]
 
-        # Case A: No overtime session
-        metrics_no_ot = calculate_day_metrics(
+        metrics = calculate_day_metrics(
             target_date=target_date,
             events=events,
             sessions=[],
         )
-        self.assertEqual(metrics_no_ot.worked_seconds, 2 * 3600 + 180)
-        self.assertEqual(metrics_no_ot.overtime_seconds, 0)
-
-        # Case B: Overtime session accepted covering 10:00 to 12:00
-        ot_session = {
-            "start_ts": day_start + 10 * 3600,
-            "end_ts": day_start + 12 * 3600,
-            "session_type": "overtime",
-            "source": "auto",
-        }
-        metrics_with_ot = calculate_day_metrics(
-            target_date=target_date,
-            events=events,
-            sessions=[ot_session],
-        )
-        self.assertEqual(metrics_with_ot.worked_seconds, 180)
-        self.assertEqual(metrics_with_ot.overtime_seconds, 2 * 3600)
-        self.assertEqual(metrics_with_ot.overtime_hours, 2.0)
+        self.assertEqual(metrics.worked_seconds, 2 * 3600 + 180)
 
     def test_meeting_and_active_union_no_double_counting(self) -> None:
         """Active time and meeting time must form a mathematical union without double counting."""

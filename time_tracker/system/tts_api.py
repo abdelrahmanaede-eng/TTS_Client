@@ -178,8 +178,6 @@ class TrackerAttendanceState:
     state: str
     attendance_id: str | None
     clock_out_at_utc: str | None
-    can_clock_in_with_overtime: bool
-    overtime_request_id: str | None
     evaluated_at_utc: str | None
     #: Same rationale as :attr:`TrackerWorkSession.close_reason`.
     close_reason: str | None = None
@@ -303,32 +301,6 @@ class TrackerAttendancePlan:
 
 
 @dataclass(frozen=True)
-class TrackerOvertimeRequest:
-    """An OvertimeRequestDto created by the Desktop on behalf of the employee."""
-    request_id: int
-    category: str
-    status: str
-    reason: str
-    can_clock_in: bool
-    project_id: int | None
-    work_type: str | None
-
-
-@dataclass(frozen=True)
-class TrackerOvertimeDecision:
-    """The Server's decision on an overtime request (``OvertimeRequestChanged``).
-
-    FR-17.7: the Desktop can only announce a decision it was told about.
-    ``status`` is the Server's request status (``Approved`` / ``Rejected``) and
-    ``reason`` is the reviewer's note when the Server includes one.
-    """
-    request_id: str
-    status: str
-    reviewed_at_utc: str | None = None
-    reason: str | None = None
-
-
-@dataclass(frozen=True)
 class TrackerSessionClosed:
     """A remote session the Server closed, and why.
 
@@ -362,7 +334,7 @@ CLOSED_PROJECT_STATUSES: frozenset[str] = frozenset({"ProjectArchived", "Project
 
 @dataclass(frozen=True)
 class TrackerClockInResult:
-    """Result of an automatic Remote Work clock-in on an overtime request."""
+    """Result of a Remote Work clock-in on a project."""
     success: bool
     attendance_id: str | None
     project_id: str | None
@@ -375,7 +347,7 @@ class TrackerClockInResult:
 
 @dataclass(frozen=True)
 class TrackerClockOutResult:
-    """Result of the automatic clock-out that closes an overtime session."""
+    """Result of the automatic clock-out that closes a session."""
     success: bool
     attendance_id: str | None
     clock_out_at_utc: str | None
@@ -387,9 +359,9 @@ class TimelineSegment:
     """One activity block returned inside a TrackerDayTimeline.
 
     ``segment_type`` is normalised to one of: ``work``, ``inactive``,
-    ``meeting``, ``overtime``, ``break``, or ``unknown``. These are exactly
-    the names the dashboard template styles (``block-<type>``), so a value
-    never renders without a background or a tooltip label.
+    ``meeting``, ``overtime``, ``break``, or ``unknown``. ``overtime`` is kept
+    only so the Server's overtime blocks can be recognised and hidden in the
+    dashboard's first two tabs (it is shown in the Official tab).
 
     The Server sends ``remote`` (its default), ``overtime`` and ``meeting``;
     ``remote`` maps to ``work`` (INT-001). ``started_at_utc`` and
@@ -531,8 +503,6 @@ class TrackerHelloData:
     #: A session the Server closed in the last 24 hours (2026-12-02 contract).
     #: ``None`` when the Server omits it, so an older Server behaves as before.
     last_closed_session: TrackerSessionClosed | None = None
-    #: Overtime decisions the employee may not have seen yet (approved/rejected).
-    recent_overtime_decisions: tuple[TrackerOvertimeDecision, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -831,26 +801,11 @@ class TrackerApiClient:
                 return plans
             page += 1
 
-    def create_overtime_request(
-        self, project_id: int, reason: str
-    ) -> TrackerOvertimeRequest:
-        """Create the Server-side overtime request before clocking in."""
-        clean_reason = str(reason or "").strip()
-        if not clean_reason:
-            raise TrackerApiError(None, "overtime.reason_required", "A reason is required.")
-        payload = self._authorized_request(
-            "POST",
-            "/api/Attendance/overtime-requests",
-            {"reason": clean_reason, "projectId": int(project_id)},
-        )
-        return parse_overtime_request(payload)
-
     def clock_in_remote(
         self,
         project_id: int,
-        overtime_request_id: int | None = None,
     ) -> TrackerClockInResult:
-        """Clock in remotely on a project (regular session or overtime).
+        """Clock in remotely on a project.
 
         ``userId`` is mandatory here for the same reason it is on the clock-out
         (see :meth:`clock_out_remote`): the Server's request DTO declares a
@@ -860,8 +815,6 @@ class TrackerApiClient:
         body: dict[str, object] = {
             "projectId": int(project_id),
         }
-        if overtime_request_id is not None:
-            body["overtimeRequestId"] = int(overtime_request_id)
         user_id = str(getattr(self.session, "user_id", None) or "").strip()
         if user_id:
             body["userId"] = user_id
@@ -877,19 +830,10 @@ class TrackerApiClient:
         )
         return parse_clock_in_result(payload)
 
-    def clock_in_remote_overtime(
-        self, project_id: int, overtime_request_id: int
-    ) -> TrackerClockInResult:
-        """Clock in remotely on an existing overtime request."""
-        return self.clock_in_remote(
-            project_id,
-            overtime_request_id=overtime_request_id,
-        )
-
     def clock_out_remote(
         self,
         attendance_id: int,
-        reason: str = "Stopped overtime from TTS Desktop",
+        reason: str = "Clocked out from TTS Desktop",
         departure: str | None = None,
         *,
         clock_out_source: str | None = None,
@@ -900,11 +844,7 @@ class TrackerApiClient:
         ``departure`` is the employee's answer to an early clock-out
         (``break`` / ``leavingEarly`` / ``movingProject``, D49). It is only
         meaningful for a regular session, and it is only sent when the caller
-        passes one: the Server skips early/late scoring for overtime and
-        mission sessions (``AttendanceServices`` guards the block with
-        ``!record.IsOvertime``), so the Desktop's overtime clock-out must not
-        claim "leaving early" — that would describe the punch wrongly the
-        first time this helper is reused for a regular session.
+        passes one.
 
         ``clock_out_source`` says *who* closed the session when the free-text
         reason cannot (E2E finding F3, 2026-12-11). Every Desktop clock-out used
@@ -921,15 +861,13 @@ class TrackerApiClient:
         ``[ApiController]`` treats it as ``[Required]``: a body without it is
         refused by model validation before the action runs, with the generic
         *"One or more validation errors occurred."* and no hint of the field.
-        That is what broke every Desktop clock-out (away guard, quit, overtime)
-        until 2026-12-07 — the phone always sent the id, the Desktop never did.
         """
         body: dict[str, object] = {
             "attendanceId": int(attendance_id),
             "isWorkFromHome": True,
             "latitude": 0,
             "longitude": 0,
-            "reason": str(reason or "").strip() or "Stopped overtime from TTS Desktop",
+            "reason": str(reason or "").strip() or "Clocked out from TTS Desktop",
         }
         user_id = str(getattr(self.session, "user_id", None) or "").strip()
         if user_id:
@@ -1023,42 +961,6 @@ class TrackerApiClient:
         )
         return parse_tracker_timeline(payload)
 
-    def list_my_overtime_requests(
-        self, from_date: date, to_date: date
-    ) -> list[dict[str, Any]]:
-        """The signed-in employee's own overtime requests in a date range.
-
-        Read-only and display-only: the dashboard shows each request with its
-        status so a day that counts 0 minutes can say *why* ("awaiting
-        approval"). The Server answers a bare array; a build that wraps it in
-        ``items``/``data`` is unwrapped so a contract change cannot empty the
-        card. Anything unreadable is dropped, never raised: this call must
-        never be the reason the dashboard fails to open.
-        """
-        if not isinstance(from_date, date) or isinstance(from_date, datetime):
-            raise TypeError("from_date must be a date.")
-        if not isinstance(to_date, date) or isinstance(to_date, datetime):
-            raise TypeError("to_date must be a date.")
-        payload = self._authorized_request(
-            "GET",
-            (
-                "/api/Attendance/overtime-requests/me"
-                f"?from={from_date.isoformat()}&to={to_date.isoformat()}"
-            ),
-            timeout=TRACKER_DASHBOARD_TIMEOUT_SECONDS,
-        )
-        if isinstance(payload, dict):
-            for key in ("items", "data", "results"):
-                if isinstance(payload.get(key), list):
-                    payload = payload[key]
-                    break
-            else:
-                return []
-        if not isinstance(payload, list):
-            return []
-        return [row for row in payload if isinstance(row, dict)]
-
-
     def get_tracker_employee_dashboard(
         self,
         from_date: date,
@@ -1137,10 +1039,10 @@ class TrackerApiClient:
         return parse_event_batch_result(payload)
 
     def upload_client_sessions(self, sessions: list[dict[str, Any]]) -> TrackerClientSessionBatchResult:
-        """Upload the client's own closed meetings and overtime (INT-002).
+        """Upload the client's own closed meetings (INT-002).
 
         Each item carries ``clientSessionId`` (stable per installation and
-        row), ``type`` "meeting"/"overtime", ``source`` auto/tray/manual,
+        row), ``type`` "meeting", ``source`` auto/tray/manual,
         Unix-second ``startTs``/``endTs``, and optional
         ``note``/``reason``/``isPause``. Meeting items may also carry
         ``remoteProjectId`` and ``meetingProjectId`` (the call-start choice);
@@ -1200,6 +1102,17 @@ class TrackerApiClient:
 
             try:
                 refreshed = TrackerAuthClient(current.profile.server_url).refresh(current.profile)
+            except ValueError as exc:
+                # A profile without a device token cannot be refreshed at all.
+                # On 2026-12-10 this ValueError escaped the SignalR thread and
+                # killed it for the rest of the session; it is really the same
+                # situation as a revoked device, so ask for a fresh sign-in.
+                self._notify_relogin_required()
+                raise TrackerReauthenticationRequired(
+                    None,
+                    "tracker.relogin_required",
+                    str(exc) or "The tracker login must be renewed.",
+                ) from exc
             except TrackerAuthError as exc:
                 if exc.status_code == 401 and exc.code == "tracker.relogin_required":
                     self._notify_relogin_required()
@@ -1315,17 +1228,6 @@ def parse_hello(payload: Any) -> TrackerHelloData:
         except TrackerApiError as exc:
             logger.warning("Ignoring an unusable Hello lastClosedSession: %s", exc.message)
 
-    decisions: list[TrackerOvertimeDecision] = []
-    raw_decisions = data.get("recentOvertimeDecisions")
-    if isinstance(raw_decisions, list):
-        for entry in raw_decisions:
-            try:
-                decisions.append(parse_overtime_decision(entry))
-            except TrackerApiError as exc:
-                logger.warning("Ignoring an unusable Hello overtime decision: %s", exc.message)
-    elif raw_decisions is not None:
-        logger.warning("Hello recentOvertimeDecisions is not a list; ignoring it.")
-
     return TrackerHelloData(
         session=parse_session(data["session"]),
         settings=parse_settings(data["settings"]),
@@ -1338,7 +1240,6 @@ def parse_hello(payload: Any) -> TrackerHelloData:
         shift_reason=_optional_string(data.get("shiftReason")),
         days=_parse_hello_days(data.get("days")),
         last_closed_session=last_closed,
-        recent_overtime_decisions=tuple(decisions),
     )
 
 
@@ -1440,28 +1341,6 @@ def parse_live_meeting(value: Any) -> TrackerLiveMeeting | None:
     )
 
 
-def parse_overtime_decision(value: Any) -> TrackerOvertimeDecision:
-    """Parse the ``OvertimeRequestChanged`` hub payload (FR-17.7).
-
-    ``requestId`` and ``status`` are required: a decision without them cannot be
-    announced. The review time and the reviewer's note stay optional so a
-    minimal Server payload still parses.
-    """
-    data = _require_object(value, "Overtime request decision")
-    request_id = _required_id(data, "requestId")
-    if request_id is None:
-        raise _invalid_response("Overtime request decision requestId is required.")
-    status = _required_string(data, "status")
-    return TrackerOvertimeDecision(
-        request_id=request_id,
-        status=str(status),
-        reviewed_at_utc=_optional_utc(
-            data.get("reviewedAtUtc"), "Overtime request decision reviewedAtUtc"
-        ),
-        reason=_optional_string(data.get("reason")) or _optional_string(data.get("note")),
-    )
-
-
 def parse_session_closed(value: Any) -> TrackerSessionClosed:
     """Parse ``SessionClosed`` / ``Hello.lastClosedSession`` (2026-12-02).
 
@@ -1512,8 +1391,6 @@ def parse_attendance_state(payload: Any) -> TrackerAttendanceState:
         state=state,
         attendance_id=attendance_id,
         clock_out_at_utc=clock_out_at,
-        can_clock_in_with_overtime=_required_bool(data, "canClockInWithOvertime"),
-        overtime_request_id=_required_id(data, "overtimeRequestId"),
         evaluated_at_utc=evaluated_at,
         close_reason=_optional_string(data.get("closeReason")),
     )
@@ -1687,22 +1564,6 @@ def parse_attendance_plans(payload: Any) -> list[TrackerAttendancePlan]:
     return plans
 
 
-def parse_overtime_request(payload: Any) -> TrackerOvertimeRequest:
-    data = _require_object(payload, "Overtime request response")
-    request_id = _optional_int(data.get("id"))
-    if request_id is None:
-        raise _invalid_response("Overtime request id must be an integer.")
-    return TrackerOvertimeRequest(
-        request_id=request_id,
-        category=_optional_string(data.get("category")) or "",
-        status=_optional_string(data.get("status")) or "",
-        reason=_optional_string(data.get("reason")) or "",
-        can_clock_in=_required_bool(data, "canClockIn"),
-        project_id=_optional_int(data.get("projectId")),
-        work_type=_optional_string(data.get("workType")),
-    )
-
-
 def parse_clock_in_result(payload: Any) -> TrackerClockInResult:
     data = _require_object(payload, "Remote clock-in response")
     attendance_id = _optional_id(data.get("attendanceId", data.get("id")))
@@ -1756,14 +1617,16 @@ def parse_clock_out_result(payload: Any) -> TrackerClockOutResult:
     )
 
 
-#: Maps every spelling of a segment type to the vocabulary the dashboard
-#: template styles (``block-work`` / ``block-meeting`` / ``block-overtime`` /
-#: ``block-break`` / ``block-inactive``).
+#: Maps every spelling of a segment type to the normalised vocabulary.
 #:
 #: The Server's ``TrackerSegmentTypes`` emits ``remote`` (its default),
 #: ``overtime`` and ``meeting``. ``remote`` used to fall through to
 #: ``unknown``, so a day of tracked remote time rendered as unstyled
 #: white-on-white blocks with no tooltip (INT-001).
+#:
+#: ``overtime`` is still parsed because the Server may send it: the dashboard
+#: hides those blocks in the Summary/Timeline tabs and shows the Server's own
+#: overtime figure in the Official TTS Server tab only.
 #:
 #: ``worked``/``idle`` stay as accepted aliases for rows already persisted in
 #: the local timeline cache from earlier builds.

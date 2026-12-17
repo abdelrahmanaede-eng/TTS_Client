@@ -62,20 +62,6 @@ def test_an_out_of_range_hour_wraps_instead_of_crashing() -> None:
     assert fmt_clock_hour(-1) == "11 PM"
 
 
-def test_the_working_hours_label_is_twelve_hour_too() -> None:
-    """``13:00-17:00`` became ``1:00 PM-5:00 PM`` (see test_overtime_policy)."""
-    from time_tracker.core.overtime_policy import window_label
-
-    start = datetime(2026, 12, 11, 13, 0, tzinfo=None)
-    end = datetime(2026, 12, 11, 17, 0, tzinfo=None)
-
-    class _Plan:
-        time_zone_id = None
-
-    assert window_label(None, start, end) == "1:00 PM-5:00 PM"
-    assert window_label(None, start, end, "ar") == "1:00 م-5:00 م"
-
-
 def test_no_display_code_still_prints_a_24_hour_clock() -> None:
     """The formatter is the only door: nothing user-facing calls %H:%M itself.
 
@@ -89,7 +75,6 @@ def test_no_display_code_still_prints_a_24_hour_clock() -> None:
         root / "time_tracker" / "reporting" / "visualizer.py",
         root / "time_tracker" / "ui" / "banner.py",
         root / "time_tracker" / "ui" / "tray.py",
-        root / "time_tracker" / "core" / "overtime_policy.py",
     ]
     offenders = []
     for path in display_files:

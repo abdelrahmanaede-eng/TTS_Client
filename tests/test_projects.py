@@ -571,27 +571,6 @@ class TestArchivedProjectClockIn(unittest.TestCase):
         self.assertIn("ProjectArchived", CLOSED_PROJECT_STATUSES)
         self.assertIn("ProjectEnded", CLOSED_PROJECT_STATUSES)
 
-    def test_project_closed_message_is_translated(self) -> None:
-        """The new key must exist in both languages, or `t()` returns the key."""
-        from time_tracker.localization.i18n import TRANSLATIONS
-
-        for lang in ("en", "ar"):
-            message = TRANSLATIONS[lang].get("overtime.project_closed")
-            self.assertTrue(message, f"missing overtime.project_closed for {lang}")
-            self.assertNotEqual(message, "overtime.project_closed")
-
-
-    def test_project_closed_message_names_the_project(self) -> None:
-        """The employee must see *which* project is archived, not a generic line."""
-        from time_tracker.localization.i18n import TRANSLATIONS, t
-
-        for lang in ("en", "ar"):
-            raw = TRANSLATIONS[lang]["overtime.project_closed"]
-            self.assertIn("{project}", raw, f"overtime.project_closed has no {{project}} in {lang}")
-            rendered = t("overtime.project_closed", lang, project="Bussma ERP")
-            self.assertIn("Bussma ERP", rendered)
-            self.assertNotIn("{project}", rendered)
-
 
 if __name__ == "__main__":
     unittest.main()

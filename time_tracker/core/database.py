@@ -1,6 +1,6 @@
 """SQLite Database manager for TimeTracker.
 
-Handles input event logs, meeting/break/overtime sessions, persistent settings,
+Handles input event logs, meeting/break sessions, persistent settings,
 and safe atomic backups to %USERPROFILE%\\Documents\\TimeTracker\\Backups.
 Thread-safe with a single write lock and automatic retry with backoff.
 """
@@ -181,8 +181,8 @@ CREATE TABLE IF NOT EXISTS remote_event_outbox (
 );
 
 -- Client-session Outbox (INT-002): transport state for uploading closed meeting
--- and overtime sessions to POST api/Attendance/tracker/client-sessions. Break
--- sessions are local-only and are never queued here. ``client_session_id``
+-- sessions to POST api/Attendance/tracker/client-sessions. Break sessions are
+-- local-only and are never queued here. ``client_session_id``
 -- is the sessions row id as text (protocol: "a resend updates"), and the
 -- payload bytes are built once and stored so a retry sends identical data.
 -- Unlike the Segment/Event outboxes, terminal rows are KEPT (state 'synced' /
@@ -587,7 +587,7 @@ class Database:
                 )
 
                 # 3. Check CHECK constraints on sessions table (old versions
-                # only allowed meeting/overtime and auto/tray sources).
+                # only allowed a narrower set of session types and sources).
                 cursor.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='sessions'")
                 row = cursor.fetchone()
                 if row and row["sql"] and ("'break'" not in row["sql"] or "'manual'" not in row["sql"]):
@@ -1800,7 +1800,7 @@ class Database:
         self._execute_with_retry(op)
 
     # ------------------------------------------------------------------
-    # Client-session Outbox (INT-002): closed meetings/overtime -> POST client-sessions
+    # Client-session Outbox (INT-002): closed meetings -> POST client-sessions
     # ------------------------------------------------------------------
 
     @staticmethod
@@ -1875,17 +1875,17 @@ class Database:
         return prefix
 
     #: Session types the Server builds a dashboard figure from. It used to be
-    #: ``break`` alone, which is why the dashboard reported 0 meetings and 0
-    #: overtime and no meeting was ever linked to a phone meeting log (INT-019).
-    #: ``break`` is deliberately absent now: the product reports active work
-    #: only, so a break/pause session stays local and is never uploaded.
-    _UPLOADED_CLIENT_SESSION_TYPES = ("meeting", "overtime")
+    #: ``break`` alone, which is why the dashboard reported 0 meetings and no
+    #: meeting was ever linked to a phone meeting log (INT-019). ``break`` is
+    #: deliberately absent now: the product reports active work only, so a
+    #: break/pause session stays local and is never uploaded.
+    _UPLOADED_CLIENT_SESSION_TYPES = ("meeting",)
 
     #: Types this build keeps to itself. They are not queued, and anything an
     #: older build already queued is dropped before the drain (see
-    #: :meth:`sync_client_session_outbox`), so a break cannot leak out after the
-    #: change just because it was sitting in the Outbox.
-    _LOCAL_ONLY_CLIENT_SESSION_TYPES = ("break",)
+    #: :meth:`sync_client_session_outbox`), so a break or a legacy row cannot
+    #: leak out after the change just because it was sitting in the Outbox.
+    _LOCAL_ONLY_CLIENT_SESSION_TYPES = ("break", "overtime")
 
     def sync_client_session_outbox(self, limit: int = 500) -> int:
         """Queue closed sessions that the Server has not accepted yet.
@@ -2337,8 +2337,8 @@ class Database:
         project_id: int | None = None,
         is_pause: bool = False,
     ) -> int:
-        """Start a new session (meeting, overtime, or break)."""
-        if session_type not in ("meeting", "overtime", "break"):
+        """Start a new session (meeting or break)."""
+        if session_type not in ("meeting", "break"):
             raise ValueError(f"Invalid session_type: {session_type}")
         if source not in ("auto", "tray", "manual"):
             raise ValueError(f"Invalid source: {source}")
@@ -2379,7 +2379,7 @@ class Database:
         project_id: int | None = None,
     ) -> int:
         """Add a completed past session retroactively."""
-        if session_type not in ("meeting", "overtime", "break"):
+        if session_type not in ("meeting", "break"):
             raise ValueError(f"Invalid session_type: {session_type}")
         if end_ts <= start_ts:
             raise ValueError("End time must be after start time")
@@ -2562,8 +2562,8 @@ class Database:
         """Close any remaining open sessions on quit/shutdown.
 
         ``auto_end_ts`` (P1-10) is used for ``source='auto'`` sessions so an
-        abandoned overtime/meeting session does not inflate to the quit time;
-        tray and manual sessions keep closing at ``end_ts``.
+        abandoned meeting session does not inflate to the quit time; tray and
+        manual sessions keep closing at ``end_ts``.
         """
         def op(conn: sqlite3.Connection) -> int:
             cursor = conn.cursor()
@@ -3019,9 +3019,9 @@ class Database:
     def backfill_project_cache_from_events(self) -> dict[str, int]:
         """Seed the project cache from historical ``remote_project_id`` values.
 
-        Standalone Remote Overtime sessions recorded a Server project id on
-        every event long before the cache learned about ``remote_id``, so the
-        reports can already name those projects without a Server round-trip.
+        Remote sessions recorded a Server project id on every event long before
+        the cache learned about ``remote_id``, so the reports can already name
+        those projects without a Server round-trip.
 
         Idempotent: a ``remote_id`` that is already cached is skipped. Legacy
         rows are never matched (the ``NOT EXISTS`` clause is on ``remote_id``),

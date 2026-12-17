@@ -618,21 +618,15 @@ class DayMetrics:
     first_activity_ts: int | None
     last_activity_ts: int | None
     worked_seconds: int
-    overtime_seconds: int
     meeting_seconds: int = 0
     break_seconds: int = 0
-    # Meeting time that no Worked/Overtime interval covers (a weekend or
-    # out-of-hours meeting whose overtime was not accepted). Reported separately
+    # Meeting time that no Worked interval covers. Reported separately
     # so the numbers can be audited instead of vanishing (D3, item 2).
     unclassified_meeting_seconds: int = 0
 
     @property
     def worked_hours(self) -> float:
         return round(self.worked_seconds / 3600.0, 2)
-
-    @property
-    def overtime_hours(self) -> float:
-        return round(self.overtime_seconds / 3600.0, 2)
 
     @property
     def meeting_hours(self) -> float:
@@ -645,10 +639,6 @@ class DayMetrics:
     @property
     def worked_formatted(self) -> str:
         return format_duration_hm(self.worked_seconds)
-
-    @property
-    def overtime_formatted(self) -> str:
-        return format_duration_hm(self.overtime_seconds)
 
     @property
     def meeting_formatted(self) -> str:
@@ -756,9 +746,8 @@ def calculate_day_metrics(
         active_intervals = merge_intervals(active_intervals + day_credits)
     active_intervals = clip_intervals(active_intervals, day_start_ts, day_end_ts)
 
-    # 2. Extract and clip meetings, overtime, and break sessions
+    # 2. Extract and clip meetings and break sessions
     meeting_raw: list[Interval] = []
-    overtime_raw: list[Interval] = []
     break_raw: list[Interval] = []
 
     for s in sessions:
@@ -770,13 +759,10 @@ def calculate_day_metrics(
             stype = s.get("session_type")
             if stype == "meeting":
                 meeting_raw.append((st_clipped, et_clipped))
-            elif stype == "overtime":
-                overtime_raw.append((st_clipped, et_clipped))
             elif stype == "break":
                 break_raw.append((st_clipped, et_clipped))
 
     meeting_intervals = merge_intervals(meeting_raw)
-    overtime_intervals = merge_intervals(overtime_raw)
     break_intervals = merge_intervals(break_raw)
 
     # Server parity: everything the Server counts lives inside an attendance
@@ -791,31 +777,15 @@ def calculate_day_metrics(
     meeting_seconds = total_duration_seconds(meeting_intervals)
 
     # Combined active + meetings
-    active_or_meeting = merge_intervals(active_intervals + meeting_intervals)
-
-    worked_intervals: list[Interval] = []
-    overtime_active_intervals: list[Interval] = []
-
-    overtime_active_intervals.extend(
-        intersect_intervals(active_or_meeting, overtime_intervals)
-    )
-    worked_intervals.extend(
-        subtract_intervals(active_or_meeting, overtime_active_intervals)
-    )
-
-    # Final merged sets (ensuring disjointness)
-    final_worked = merge_intervals(worked_intervals)
-    final_overtime = merge_intervals(overtime_active_intervals)
-    final_worked = subtract_intervals(final_worked, final_overtime)
+    final_worked = merge_intervals(active_intervals + meeting_intervals)
 
     worked_seconds = total_duration_seconds(final_worked)
-    overtime_seconds = total_duration_seconds(final_overtime)
-    # D3: meeting time no Worked/Overtime interval covers stays visible instead
-    # of disappearing (weekend meeting with declined overtime, for example).
+    # D3: meeting time no Worked interval covers stays visible instead
+    # of disappearing.
     unclassified_meeting_seconds = total_duration_seconds(
-        subtract_intervals(meeting_intervals, merge_intervals(final_worked + final_overtime))
+        subtract_intervals(meeting_intervals, final_worked)
     )
-    has_activity = bool(day_events or meeting_intervals or overtime_intervals or break_intervals)
+    has_activity = bool(day_events or meeting_intervals or break_intervals)
 
     # Update first/last activity if meetings or breaks happened
     extra_intervals = meeting_intervals + break_intervals
@@ -828,7 +798,7 @@ def calculate_day_metrics(
 
     # Breaks are only explicit local break sessions. Without an authoritative
     # shift window, idle gaps cannot safely be classified as breaks.
-    busy_intervals = merge_intervals(final_worked + final_overtime + meeting_intervals)
+    busy_intervals = merge_intervals(final_worked + meeting_intervals)
     break_seconds = total_duration_seconds(
         subtract_intervals(break_intervals, busy_intervals)
     )
@@ -840,7 +810,6 @@ def calculate_day_metrics(
         first_activity_ts=first_activity_ts,
         last_activity_ts=last_activity_ts,
         worked_seconds=worked_seconds,
-        overtime_seconds=overtime_seconds,
         meeting_seconds=meeting_seconds,
         break_seconds=break_seconds,
         unclassified_meeting_seconds=unclassified_meeting_seconds,

@@ -9,7 +9,6 @@ Provides:
 - Settings Dialog (language, app tracking, support actions)
 - Retroactive Past Meeting Dialog (add missed meetings)
 - Meeting End Note Dialog (optional note for meetings)
-- Overtime Prompt with Reason Selection (Project, Emergency, Compensation, General)
 - Pause Tracking Dialog (temporary personal use)
 - About Dialog (Bussma branding)
 """
@@ -261,7 +260,7 @@ def stop_ui() -> None:
 
 
 def is_dialog_showing() -> bool:
-    """Return whether a blocking prompt (like Overtime) is currently active on screen.
+    """Return whether a blocking prompt is currently active on screen.
 
     Auto-clears the flag when its owner stopped heartbeating (dead UI thread).
     """
@@ -1058,235 +1057,6 @@ def show_active_check_dialog_async(
         logger.error("Could not dispatch active check dialog to UI thread: %s", exc)
 
 
-# =====================================================================
-# 1. Overtime Prompt with Reason Selection
-# =====================================================================
-
-def show_overtime_prompt_async(
-    prompt_message: str,
-    on_response: Callable[[bool, str], None],
-    lang: str = "en",
-    timeout_seconds: int | None = None,
-) -> None:
-    """Show overtime dialog with quick reason choices.
-
-    When ``timeout_seconds`` is given, an unanswered prompt resolves to "No" after
-    that delay and is logged (item 4). The dialog never takes focus.
-    """
-    global _is_dialog_active
-
-    with _dialog_lock:
-        if _is_dialog_active:
-            return
-        _is_dialog_active = True
-        _touch_dialog_heartbeat()
-
-    def cleanup() -> None:
-        global _is_dialog_active
-        with _dialog_lock:
-            _is_dialog_active = False
-
-    if not _tk_available:
-        def _native_ot_fallback() -> None:
-            cleanup()
-            display_msg = prompt_message
-            if "ended" in prompt_message.lower():
-                display_msg = f"{t('ot_work_ended', lang)}\n{t('ot_prompt_record', lang)}"
-            elif "outside" in prompt_message.lower():
-                display_msg = f"{t('ot_outside_hours', lang)}\n{t('ot_prompt_record', lang)}"
-            res = win32_message_box(t("ot_dialog_title", lang), display_msg, MB_YESNO | MB_ICONQUESTION)
-            if res == IDYES:
-                on_response(True, "Overtime (Native Dialog Fallback)")
-            else:
-                on_response(False, "")
-
-        threading.Thread(target=_native_ot_fallback, daemon=True).start()
-        return
-
-    def _show() -> None:
-        answered = False
-
-        def _heartbeat() -> None:
-            # The overtime prompt has no input poll of its own; keep the
-            # watchdog fed while the window is open.
-            if not answered:
-                _touch_dialog_heartbeat()
-                try:
-                    root.after(5000, _heartbeat)
-                except Exception:
-                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-        try:
-            master = ensure_ui_thread()
-            if not _tk_available or master is None:
-                raise RuntimeError("Tkinter unavailable")
-            root = tk.Toplevel(master)
-            root.title(t("ot_dialog_title", lang))
-            root.resizable(False, False)
-            root.attributes("-topmost", True)
-
-            fit_dialog(root, 460, 230)
-            root.configure(bg=UI.bg)
-
-            # Localize prompt message if standard
-            display_msg = prompt_message
-            if "ended" in prompt_message.lower():
-                display_msg = f"{t('ot_work_ended', lang)}\n{t('ot_prompt_record', lang)}"
-            elif "outside" in prompt_message.lower():
-                display_msg = f"{t('ot_outside_hours', lang)}\n{t('ot_prompt_record', lang)}"
-
-            msg_label = tk.Label(
-                root,
-                text=display_msg,
-                font=("Segoe UI", 10, "bold"),
-                bg=UI.bg,
-                fg=UI.text,
-                wraplength=420,
-                justify="center",
-            )
-            msg_label.pack(pady=(15, 10), padx=15)
-
-            reason_frame = tk.Frame(root, bg=UI.bg)
-            reason_frame.pack(pady=5)
-
-            tk.Label(
-                reason_frame,
-                text=t("ot_reason_label", lang),
-                font=("Segoe UI", 9),
-                bg=UI.bg,
-                fg=UI.text,
-            ).pack(side="left", padx=5)
-
-            if lang == "ar":
-                reasons = ["إنجاز مشروع", "حالة طارئة", "تعويض ساعات", "عمل عام"]
-            else:
-                reasons = ["Project Work", "Urgent Emergency", "Work Compensation", "General Work"]
-
-            reason_var = tk.StringVar(value=reasons[0])
-            reason_cb = ttk.Combobox(
-                reason_frame,
-                textvariable=reason_var,
-                values=reasons,
-                state="readonly",
-                width=24,
-                font=("Segoe UI", 9),
-            )
-            reason_cb.pack(side="left", padx=5)
-
-            btn_frame = tk.Frame(root, bg=UI.bg)
-            btn_frame.pack(pady=15)
-
-            def on_yes() -> None:
-                nonlocal answered
-                answered = True
-                selected_reason = reason_var.get()
-                cleanup()
-                root.destroy()
-                on_response(True, selected_reason)
-
-            def on_no() -> None:
-                nonlocal answered
-                answered = True
-                cleanup()
-                root.destroy()
-                on_response(False, "")
-
-            def on_close() -> None:
-                nonlocal answered
-                if not answered:
-                    answered = True
-                    cleanup()
-                    on_response(False, "")
-                root.destroy()
-
-            root.protocol("WM_DELETE_WINDOW", on_close)
-
-            yes_btn = tk.Button(
-                btn_frame,
-                text=t("ot_yes", lang),
-                font=("Segoe UI", 10, "bold"),
-                width=18 if lang == "ar" else 16,
-                bg="#007bff",
-                fg="#ffffff",
-                relief="flat",
-                command=on_yes,
-            )
-            yes_btn.pack(side="left", padx=8)
-
-            no_btn = tk.Button(
-                btn_frame,
-                text=t("ot_no", lang),
-                font=("Segoe UI", 10),
-                width=10,
-                bg=UI.surface_3,
-                fg=UI.text,
-                relief="flat",
-                command=on_no,
-            )
-            no_btn.pack(side="left", padx=8)
-
-            apply_rtl(root, lang)
-            yes_btn.focus_set()
-            root.lift()
-
-            if timeout_seconds and int(timeout_seconds) > 0:
-                def _auto_decline() -> None:
-                    nonlocal answered
-                    if answered:
-                        return
-                    answered = True
-                    logger.info(
-                        "Overtime prompt timed out after %ss with no response; "
-                        "recording it as declined.",
-                        timeout_seconds,
-                    )
-                    cleanup()
-                    try:
-                        root.destroy()
-                    except Exception:
-                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
-                    on_response(False, "")
-
-                root.after(int(timeout_seconds) * 1000, _auto_decline)
-
-            _heartbeat()
-
-        except Exception as exc:
-            logger.error("Error in overtime prompt dialog: %s. Using Win32 MessageBoxW fallback.", exc, exc_info=True)
-            if not answered:
-                answered = True
-                cleanup()
-                display_msg = prompt_message
-                if "ended" in prompt_message.lower():
-                    display_msg = f"{t('ot_work_ended', lang)}\n{t('ot_prompt_record', lang)}"
-                elif "outside" in prompt_message.lower():
-                    display_msg = f"{t('ot_outside_hours', lang)}\n{t('ot_prompt_record', lang)}"
-                res = win32_message_box(t("ot_dialog_title", lang), display_msg, MB_YESNO | MB_ICONQUESTION)
-                if res == IDYES:
-                    on_response(True, "Overtime (Native Dialog Fallback)")
-                else:
-                    on_response(False, "")
-
-    try:
-        dispatch_to_ui(_show)
-    except Exception as exc:
-        cleanup()
-        logger.error("Could not dispatch overtime prompt to UI thread: %s", exc, exc_info=True)
-        try:
-            display_msg = prompt_message
-            if "ended" in prompt_message.lower():
-                display_msg = f"{t('ot_work_ended', lang)}\n{t('ot_prompt_record', lang)}"
-            elif "outside" in prompt_message.lower():
-                display_msg = f"{t('ot_outside_hours', lang)}\n{t('ot_prompt_record', lang)}"
-            res = win32_message_box(t("ot_dialog_title", lang), display_msg, MB_YESNO | MB_ICONQUESTION)
-            if res == IDYES:
-                on_response(True, "Overtime (Native Dialog Fallback)")
-            else:
-                on_response(False, "")
-        except Exception:
-            logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-
 def show_smart_meeting_prompt_async(
     app_label: str,
     on_start: Callable[[], None],
@@ -1564,14 +1334,12 @@ def show_meeting_end_note_dialog_async(
 # =====================================================================
 
 def show_past_meeting_dialog_async(
-    on_submit: Callable[[str, str, str, str, bool, str], None],
+    on_submit: Callable[[str, str, str, str, str], None],
     lang: str = "en",
 ) -> None:
     """Dialog to add a missed meeting retroactively.
 
-    ``on_submit(date_str, start_time_str, end_time_str, note, count_as_overtime, reason)``
-    The overtime checkbox defaults to checked so a retroactive meeting outside
-    working hours is booked as Overtime unless the user says otherwise (D3).
+    ``on_submit(date_str, start_time_str, end_time_str, note, reason)``
     """
     def _show() -> None:
         try:
@@ -1620,19 +1388,9 @@ def show_past_meeting_dialog_async(
             note_entry = tk.Entry(form, font=("Segoe UI", 9), width=24)
             note_entry.grid(row=3, column=1, sticky="w", pady=4, padx=5)
 
-            # D3: retroactive meetings outside paid hours can be booked as overtime.
-            as_ot_var = tk.BooleanVar(value=True)
-            make_selection_widget(
-                form, "Checkbutton",
-                text=t("past_label_as_overtime", lang),
-                variable=as_ot_var,
-                lang=lang,
-                font=("Segoe UI", 9),
-            ).grid(row=4, column=0, columnspan=2, sticky="we", pady=(8, 2), padx=5)
-
             tk.Label(
                 form, text=t("past_label_reason", lang), font=("Segoe UI", 9), bg=UI.bg
-            ).grid(row=5, column=0, sticky="e", pady=4, padx=5)
+            ).grid(row=4, column=0, sticky="e", pady=4, padx=5)
             if lang == "ar":
                 past_reasons = ["إنجاز مشروع", "حالة طارئة", "تعويض ساعات", "عمل عام"]
             else:
@@ -1645,7 +1403,7 @@ def show_past_meeting_dialog_async(
                 state="readonly",
                 width=22,
                 font=("Segoe UI", 9),
-            ).grid(row=5, column=1, sticky="w", pady=4, padx=5)
+            ).grid(row=4, column=1, sticky="w", pady=4, padx=5)
 
             def on_add() -> None:
                 d_str = date_entry.get().strip()
@@ -1664,7 +1422,7 @@ def show_past_meeting_dialog_async(
                         messagebox.showerror("Error", t("past_err_time", lang), parent=root)
                         return
                     root.destroy()
-                    on_submit(d_str, s_str, e_str, n_str, bool(as_ot_var.get()), past_reason_var.get())
+                    on_submit(d_str, s_str, e_str, n_str, past_reason_var.get())
                 except ValueError:
                     messagebox.showerror(
                         "Invalid Format",
@@ -3313,246 +3071,6 @@ def show_tracker_login_dialog_async(
                 on_cancel()
 
     dispatch_to_ui(_show, fallback=on_cancel)
-
-
-def show_remote_overtime_dialog_async(
-    options: list[TrackerProjectOption],
-    on_start: Callable[
-        [
-            TrackerProjectOption,
-            str,
-            str | None,
-            Callable[[str], None],
-            Callable[[], None],
-        ],
-        None,
-    ],
-    *,
-    pending_overtime_request_id: str | None = None,
-    on_cancel: Callable[[], None] | None = None,
-    lang: str = "en",
-) -> None:
-    """Ask for an allowed remote project and a mandatory reason.
-
-    ``on_start`` receives ``(project, reason, request_id_to_reuse, report_error,
-    close_dialog)``. The dialog stays open while the request is in flight and
-    calls ``report_error`` (never closes itself) when the Server rejects it, so
-    the employee can correct the input and retry. ``close_dialog`` is called by
-    the caller only after a successful clock-in.
-    """
-    def _show() -> None:
-        answered = False
-        try:
-            master = ensure_ui_thread()
-            if not _tk_available or master is None:
-                raise RuntimeError("Tkinter unavailable")
-
-            win = tk.Toplevel(master)
-            win.title(t("remote_ot_dialog_title", lang))
-            win.resizable(False, False)
-            win.attributes("-topmost", True)
-            fit_dialog(win, 500, 470)
-            win.configure(bg=UI.bg)
-
-            header = tk.Frame(win, bg=UI.navy, padx=22, pady=11)
-            header.pack(fill="x")
-            tk.Label(
-                header,
-                text=t("remote_ot_dialog_title", lang),
-                font=("Segoe UI", 11, "bold"),
-                bg=UI.navy,
-                fg="#ffffff",
-            ).pack(anchor="w" if lang == "en" else "e")
-
-            body = tk.Frame(win, bg=UI.bg, padx=24, pady=12)
-            body.pack(fill="both", expand=True)
-            align = "left" if lang == "en" else "right"
-            anchor = "w" if lang == "en" else "e"
-
-            status = tk.Label(
-                body,
-                text="",
-                font=("Segoe UI", 9),
-                bg=UI.bg,
-                fg="#b91c1c",
-                justify=align,
-                anchor=anchor,
-                wraplength=440,
-            )
-
-            def set_status(message: str) -> None:
-                status.configure(text=bidi_text(message, lang) if message else "")
-                if message:
-                    if not status.winfo_manager():
-                        status.pack(fill="x", pady=(0, 6), before=project_label)
-                elif status.winfo_manager():
-                    status.pack_forget()
-
-            project_label = tk.Label(
-                body,
-                text=t("remote_ot_project_label", lang),
-                font=("Segoe UI", 9, "bold"),
-                bg=UI.bg,
-                fg=UI.text,
-                anchor=anchor,
-            )
-            project_label.pack(fill="x", pady=(6, 2))
-
-            # Bidi-wrap the displayed names (Arabic UI + Latin project names
-            # scramble otherwise). submit() resolves the choice by index, so the
-            # wrapped display names never leak into the callback payload.
-            labels = [bidi_text(option.name, lang) for option in options]
-            selected = tk.StringVar()
-            # The Combobox keeps only the *name* of the Tcl variable, never the
-            # Python object. A local StringVar is therefore garbage-collected the
-            # moment ``_show`` returns — and Tk unsets the variable with it, so
-            # the field opened empty and Start answered "Select a project before
-            # starting overtime" even with one project offered (bug F9, E2E
-            # 2026-12-11). ``submit`` never read ``selected`` either, so nothing
-            # else kept it alive. Hold it on the window instead.
-            win._project_var = selected
-            combo = ttk.Combobox(
-                body,
-                textvariable=selected,
-                values=labels,
-                state="readonly" if labels else "disabled",
-            )
-            if labels:
-                combo.current(0)
-            combo.pack(fill="x")
-
-            reason_label = tk.Label(
-                body,
-                text=t("remote_ot_reason_label", lang),
-                font=("Segoe UI", 9, "bold"),
-                bg=UI.bg,
-                fg=UI.text,
-                anchor=anchor,
-            )
-            reason_label.pack(fill="x", pady=(12, 2))
-            reason_text = tk.Text(body, height=4, wrap="word")
-            reason_text.pack(fill="x")
-
-            resume_var = tk.BooleanVar(value=bool(pending_overtime_request_id))
-            if pending_overtime_request_id:
-                make_selection_widget(
-                    body,
-                    "Checkbutton",
-                    text=t("remote_ot_resume", lang, id=pending_overtime_request_id),
-                    variable=resume_var,
-                    lang=lang,
-                    options={"anchor": anchor, "justify": align},
-                ).pack(fill="x", pady=(10, 0))
-
-            buttons = tk.Frame(win, bg=UI.bg, padx=20, pady=10)
-            buttons.pack(fill="x")
-
-            def set_busy(busy: bool, message: str = "") -> None:
-                set_status(message)
-                start_button.configure(state=tk.DISABLED if busy else tk.NORMAL)
-                cancel_button.configure(state=tk.DISABLED if busy else tk.NORMAL)
-                combo.configure(state="disabled" if busy else ("readonly" if labels else "disabled"))
-                reason_text.configure(state="disabled" if busy else "normal")
-                win.update_idletasks()
-
-            if not options:
-                set_busy(True, t("remote_ot_no_projects", lang))
-
-            def cancel() -> None:
-                nonlocal answered
-                if answered:
-                    return
-                answered = True
-                win.destroy()
-                if on_cancel is not None:
-                    on_cancel()
-
-            def submit() -> None:
-                nonlocal answered
-                if answered or not options:
-                    return
-                reason = reason_text.get("1.0", "end").strip()
-                if not reason:
-                    set_status(t("remote_ot_reason_required", lang))
-                    return
-                index = combo.current()
-                if index < 0 or index >= len(options):
-                    set_status(t("remote_ot_project_required", lang))
-                    return
-                option = options[index]
-                reuse = (
-                    str(pending_overtime_request_id)
-                    if pending_overtime_request_id and resume_var.get()
-                    else None
-                )
-                answered = True
-                set_busy(True, t("remote_ot_submitting", lang))
-
-                def report_error(message: str) -> None:
-                    # A server rejection keeps the dialog open and re-enables input.
-                    def _apply() -> None:
-                        nonlocal answered
-                        answered = False
-                        set_busy(False, message)
-
-                    dispatch_to_ui(_apply)
-
-                def close_dialog() -> None:
-                    dispatch_to_ui(win.destroy)
-
-                try:
-                    on_start(option, reason, reuse, report_error, close_dialog)
-                except Exception as exc:
-                    logger.error("Remote overtime dialog callback failed: %s", exc, exc_info=True)
-                    report_error(str(exc))
-
-            start_button = tk.Button(
-                buttons,
-                text=t("remote_ot_start", lang),
-                command=submit,
-                font=("Segoe UI", 9, "bold"),
-                bg=UI.navy,
-                fg="#ffffff",
-                activebackground=UI.navy_soft,
-                activeforeground="#ffffff",
-                relief="flat",
-                padx=16,
-                pady=6,
-                cursor="hand2",
-            )
-            start_button.pack(side="right" if lang == "en" else "left", padx=5)
-            cancel_button = tk.Button(
-                buttons,
-                text=t("remote_ot_cancel", lang),
-                command=cancel,
-                font=("Segoe UI", 9),
-                bg=UI.surface_3,
-                fg=UI.text,
-                activebackground=UI.hover,
-                relief="flat",
-                padx=12,
-                pady=6,
-                cursor="hand2",
-            )
-            cancel_button.pack(side="right" if lang == "en" else "left", padx=5)
-
-            win.protocol("WM_DELETE_WINDOW", cancel)
-            win.bind("<Escape>", lambda _event: cancel())
-            apply_rtl(win, lang)
-            win.lift()
-            win.focus_force()
-            if options:
-                reason_text.focus_set()
-        except Exception as exc:
-            logger.error("Error showing remote overtime dialog: %s", exc, exc_info=True)
-            if not answered and on_cancel is not None:
-                on_cancel()
-
-    def _cancel_fallback() -> None:
-        if on_cancel is not None:
-            on_cancel()
-
-    dispatch_to_ui(_show, fallback=_cancel_fallback)
 
 
 def show_opt_out_confirm_dialog_async(

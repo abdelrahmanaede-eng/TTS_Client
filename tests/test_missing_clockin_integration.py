@@ -263,8 +263,6 @@ def test_retry_success_moves_to_remote_active(
         state="CLOCKED_IN",
         attendance_id="900",
         clock_out_at_utc=None,
-        can_clock_in_with_overtime=False,
-        overtime_request_id=None,
         evaluated_at_utc=None,
     )
     refreshed: list[bool] = []
@@ -648,8 +646,6 @@ def test_reopen_from_the_tray_restores_the_prompt(
         state="CLOCKED_OUT",
         attendance_id=None,
         clock_out_at_utc=None,
-        can_clock_in_with_overtime=False,
-        overtime_request_id=None,
         evaluated_at_utc=None,
     )
 

@@ -2,7 +2,7 @@
 
 Supports full English (en) and Arabic (ar) localization for:
 - System Tray menu items and live status tooltips
-- Dialogs (Settings, Overtime prompt, Past meeting, Pause, Note prompt, About)
+- Dialogs (Settings, Past meeting, Pause, Note prompt, About)
 - Notifications (End of day, Stretch alert, Meeting reminders)
 - Visual dashboard language preference
 """
@@ -24,7 +24,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_in_meeting": "In Meeting",
         "status_in_break": "In Break",
         "status_paused": "Paused",
-        "status_overtime": "Overtime",
         "status_error": "Error",
         "status_not_recording": "Not Recording",
 
@@ -40,15 +39,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         # menu strings need this; a Tk label keeps a bare ``&``.
         "menu_summary_group": "Today && totals",
         "menu_meetings": "Meetings (included in Worked): {time}",
-        "menu_overtime": "Overtime: {time}",
         "menu_top_app": "Top App: {app}",
         "menu_current_app": "Now: {app}",
 
         # Tray Actions
         "action_start_meeting": "Start Meeting",
         "action_end_meeting": "End Meeting",
-        "action_start_overtime": "Start Overtime",
-        "action_end_overtime": "End Overtime",
         "action_add_past_meeting": "Add Past Meeting...",
         "action_pause_tracking": "Pause Tracking...",
         "action_resume_tracking": "Resume Tracking",
@@ -110,13 +106,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_missing_clockin_title": "Missing Clock-in",
         "notif_remote_active": "You are now working Remote on project: {project}.",
         "notif_remote_active_title": "Remote Work Active",
-        # A remote session on a day with no scheduled shift is booked by the
-        # Server as remote overtime, never as an ordinary clock-in. The Desktop
-        # says what the Server will book, and never promises a clock-in prompt.
-        "notif_remote_overtime_active": "You are working Remote Overtime on project: {project}. There is no scheduled shift today, so the Server books this time as overtime.",
-        "notif_remote_overtime_active_title": "Remote Overtime Active",
-        "notif_remote_overtime_clockout": "Your Remote Overtime on {project} was saved and uploaded. There is no scheduled shift today, so the Server books this time as overtime — a normal clock-in does not apply.",
-        "notif_remote_overtime_clockout_title": "Remote Overtime Saved",
+        # The Desktop says what the Server will book and never promises a
+        # clock-in prompt.
         "notif_connection_lost": "Connection to TTS Server lost. Activity is saved locally and will sync when reconnected.",
         "notif_connection_lost_title": "TTS Connection Lost",
         "notif_offline_capture_stopped": "No connection to the TTS Server for {minutes} minutes — activity recording has stopped. What was recorded is saved on this device and uploads when the connection returns.",
@@ -126,12 +117,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_shift_end": "Your work time is over. Activity recording has stopped — what you worked is saved.",
         "notif_shift_end_still_recording": "Your work time is over, but activity recording is still running. Clock out from the mobile app when you finish.",
         "notif_shift_end_title": "Work time is over",
-        "notif_overtime_active": "Overtime request ({request_id}) is active for clock-in.",
-        "notif_overtime_active_title": "Overtime Status",
-        "notif_overtime_approved": "Your overtime request ({request_id}) was approved.",
-        "notif_overtime_approved_title": "Overtime Approved",
-        "notif_overtime_rejected": "Your overtime request ({request_id}) was rejected.",
-        "notif_overtime_rejected_title": "Overtime Rejected",
         "notif_sync_failed": "Activity data could not be uploaded to the server. Data is saved locally and will retry automatically.",
         "notif_sync_failed_title": "TTS Sync Failed",
         "erp_retry_sync": "Retry Sync Now",
@@ -155,18 +140,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_documents_sync": "Heads-up: your Documents folder is synced to OneDrive, so exported reports leave this PC through that sync.",
         "pause_duration_minutes": "{minutes} min",
         "pause_duration_manual": "until resumed",
-
-        # Overtime Dialog
-        "ot_dialog_title": "BUSSMA_TTS — Working Hours Notice",
-        "ot_outside_hours": "You are outside official working hours.",
-        "ot_work_ended": "Official working hours have ended.",
-        "ot_prompt_record": "Do you want to record this time as Overtime?",
-        "ot_yes": "Yes, Record Overtime",
-        "ot_no": "No",
-        "ot_reason_label": "Reason (optional):",
-        "ot_reason_project": "Project Work",
-        "ot_reason_emergency": "Urgent Emergency",
-        "ot_reason_compensation": "Work Compensation",
 
         # Meeting Note Dialog
         "note_dialog_title": "Meeting Ended",
@@ -380,7 +353,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "status_in_meeting": "في اجتماع",
         "status_in_break": "في استراحة",
         "status_paused": "موقوف مؤقتاً",
-        "status_overtime": "وقت إضافي",
         "status_error": "خطأ",
         "status_not_recording": "لا يُسجَّل",
 
@@ -391,15 +363,12 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "menu_today_worked": "اليوم: {worked} عمل",
         "menu_summary_group": "اليوم والإجماليات",
         "menu_meetings": "الاجتماعات (ضمن ساعات العمل): {time}",
-        "menu_overtime": "وقت إضافي: {time}",
         "menu_top_app": "أكثر برنامج: {app}",
         "menu_current_app": "الآن: {app}",
 
         # Tray Actions
         "action_start_meeting": "بدء اجتماع",
         "action_end_meeting": "إنهاء الاجتماع",
-        "action_start_overtime": "بدء وقت إضافي",
-        "action_end_overtime": "إنهاء الوقت الإضافي",
         "action_add_past_meeting": "إضافة اجتماع سابق بأثر رجعي...",
         "action_pause_tracking": "إيقاف مؤقت للتتبع...",
         "action_resume_tracking": "استئناف التتبع",
@@ -461,10 +430,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_missing_clockin_title": "تنبيه عدم تسجيل الحضور",
         "notif_remote_active": "أنت الآن تعمل Remote على مشروع: {project}.",
         "notif_remote_active_title": "العمل عن بُعد نشط",
-        "notif_remote_overtime_active": "أنت تعمل Remote Overtime على مشروع: {project}. مفيش شيفت مجدول النهاردة، فالسيرفر هيحسب الوقت ده وقت إضافي (overtime).",
-        "notif_remote_overtime_active_title": "الوقت الإضافي عن بُعد نشط",
-        "notif_remote_overtime_clockout": "اتحفظ واترفع الـ Remote Overtime بتاعك على {project}. مفيش شيفت مجدول النهاردة، فالسيرفر هيحسب الوقت ده وقت إضافي (overtime) — والـ Clock-in العادي مش بيطبيق هنا.",
-        "notif_remote_overtime_clockout_title": "اتحفظ الوقت الإضافي عن بُعد",
         "notif_connection_lost": "انقطع الاتصال بخادم TTS. يتم حفظ النشاط محلياً وسيتم مزامنته عند عودة الاتصال.",
         "notif_connection_lost_title": "انقطاع الاتصال بالخادم",
         "notif_offline_capture_stopped": "مفيش اتصال بخادم TTS من {minutes} دقائق — تم إيقاف تسجيل النشاط. اللي اتسجّل محفوظ على الجهاز وهيرتفع أول ما الاتصال يرجع.",
@@ -474,12 +439,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_shift_end": "انتهى وقت العمل النهاردة. تم إيقاف تسجيل النشاط — اللي اشتغلت عليه محفوظ.",
         "notif_shift_end_still_recording": "انتهى وقت العمل النهاردة، لكن تسجيل النشاط لسه شغال. اعمل Clock-out من الموبايل لما تخلص.",
         "notif_shift_end_title": "انتهى وقت العمل",
-        "notif_overtime_active": "طلب الوقت الإضافي ({request_id}) متاح/معتمد لتسجيل الحضور.",
-        "notif_overtime_active_title": "حالة الوقت الإضافي",
-        "notif_overtime_approved": "تم اعتماد طلب الوقت الإضافي ({request_id}).",
-        "notif_overtime_approved_title": "اعتماد وقت إضافي",
-        "notif_overtime_rejected": "تم رفض طلب الوقت الإضافي ({request_id}).",
-        "notif_overtime_rejected_title": "رفض وقت إضافي",
         "notif_sync_failed": "تعذّر رفع بيانات النشاط إلى الخادم. البيانات محفوظة محلياً وسيُعاد المحاولة تلقائياً.",
         "notif_sync_failed_title": "فشل مزامنة TTS",
         "erp_retry_sync": "إعادة المزامنة الآن",
@@ -503,18 +462,6 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "notif_documents_sync": "تنبيه: مجلد Documents متزامن مع OneDrive، لذا قد تخرج التقارير المصدّرة من الجهاز عبر المزامنة.",
         "pause_duration_minutes": "{minutes} دقيقة",
         "pause_duration_manual": "حتى الاستئناف اليدوي",
-
-        # Overtime Dialog
-        "ot_dialog_title": "BUSSMA_TTS — تنبيه ساعات العمل",
-        "ot_outside_hours": "أنت تعمل خارج ساعات العمل الرسمية.",
-        "ot_work_ended": "انتهت ساعات العمل الرسمية لهذا اليوم.",
-        "ot_prompt_record": "هل ترغب في تسجيل هذا الوقت كوقت إضافي (Overtime)؟",
-        "ot_yes": "نعم، سجّل كوقت إضافي",
-        "ot_no": "لا",
-        "ot_reason_label": "سبب العمل الإضافي (اختياري):",
-        "ot_reason_project": "إنجاز مشروع",
-        "ot_reason_emergency": "حالة طارئة",
-        "ot_reason_compensation": "تعويض ساعات",
 
         # Meeting Note Dialog
         "note_dialog_title": "انتهى الاجتماع",
@@ -723,19 +670,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
 # v1.3.2 additions (kept in one block so EN and AR stay symmetric)
 # ---------------------------------------------------------------------------
 TRANSLATIONS["en"].update({
-    "notif_meeting_overtime_accepted": "Meeting overtime accepted — the meeting counts as Overtime.",
-    "notif_meeting_overtime_declined": "Meeting recorded as Meeting only (not Worked or Overtime).",
-    "past_label_as_overtime": "Count as overtime",
-    "past_label_reason": "Overtime reason",
-    "lbl_overtime_timeout": "Overtime prompt timeout (seconds)",
+    "past_label_reason": "Reason",
     "dash_unclassified": "Unclassified meeting",
 })
 TRANSLATIONS["ar"].update({
-    "notif_meeting_overtime_accepted": "تم قبول الوقت الإضافي للاجتماع — يُحسب الاجتماع كوقت إضافي.",
-    "notif_meeting_overtime_declined": "تم تسجيل الاجتماع كاجتماع فقط (ليس عملًا ولا وقتًا إضافيًا).",
-    "past_label_as_overtime": "احتساب كوقت إضافي",
-    "past_label_reason": "سبب الوقت الإضافي",
-    "lbl_overtime_timeout": "مهلة تذكير الوقت الإضافي (بالثواني)",
+    "past_label_reason": "السبب",
     "dash_unclassified": "اجتماع غير مصنّف",
 })
 
@@ -750,141 +689,6 @@ TRANSLATIONS["ar"].update({
     "sec_language": "اللغة",
     "sec_update": "التحديث",
     "settings_lang_label": "لغة الواجهة:",
-})
-
-
-# FR-01.3 / Desktop Remote Overtime flow (Start / Stop / Auto clock-out).
-TRANSLATIONS["en"].update({
-    "action_stop_overtime": "Stop Overtime ({project})",
-    "remote_ot_dialog_title": "Start Remote Overtime",
-    "remote_ot_project_label": "Allowed project:",
-    "remote_ot_reason_label": "Reason (required):",
-    "remote_ot_no_projects": "No projects are available for remote work.",
-    "remote_ot_resume": "Continue the existing overtime request #{id} (do not create a new one)",
-    "remote_ot_start": "Start Overtime",
-    "remote_ot_cancel": "Cancel",
-    "remote_ot_loading": "Loading allowed projects...",
-    "remote_ot_submitting": "Creating the overtime request and clocking in...",
-    "remote_ot_reason_required": "Enter a reason before starting overtime.",
-    "remote_ot_project_required": "Select a project before starting overtime.",
-    "remote_ot_project_change_blocked": (
-        "You cannot change the project while an overtime session is active; stop overtime first."
-    ),
-    "overtime.project_switch_blocked": (
-        "You cannot switch to another project while a session is active. "
-        "Clock out of {project} first, then clock in again on the other project."
-    ),
-    "notif_project_switch_blocked_title": "Project change blocked",
-    "remote_ot_started": "Remote overtime started on {project}. Activity tracking is active.",
-    "remote_ot_stopped": "Overtime stopped and clocked out. Your activity was uploaded.",
-    "remote_ot_not_signed_in": "Sign in to the ERP server before starting overtime.",
-    "remote_ot_error_title": "Overtime Error",
-    "remote_ot_success_title": "Remote Overtime",
-    "remote_ot_quit_title": "Active Overtime Session",
-    "remote_ot_quit_message": (
-        "An overtime session is still active. Stop it and clock out before quitting?"
-    ),
-    "overtime.outside_window": (
-        "The overtime request is outside the allowed before/after shift window."
-    ),
-    "overtime.not_available_title": "Overtime Not Available",
-    "overtime.clocked_in_blocked": (
-        'You are clocked in on "{project}". Clock out first — an overtime request '
-        "starts a new session, and only one session can be open at a time."
-    ),
-    "overtime.working_hours_blocked": (
-        "This is working time: {projects}. Overtime is for the hours outside a "
-        "project's schedule, so clock in normally for the shift instead of "
-        "requesting overtime."
-    ),
-    "overtime.shift_window_blocked": (
-        "No project is close enough to its shift: {projects}. Overtime can be "
-        "requested from {before} hours before a shift starts until it starts, "
-        "and from its end until {after} hours after it."
-    ),
-    "overtime.no_shift": "There is no scheduled shift for today, so overtime cannot be started.",
-    "overtime.conflicting_attendance": (
-        "Another attendance session is already open. Close it before starting overtime."
-    ),
-    "overtime.work_type_mismatch": (
-        "This project is on-site only and does not support remote overtime from the desktop."
-    ),
-    "overtime.no_project_available": (
-        "The server is not offering any project for a remote overtime request right now."
-    ),
-    "overtime.reason_required": "A reason is required to start overtime.",
-    "overtime.in_progress": "An overtime request is already being sent. Please wait.",
-    "overtime.clock_in_blocked": "The server blocked clock-in on this overtime request.",
-    "overtime.project_closed": (
-        'The project "{project}" is archived and no longer accepts attendance. '
-        "Pick another project, or ask your manager to reactivate it."
-    ),
-    "overtime.generic": "The server rejected the overtime request ({code}): {message}",
-    "overtime.network_error": "The ERP server is unavailable. Your local data is safe; please try again.",
-})
-TRANSLATIONS["ar"].update({
-    "action_stop_overtime": "إيقاف الوقت الإضافي ({project})",
-    "remote_ot_dialog_title": "بدء وقت إضافي عن بُعد",
-    "remote_ot_project_label": "المشروع المسموح:",
-    "remote_ot_reason_label": "السبب (إجباري):",
-    "remote_ot_no_projects": "لا توجد مشاريع متاحة للعمل عن بُعد.",
-    "remote_ot_resume": "استكمال طلب الوقت الإضافي الحالي #{id} (بدون إنشاء طلب جديد)",
-    "remote_ot_start": "بدء الوقت الإضافي",
-    "remote_ot_cancel": "إلغاء",
-    "remote_ot_loading": "جارٍ تحميل المشاريع المسموحة...",
-    "remote_ot_submitting": "جارٍ إنشاء طلب الوقت الإضافي وتسجيل الحضور...",
-    "remote_ot_reason_required": "أدخل سببًا قبل بدء الوقت الإضافي.",
-    "remote_ot_project_required": "اختر مشروعًا قبل بدء الوقت الإضافي.",
-    "remote_ot_project_change_blocked": (
-        "لا يمكن تغيير المشروع أثناء جلسة وقت إضافي نشطة؛ أوقف الوقت الإضافي أولًا."
-    ),
-    "overtime.project_switch_blocked": (
-        "لا يمكن الانتقال لمشروع آخر أثناء جلسة نشطة. اعمل Clock-out من {project} أولًا، "
-        "ثم اعمل Clock-in من جديد على المشروع الآخر."
-    ),
-    "notif_project_switch_blocked_title": "تغيير المشروع مرفوض",
-    "remote_ot_started": "تم بدء الوقت الإضافي عن بُعد على مشروع {project}. التتبع نشط الآن.",
-    "remote_ot_stopped": "تم إيقاف الوقت الإضافي وتسجيل الخروج. تم رفع نشاطك.",
-    "remote_ot_not_signed_in": "سجّل الدخول إلى سيرفر ERP قبل بدء الوقت الإضافي.",
-    "remote_ot_error_title": "خطأ في الوقت الإضافي",
-    "remote_ot_success_title": "الوقت الإضافي عن بُعد",
-    "remote_ot_quit_title": "جلسة وقت إضافي نشطة",
-    "remote_ot_quit_message": "توجد جلسة وقت إضافي نشطة. هل تريد إيقافها وتسجيل الخروج قبل الإغلاق؟",
-    "overtime.outside_window": "طلب الوقت الإضافي خارج النافذة المسموحة قبل/بعد الشيفت.",
-    "overtime.not_available_title": "الوقت الإضافي غير متاح",
-    "overtime.clocked_in_blocked": (
-        'أنت مسجّل حضور على "{project}". سجّل الخروج أولًا — طلب الوقت الإضافي يفتح '
-        "جلسة جديدة، وجلسة واحدة فقط يمكن أن تكون مفتوحة في نفس الوقت."
-    ),
-    "overtime.working_hours_blocked": (
-        "أنت حاليًا داخل ساعات العمل الرسمية للمشاريع التالية:\n"
-        "{projects}\n\n"
-        "الوقت الإضافي مخصّص للساعات خارج جدول المشروع فقط، لذا سجّل حضورك "
-        "العادي للشيفت بدلًا من طلب وقت إضافي."
-    ),
-    "overtime.shift_window_blocked": (
-        "لا يمكنك بدء وقت إضافي الآن لأن الوقت الحالي خارج الفترة المسموحة لمشاريعك:\n"
-        "{projects}\n\n"
-        "يُسمح بطلب الوقت الإضافي قبل بداية الشيفت بـ {before} ساعة كحد أقصى، "
-        "أو بعد نهايته بـ {after} ساعة كحد أقصى."
-    ),
-    "overtime.no_shift": "لا يوجد شيفت مجدول اليوم، لذا لا يمكن بدء وقت إضافي.",
-    "overtime.conflicting_attendance": "توجد جلسة حضور مفتوحة بالفعل. أغلقها قبل بدء الوقت الإضافي.",
-    "overtime.work_type_mismatch": (
-        "هذا المشروع داخل المقر فقط ولا يدعم العمل الإضافي عن بُعد من التطبيق."
-    ),
-    "overtime.no_project_available": (
-        "الخادم مش بيقدّم أي مشروع لطلب أوفر تايم عن بُعد دلوقتي."
-    ),
-    "overtime.reason_required": "يلزم إدخال سبب لبدء الوقت الإضافي.",
-    "overtime.in_progress": "جارٍ إرسال طلب الوقت الإضافي بالفعل. يُرجى الانتظار.",
-    "overtime.clock_in_blocked": "منع السيرفر تسجيل الحضور على طلب الوقت الإضافي هذا.",
-    "overtime.project_closed": (
-        "المشروع «{project}» مؤرشف ولم يعد يقبل تسجيل الحضور. "
-        "اختر مشروعًا آخر، أو اطلب من مديرك إعادة تنشيطه."
-    ),
-    "overtime.generic": "رفض السيرفر طلب الوقت الإضافي ({code}): {message}",
-    "overtime.network_error": "سيرفر ERP غير متاح. بياناتك المحلية آمنة؛ يُرجى المحاولة مرة أخرى.",
 })
 
 
@@ -931,21 +735,10 @@ TRANSLATIONS["en"].update({
     "banner_retry_checking": "Checking...",
     "banner_retry_no_clockin": "Clock-in not found yet. Make sure you clocked in on the mobile app.",
     "banner_retry_network_error": "Could not reach the server. Please try again.",
+    "banner_not_signed_in": "Sign in to the ERP server before clocking in.",
     "banner_remote_active_title": "You are now working Remote",
     "banner_remote_active_project": "Project: {project}",
-    # A remote session on a no-shift day is overtime by the Server's rules;
-    # never call it an ordinary Remote clock-in and never offer Clock-in here.
-    "banner_remote_overtime_title": "You are working Remote Overtime",
-    "banner_remote_overtime_project": "Overtime project: {project}",
-    "banner_remote_overtime_message": (
-        "No shift is scheduled today, so the Server books this time as remote "
-        "overtime. A normal clock-in does not apply on a day off."
-    ),
-    "banner_remote_overtime_closed_title": "Your Remote Overtime was saved",
-    "banner_remote_overtime_closed_message": (
-        "No shift is scheduled today, so your work on {project} was booked as "
-        "remote overtime and saved. A normal clock-in does not apply on a day off."
-    ),
+    # Never offer a Clock-in button on the remote-active banner.
     "banner_remote_started_at": "Started at: {time}",
     "banner_duration": "Duration: {duration}",
     "banner_today": "Today: {duration}",
@@ -1000,19 +793,9 @@ TRANSLATIONS["ar"].update({
     "banner_retry_checking": "جاري التحقق...",
     "banner_retry_no_clockin": "لسه مفيش Clock-in. اتأكد إنك عملته على الموبايل.",
     "banner_retry_network_error": "تعذر الاتصال بالسيرفر. حاول تاني.",
+    "banner_not_signed_in": "سجّل الدخول إلى سيرفر ERP قبل عمل Clock-in.",
     "banner_remote_active_title": "أنت الآن تعمل Remote",
     "banner_remote_active_project": "المشروع: {project}",
-    "banner_remote_overtime_title": "أنت تعمل Remote Overtime",
-    "banner_remote_overtime_project": "مشروع الوقت الإضافي: {project}",
-    "banner_remote_overtime_message": (
-        "مفيش شيفت مجدول النهاردة، فالسيرفر هيحسب الوقت ده وقت إضافي (remote "
-        "overtime). الـ Clock-in العادي مش بيطبيق في يوم عطلة."
-    ),
-    "banner_remote_overtime_closed_title": "اتحفظ الـ Remote Overtime بتاعك",
-    "banner_remote_overtime_closed_message": (
-        "مفيش شيفت مجدول النهاردة، فشغلك على {project} اتحسب وقت إضافي (remote "
-        "overtime) واتحفظ. الـ Clock-in العادي مش بيطبيق في يوم عطلة."
-    ),
     "banner_remote_started_at": "بدأت من: {time}",
     "banner_duration": "المدة: {duration}",
     "banner_today": "اليوم: {duration}",

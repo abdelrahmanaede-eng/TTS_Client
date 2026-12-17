@@ -588,22 +588,29 @@ class TestTimelineBlockStyling(unittest.TestCase):
         self.assertEqual(status[0]["end_ts"], apps[0]["end_ts"])
 
     def test_every_emitted_type_has_a_css_rule_and_label(self):
-        """Guard: a future type must not render invisible or unlabelled."""
+        """Guard: a future type must not render invisible or unlabelled.
+
+        Overtime is parsed only so the Server's overtime blocks stay hidden in
+        the Summary/Timeline tabs (it is shown in the Official TTS Server tab),
+        so it is deliberately not drawn or labelled here.
+        """
         from time_tracker.reporting.dashboard_template import DASHBOARD_TEMPLATE
 
-        emitted = ("work", "meeting", "overtime", "unknown")
+        emitted = ("work", "meeting", "unknown")
         for segment_type in emitted:
             self.assertIn(
                 f".block-{segment_type} ",
                 DASHBOARD_TEMPLATE,
                 f"missing CSS rule for block-{segment_type}",
             )
-        for segment_type in ("work", "meeting", "overtime"):
+        for segment_type in ("work", "meeting"):
             self.assertIn(
                 f"{segment_type}: 'tip.",
                 DASHBOARD_TEMPLATE,
                 f"missing tooltip label for {segment_type}",
             )
+        # Overtime blocks are hidden, never painted in the first two tabs.
+        self.assertIn("overtime: true", DASHBOARD_TEMPLATE)
 
 
 class TestTimelineLabelsOnTabSwitch(unittest.TestCase):

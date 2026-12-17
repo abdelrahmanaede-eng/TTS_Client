@@ -17,7 +17,6 @@ from time_tracker.system.tts_api import (
     TrackerApiClient,
     TrackerApiError,
     TrackerHelloData,
-    TrackerOvertimeDecision,
     TrackerReauthenticationRequired,
     TrackerServerSettings,
     TrackerSessionClosed,
@@ -25,7 +24,6 @@ from time_tracker.system.tts_api import (
     local_time_zone_id,
     parse_hello,
     parse_day_final,
-    parse_overtime_decision,
     parse_session,
     parse_session_closed,
     parse_settings,
@@ -38,11 +36,10 @@ SESSION_CHANGED = "SessionChanged"
 SETTINGS_CHANGED = "SettingsChanged"
 RELOGIN_REQUIRED = "ReloginRequired"
 DAY_FINAL = "DayFinal"
-OVERTIME_REQUEST_CHANGED = "OvertimeRequestChanged"
 SESSION_CLOSED = "SessionClosed"
 #: Backoff for reconnecting to the hub. The last value repeats for ever: giving
-#: up after five attempts (1, 3, 5, 10, 15 s) left the Desktop with no overtime
-#: decisions and no close reasons after a deploy or a short outage until the
+#: up after five attempts (1, 3, 5, 10, 15 s) left the Desktop with no
+#: close reasons after a deploy or a short outage until the
 #: employee restarted it (INT-037). A minute is short enough to recover on its
 #: own and long enough not to hammer a Server that is down.
 RECONNECT_DELAYS_SECONDS = (1, 3, 5, 10, 15, 30, 60)
@@ -79,7 +76,6 @@ class TrackerSignalRClient:
         on_relogin_required: Callable[[str | None], None],
         on_status_changed: Callable[[str], None],
         on_day_final: Callable[[dict[str, Any]], None] | None = None,
-        on_overtime_request_changed: Callable[[TrackerOvertimeDecision], None] | None = None,
         on_session_closed: Callable[[TrackerSessionClosed], None] | None = None,
         connection_factory: ConnectionFactory | None = None,
         hello_timeout: int = HELLO_TIMEOUT_SECONDS,
@@ -92,7 +88,6 @@ class TrackerSignalRClient:
         self._on_relogin_required = on_relogin_required
         self._on_status_changed = on_status_changed
         self._on_day_final = on_day_final
-        self._on_overtime_request_changed = on_overtime_request_changed
         self._on_session_closed = on_session_closed
         self._connection_factory = connection_factory or self._build_connection
         self._hello_timeout = hello_timeout
@@ -122,11 +117,33 @@ class TrackerSignalRClient:
             self._closed_event.clear()
             self._retry_event.clear()
             self._worker = threading.Thread(
-                target=self._run,
+                target=self._run_guarded,
                 name="TrackerSignalR",
                 daemon=True,
             )
             self._worker.start()
+
+    def _run_guarded(self) -> None:
+        """Keep the SignalR worker alive through unexpected errors.
+
+        On 2026-12-10 an unhandled ``ValueError`` inside ``_run`` (a profile
+        without a device token during a token refresh) killed this thread for
+        the rest of the session. Every known failure is handled inside
+        ``_run``; this wrapper is the last line of defence so an unknown one
+        logs, backs off and retries instead of leaving the tray without live
+        Server updates until the employee restarts the app.
+        """
+        while not self._stop_event.is_set():
+            try:
+                self._run()
+                return
+            except Exception:
+                logger.exception(
+                    "TTS SignalR worker stopped by an unexpected error; reconnecting shortly."
+                )
+                self._set_status("disconnected")
+                if self._stop_event.wait(5.0):
+                    return
 
     def retry(self) -> None:
         self._retry_event.set()
@@ -190,22 +207,6 @@ class TrackerSignalRClient:
             handler(payload)
         except Exception:
             logger.exception("Could not apply a TTS DayFinal update.")
-
-    def handle_overtime_request_changed(self, arguments: Any) -> None:
-        """Validate and forward the Server's overtime decision (FR-17.7)."""
-        try:
-            value = _single_argument(arguments, OVERTIME_REQUEST_CHANGED)
-            decision = parse_overtime_decision(value)
-        except TrackerApiError as exc:
-            logger.warning("Ignoring invalid OvertimeRequestChanged payload: %s", exc.message)
-            return
-        handler = self._on_overtime_request_changed
-        if handler is None:
-            return
-        try:
-            handler(decision)
-        except Exception:
-            logger.exception("Could not apply a TTS OvertimeRequestChanged update.")
 
     def handle_session_closed(self, arguments: Any) -> None:
         """Validate and forward *why* a remote session ended (information only).
@@ -317,6 +318,19 @@ class TrackerSignalRClient:
                     # A transient outage must not cancel the reconnect. Try the
                     # current token and let _connect_with_auth_recovery() refresh
                     # it only if the hub actually rejects it.
+                except Exception as exc:
+                    # Any unexpected refresh failure (the 2026-12-10 ValueError
+                    # for a missing device token is now reported as a reauth,
+                    # but nothing here may ever kill the reconnect loop).
+                    logger.warning(
+                        "Could not refresh the TTS token before reconnecting: %s",
+                        exc,
+                        exc_info=True,
+                    )
+                    failures += 1
+                    first_connection = False
+                    self._set_status("disconnected")
+                    continue
 
             connected_at = time.monotonic()
             try:
@@ -417,7 +431,6 @@ class TrackerSignalRClient:
         connection.on(SETTINGS_CHANGED, self.handle_settings_changed)
         connection.on(RELOGIN_REQUIRED, self.handle_relogin_required)
         connection.on(DAY_FINAL, self.handle_day_final)
-        connection.on(OVERTIME_REQUEST_CHANGED, self.handle_overtime_request_changed)
         connection.on(SESSION_CLOSED, self.handle_session_closed)
         connection.on_close(self._closed_event.set)
         connection.on_error(self._on_hub_error)

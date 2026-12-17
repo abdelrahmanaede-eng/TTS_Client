@@ -49,7 +49,7 @@
 | `id` | INTEGER | **PRIMARY KEY AUTOINCREMENT** |
 | `start_ts` | INTEGER | NOT NULL |
 | `end_ts` | INTEGER | NULL — جلسة مفتوحة إذا كان NULL |
-| `session_type` | TEXT | NOT NULL — CHECK في: `meeting`, `overtime`, `break` |
+| `session_type` | TEXT | NOT NULL — CHECK في: `meeting`, `break` (قيمة `overtime` باقية في قيد الـCHECK للتوافق مع قواعد البيانات القديمة فقط؛ التطبيق لم يعد ينشئ جلسات overtime) |
 | `source` | TEXT | NOT NULL — CHECK في: `auto`, `tray`, `manual` |
 | `note` | TEXT | NULL |
 | `reason` | TEXT | NULL |
@@ -82,7 +82,7 @@
 |--------|-------|-------------------|
 | `date` | TEXT | **PRIMARY KEY** — `YYYY-MM-DD` |
 | `worked_sec` | INTEGER | NOT NULL DEFAULT `0` |
-| `overtime_sec` | INTEGER | NOT NULL DEFAULT `0` |
+| `overtime_sec` | INTEGER | NOT NULL DEFAULT `0` — عمود قديم للتوافق فقط؛ يُكتب دائماً `0` لأن الوقت الإضافي مملوك للخادم |
 | `meeting_sec` | INTEGER | NOT NULL DEFAULT `0` |
 | `break_sec` | INTEGER | NOT NULL DEFAULT `0` |
 | `target_sec` | INTEGER | NOT NULL DEFAULT `0` — عمود قديم للتوافق فقط؛ العميل لم يعد يحسب أو يخزّن أهدافاً (الأهداف مملوكة للخادم) ويُكتب `0` |

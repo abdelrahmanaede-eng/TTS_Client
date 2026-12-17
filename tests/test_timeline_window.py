@@ -456,8 +456,12 @@ class TestSegmentDrivenKpis(unittest.TestCase):
             "shift-seg-idle",
         ):
             self.assertNotIn(gone, template, f"break/idle surface survived: {gone}")
-        # A Server that still sends idle/break blocks cannot paint them back.
-        self.assertIn("const HIDDEN_BLOCK_TYPES = { break: true, inactive: true };", template)
+        # A Server that still sends idle/break/overtime blocks cannot paint
+        # them back (overtime is shown only in the Official TTS Server tab).
+        self.assertIn(
+            "const HIDDEN_BLOCK_TYPES = { break: true, inactive: true, overtime: true };",
+            template,
+        )
         self.assertIn("function isHiddenBlock", template)
         self.assertIn("const HIDDEN_LOG_CATEGORIES", template)
 
@@ -526,28 +530,39 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertNotIn("Meetings (in Worked)", template)
         self.assertNotIn("اجتماعات (ضمن العمل)", template)
 
-    def test_overtime_is_its_own_line(self) -> None:
-        """Owner rule (2026-12-12): "الوقت الإضافي ملهوش دعوة بالإجمالي".
+    def test_overtime_lives_only_in_the_official_tab(self) -> None:
+        """Owner rule (2026-12-17): overtime is mobile/Server-owned.
 
-        A day off makes every tracked minute overtime, but the Server keeps
-        ``overtimeMinutes`` at 0 until the request is approved — so the Summary
-        printed those minutes as Worked Time with the Overtime card at 0h 00m.
-        The sessions the Server typed `overtime` now move out of Worked at once.
+        The first two tabs (Summary, Timeline) no longer show overtime at all;
+        if the Server still sends it, the figure is displayed only in the last
+        tab (Official TTS Server).
         """
         template = self._html()
-        self.assertIn("function officialOvertimeSeconds", template)
-        self.assertIn("function overtimeSplit", template)
-        # Overtime is taken off the gross active total before Worked is
-        # printed, so it can never sit inside Worked Time.
-        self.assertIn("const grossSec = workedSec + approvedOtSec;", template)
-        self.assertIn("net.grossSec - net.meetingExcluded - otTotal", template)
-        # Read from the Official timeline's own sessions, never from segments'
-        # spans (a span carries the idle grace).
-        self.assertIn("session.activeMinutes", template)
-        self.assertIn("CURRENT_DATA.official_overtime_sec = officialOvertimeSeconds(json)", template)
-        # The Overtime card has a sub-line to say the time is not approved yet.
-        self.assertIn('id="kpi-sub-ot"', template)
-        self.assertIn('"kpi.overtime.sub.pending"', template)
+        # Summary/Timeline overtime surfaces are gone.
+        for gone in (
+            'id="kpi-val-ot"',
+            'id="kpi-sub-ot"',
+            'id="kpi-title-ot"',
+            "function overtimeSplit",
+            "function officialOvertimeSeconds",
+            '"kpi.overtime"',
+            '"kpi.overtime.sub.pending"',
+            '"legend.overtime"',
+            '"filter.overtime"',
+            '"metric.overtime"',
+            '"tip.overtime"',
+            '"segment-ot"',
+            ".bar-ot",
+            "overtime_sec",
+        ):
+            self.assertNotIn(gone, template, f"overtime surface survived: {gone}")
+        # The Official TTS Server tab keeps the Server's Overtime KPI.
+        self.assertIn('id="official-overtime"', template)
+        self.assertIn('"official.overtime"', template)
+        self.assertIn('"official.overtimeSub"', template)
+        self.assertIn("kpis.overtimeMinutes", template)
+        official_at = template.index('id="view-official"')
+        self.assertGreater(template.index('id="official-overtime"'), official_at)
 
     def test_the_day_says_what_is_awaiting_approval(self) -> None:
         """Owner report: "مش عارف إيه اللي لسه مستني الاعتماد وإيه اللي تمت الموافقة عليه".
@@ -560,14 +575,10 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertIn('id="pending-card"', template)
         self.assertIn("function renderPendingApprovals", template)
         self.assertIn("function approvalRows", template)
-        self.assertIn("let OFFICIAL_OVERTIME_REQUESTS = null;", template)
-        self.assertIn("OFFICIAL_OVERTIME_REQUESTS = Array.isArray(json.overtime_requests)", template)
-        # Every status gets its own badge, and a decision belongs to its day
-        # while a pending request is shown whatever day is open.
+        # Every status gets its own badge.
         for key in ('"pending.status.pending"', '"pending.status.approved"', '"pending.status.rejected"'):
             self.assertIn(key, template)
-        self.assertIn("if (!pending && workDate !== ACTIVE_DATE) return;", template)
-        # The remote sessions the project lead has not reviewed are listed too.
+        # The remote sessions the project lead has not reviewed are listed.
         self.assertIn("session.remoteApproval", template)
         # The card is pinned inside the Official panel: its rows come from
         # /api/official, so it renders beside the Server's figures the moment

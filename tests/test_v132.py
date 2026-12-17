@@ -98,7 +98,7 @@ class TestAutomaticAggregation(unittest.TestCase):
             self.assertIsNotNone(summary, d)
             assert summary is not None
             self.assertEqual(int(summary["worked_sec"]), raw[d].worked_seconds)
-            self.assertEqual(int(summary["overtime_sec"]), raw[d].overtime_seconds)
+            self.assertEqual(int(summary["overtime_sec"]), 0)
             self.assertEqual(int(summary["meeting_sec"]), raw[d].meeting_seconds)
             self.assertEqual(int(summary["break_sec"]), raw[d].break_seconds)
 

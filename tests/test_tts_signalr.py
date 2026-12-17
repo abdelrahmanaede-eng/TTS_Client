@@ -166,7 +166,6 @@ def test_initial_connection_uses_hub_url_bearer_and_invokes_hello(
         "SettingsChanged",
         "ReloginRequired",
         "DayFinal",
-        "OvertimeRequestChanged",
         "SessionClosed",
     }
     method, arguments = hub.invocations[0]
@@ -511,12 +510,10 @@ def test_mobile_clockout_notifies_only_after_server_confirms_capture_stopped(
     database = Database(tmp_path / "tracker.db")
     api_client = _ApiClient()
     closed_state = TrackerAttendanceState(
-        "clockedOut",
-        "attendance-1",
-        "2026-11-29T15:00:00Z",
-        False,
-        None,
-        "2026-11-29T15:00:01Z",
+        state="clockedOut",
+        attendance_id="attendance-1",
+        clock_out_at_utc="2026-11-29T15:00:00Z",
+        evaluated_at_utc="2026-11-29T15:00:01Z",
     )
     api_client.get_attendance_state = lambda: closed_state
     tracker = ActivityTracker(database, Config())
@@ -540,7 +537,10 @@ def test_mobile_clockout_notifies_only_after_server_confirms_capture_stopped(
     app._hello_received_monotonic = now
     app._settings_received_monotonic = now
     app._attendance_state = TrackerAttendanceState(
-        "clockedIn", "attendance-1", None, False, None, None
+        state="clockedIn",
+        attendance_id="attendance-1",
+        clock_out_at_utc=None,
+        evaluated_at_utc=None,
     )
     app._attendance_state_status = "ready"
     app._attendance_state_received_monotonic = now
@@ -592,12 +592,10 @@ def test_mobile_session_end_reports_recording_stopped_even_with_a_covering_shift
     database = Database(tmp_path / "tracker.db")
     api_client = _ApiClient()
     api_client.get_attendance_state = lambda: TrackerAttendanceState(
-        "clockedOut",
-        "attendance-1",
-        "2026-11-29T15:00:00Z",
-        False,
-        None,
-        "2026-11-29T15:00:01Z",
+        state="clockedOut",
+        attendance_id="attendance-1",
+        clock_out_at_utc="2026-11-29T15:00:00Z",
+        evaluated_at_utc="2026-11-29T15:00:01Z",
     )
     tracker = ActivityTracker(database, Config())
     app = tray.TrayApp(database, Config(), tracker, api_client=api_client)
@@ -623,7 +621,10 @@ def test_mobile_session_end_reports_recording_stopped_even_with_a_covering_shift
     app._hello_received_monotonic = now
     app._settings_received_monotonic = now
     app._attendance_state = TrackerAttendanceState(
-        "clockedIn", "attendance-1", None, False, None, None
+        state="clockedIn",
+        attendance_id="attendance-1",
+        clock_out_at_utc=None,
+        evaluated_at_utc=None,
     )
     app._attendance_state_status = "ready"
     app._attendance_state_received_monotonic = now
@@ -724,28 +725,6 @@ def test_session_closed_handler_forwards_the_reason() -> None:
 
     # A payload without an attendance id cannot be attributed to a session.
     client.handle_session_closed([{"closeReason": "adminOverride"}])
-    assert len(seen) == 1
-
-
-def test_overtime_request_changed_handler_forwards_a_parsed_decision() -> None:
-    """FR-17.7: the hub payload reaches the tray as a parsed decision."""
-    seen = []
-    client = tts_signalr.TrackerSignalRClient(
-        _ApiClient(),
-        on_hello=lambda _snapshot: None,
-        on_session_changed=lambda _session: None,
-        on_settings_changed=lambda _settings: None,
-        on_relogin_required=lambda _reason: None,
-        on_status_changed=lambda _status: None,
-        on_overtime_request_changed=seen.append,
-    )
-    client.handle_overtime_request_changed([{"requestId": 481, "status": "Approved"}])
-    assert [(decision.request_id, decision.status) for decision in seen] == [
-        ("481", "Approved")
-    ]
-
-    # A decision without a status cannot be announced.
-    client.handle_overtime_request_changed([{"requestId": 481}])
     assert len(seen) == 1
 
 

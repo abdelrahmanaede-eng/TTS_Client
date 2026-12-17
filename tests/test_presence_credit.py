@@ -161,7 +161,6 @@ class TestPresenceCreditIntervals(unittest.TestCase):
         # 20 minutes of meeting, no extra minutes added on top of it.
         self.assertEqual(m.meeting_seconds, 1200)
         self.assertEqual(m.worked_seconds, 1200)
-        self.assertEqual(m.overtime_seconds, 0)
 
     def test_day_rollover_splits_credit(self) -> None:
         d1 = date(2026, 11, 9)
@@ -181,31 +180,12 @@ class TestPresenceCreditIntervals(unittest.TestCase):
         self.assertEqual(total_duration_seconds(clip_intervals(credits, d1_start, d1_end)), 300)
         self.assertEqual(total_duration_seconds(clip_intervals(credits, d2_start, d2_end)), 0)
 
-        # Both days accept an overtime session at 00:00 so the credit is countable.
-        sessions = [
-            {
-                "start_ts": d1_start,
-                "end_ts": d2_start,
-                "session_type": "overtime",
-                "source": "tray",
-                "note": "",
-                "reason": "",
-            },
-            {
-                "start_ts": d2_start,
-                "end_ts": d2_start + 600,
-                "session_type": "overtime",
-                "source": "tray",
-                "note": "",
-                "reason": "",
-            },
-        ]
-        m1 = _metrics(d1, [before_midnight], sessions, credits)
-        m2 = _metrics(d2, [after_midnight], sessions, credits)
-        self.assertEqual(m1.overtime_seconds, 300)
-        # Day 2 keeps only the day-close tail of its own event inside the accepted
-        # overtime session (180 s), because no credit crosses midnight.
-        self.assertEqual(m2.overtime_seconds, 180)
+        # Each day counts only the activity that falls inside its own bounds:
+        # the 300 s credit on day 1 and day 2's own trailing grace (180 s).
+        m1 = _metrics(d1, [before_midnight], [], credits)
+        m2 = _metrics(d2, [after_midnight], [], credits)
+        self.assertEqual(m1.worked_seconds, 300)
+        self.assertEqual(m2.worked_seconds, 180)
 
     def test_app_usage_attributes_credit_to_confirming_app(self) -> None:
         d = date(2026, 11, 9)

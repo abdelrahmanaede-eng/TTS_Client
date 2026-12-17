@@ -148,8 +148,8 @@ def test_tray_menu_hides_retired_local_workflows(tmp_path) -> None:
         for label in labels
         for word in ("meeting", "break", "project", "export", "half-day")
     )
-    # The Server-driven overtime actions are the only overtime entry points.
-    assert any("overtime" in label for label in labels)
+    # Overtime is handled by the mobile app and the Server only: no tray entry.
+    assert not any("overtime" in label for label in labels)
 
 
 def test_a_blocked_remote_session_is_recorded_anyway(tmp_path) -> None:

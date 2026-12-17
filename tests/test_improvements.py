@@ -213,24 +213,6 @@ class TestProposal5TkinterFallbacksAndLogging(unittest.TestCase):
             self.assertEqual(res, 1)
             self.assertEqual(mb_mock.call_count, 1)
 
-    def test_show_overtime_prompt_fallback_when_tk_unavailable(self) -> None:
-        """When _tk_available is False, show_overtime_prompt_async invokes Win32 fallback."""
-        with mock.patch.object(dialogs, "_tk_available", False):
-            with mock.patch(
-                "time_tracker.ui.dialogs.win32_message_box", return_value=dialogs.IDYES
-            ) as win_box:
-                response_received: list[tuple[bool, str]] = []
-
-                def callback(accepted: bool, reason: str) -> None:
-                    response_received.append((accepted, reason))
-
-                dialogs.show_overtime_prompt_async("Outside hours", callback)
-                time.sleep(0.1)
-
-                self.assertEqual(win_box.call_count, 1)
-                self.assertEqual(len(response_received), 1)
-                self.assertTrue(response_received[0][0])
-
 
 if __name__ == "__main__":
     unittest.main()

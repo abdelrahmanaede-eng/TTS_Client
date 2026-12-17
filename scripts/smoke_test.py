@@ -318,7 +318,6 @@ def step_exports_and_dashboard(db: Database, config: Config, tmp: Path) -> None:
         for iso, payload in data["days"].items()
         if (payload.get("worked_hours") or 0)
         + (payload.get("meeting_hours") or 0)
-        + (payload.get("overtime_hours") or 0)
         > 0
     ]
     check("dashboard: no hours invented locally", not invented, str(invented[:3]))
@@ -331,19 +330,19 @@ def step_invariants(db: Database, config: Config) -> None:
 
     for d in days:
         m = get_day_metrics(db, config, d)
-        if min(m.worked_seconds, m.overtime_seconds, m.break_seconds, m.meeting_seconds) < 0:
+        if min(m.worked_seconds, m.break_seconds, m.meeting_seconds) < 0:
             negative_ok = False
             negative_detail.append(d.isoformat())
         span = 24 * 3600
-        if m.worked_seconds + m.overtime_seconds > span:
+        if m.worked_seconds > span:
             disjoint_ok = False
-            disjoint_detail.append(f"{d}: worked+ot > 24h")
-        if m.meeting_seconds > m.worked_seconds + m.overtime_seconds + m.unclassified_meeting_seconds:
+            disjoint_detail.append(f"{d}: worked > 24h")
+        if m.meeting_seconds > m.worked_seconds + m.unclassified_meeting_seconds:
             disjoint_ok = False
             disjoint_detail.append(f"{d}: meeting not covered")
 
     check("no negative durations", negative_ok, str(negative_detail))
-    check("worked/overtime/break pairwise disjoint (meeting covered)", disjoint_ok, str(disjoint_detail))
+    check("worked/break pairwise disjoint (meeting covered)", disjoint_ok, str(disjoint_detail))
 
     sessions = db.get_sessions_between(0, int(_at(date(2026, 11, 30), 0, 0).timestamp()))
     open_sessions = [s for s in sessions if s.get("end_ts") is None]

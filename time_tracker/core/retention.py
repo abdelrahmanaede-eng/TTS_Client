@@ -115,7 +115,7 @@ def has_summary(db: Database, d: date) -> bool:
 def day_has_raw_data(db: Database, d: date) -> bool:
     """True when the day still has raw input events on disk.
 
-    Sessions are deliberately not checked: the purge keeps meeting/break/overtime
+    Sessions are deliberately not checked: the purge keeps meeting/break
     sessions forever, so their presence cannot tell us whether a day was already
     aggregated.
     """
@@ -126,10 +126,9 @@ def day_has_raw_data(db: Database, d: date) -> bool:
 def metrics_from_summary(config: Config, d: date, summary: dict[str, Any]) -> DayMetrics:
     """Rebuild a :class:`DayMetrics` object from an aggregated summary row."""
     worked = int(summary.get("worked_sec") or 0)
-    overtime = int(summary.get("overtime_sec") or 0)
     meeting = int(summary.get("meeting_sec") or 0)
     break_seconds = int(summary.get("break_sec") or 0)
-    has_activity = bool(worked or overtime or meeting or break_seconds)
+    has_activity = bool(worked or meeting or break_seconds)
     # ``target_sec`` is a legacy summary column; the client no longer computes
     # or displays work targets (the Server owns them).
     return DayMetrics(
@@ -139,7 +138,6 @@ def metrics_from_summary(config: Config, d: date, summary: dict[str, Any]) -> Da
         first_activity_ts=None,
         last_activity_ts=None,
         worked_seconds=worked,
-        overtime_seconds=overtime,
         meeting_seconds=meeting,
         break_seconds=break_seconds,
         unclassified_meeting_seconds=int(summary.get("unclassified_meeting_sec") or 0),
@@ -317,7 +315,8 @@ def aggregate_day(db: Database, config: Config, d: date, recompute: bool = False
     db.upsert_daily_summary(
         summary_date=d,
         worked_sec=metrics.worked_seconds,
-        overtime_sec=metrics.overtime_seconds,
+        # Legacy schema column: overtime is Server-owned and never stored here.
+        overtime_sec=0,
         meeting_sec=metrics.meeting_seconds,
         break_sec=metrics.break_seconds,
         target_sec=0,  # legacy column; targets are Server-owned
@@ -330,7 +329,6 @@ def aggregate_day(db: Database, config: Config, d: date, recompute: bool = False
     return {
         "date": d,
         "worked_sec": metrics.worked_seconds,
-        "overtime_sec": metrics.overtime_seconds,
         "meeting_sec": metrics.meeting_seconds,
         "break_sec": metrics.break_seconds,
         "unclassified_meeting_sec": metrics.unclassified_meeting_seconds,
@@ -453,7 +451,6 @@ class PeriodTotals:
     start: date
     end: date
     worked_sec: int = 0
-    overtime_sec: int = 0
     meeting_sec: int = 0
     break_sec: int = 0
     days_with_data: int = 0
@@ -471,9 +468,6 @@ class PeriodTotals:
             "worked_sec": self.worked_sec,
             "worked_hours": round(self.worked_sec / 3600.0, 2),
             "worked_formatted": format_duration_hm(self.worked_sec),
-            "overtime_sec": self.overtime_sec,
-            "overtime_hours": round(self.overtime_sec / 3600.0, 2),
-            "overtime_formatted": format_duration_hm(self.overtime_sec),
             "meeting_sec": self.meeting_sec,
             "meeting_hours": round(self.meeting_sec / 3600.0, 2),
             "meeting_formatted": format_duration_hm(self.meeting_sec),
@@ -589,10 +583,9 @@ def period_totals(
             )
 
         totals.worked_sec += metrics.worked_seconds
-        totals.overtime_sec += metrics.overtime_seconds
         totals.meeting_sec += metrics.meeting_seconds
         totals.break_sec += metrics.break_seconds
-        if metrics.worked_seconds or metrics.overtime_seconds or metrics.meeting_seconds:
+        if metrics.worked_seconds or metrics.meeting_seconds:
             totals.days_with_data += 1
 
         for item in app_items:
@@ -652,7 +645,6 @@ def build_comparison(
             "previous": previous.to_dict(),
             "delta": {
                 "worked_pct": percent_delta(current.worked_sec, previous.worked_sec),
-                "overtime_pct": percent_delta(current.overtime_sec, previous.overtime_sec),
                 "meeting_pct": percent_delta(current.meeting_sec, previous.meeting_sec),
                 "break_pct": percent_delta(current.break_sec, previous.break_sec),
             },
@@ -673,13 +665,13 @@ def _session_usage_key(
 ) -> str:
     """Grouping key for a session row, which only stores the legacy local id.
 
-    Sessions (meeting / overtime) are written with ``project_id`` only, while
-    Remote Work events carry the canonical ``remote_project_id``. Attributing
-    sessions straight to ``l:<local id>`` would therefore split one logical
-    project into two report rows: one with worked time under ``r:`` and one
-    with meeting/overtime under ``l:``. Resolve the local id through the
-    projects cache first so both land in the same bucket. Rows that are truly
-    local-only (never synced, or archived off the Server) keep the ``l:`` key.
+    Sessions (meetings) are written with ``project_id`` only, while Remote Work
+    events carry the canonical ``remote_project_id``. Attributing sessions
+    straight to ``l:<local id>`` would therefore split one logical project into
+    two report rows: one with worked time under ``r:`` and one with meeting time
+    under ``l:``. Resolve the local id through the projects cache first so both
+    land in the same bucket. Rows that are truly local-only (never synced, or
+    archived off the Server) keep the ``l:`` key.
     """
     if project_id is None:
         return UNASSIGNED_KEY
@@ -702,7 +694,7 @@ def project_breakdown(
     start: date,
     end: date,
 ) -> list[dict[str, Any]]:
-    """Worked / meeting / overtime per project for a date range."""
+    """Worked / meeting per project for a date range."""
     all_projects = db.list_projects(include_archived=True)
     projects = {int(p["id"]): p for p in all_projects}
     # Server id -> cache row. `remote_id` is TEXT; keys are normalised the same
@@ -713,7 +705,6 @@ def project_breakdown(
 
     worked: dict[str, int] = {}
     meeting: dict[str, int] = {}
-    overtime: dict[str, int] = {}
     sessions_count: dict[str, int] = {}
 
     # PERF-03: fetch the range's raw data once and bucket by day in memory.
@@ -775,7 +766,7 @@ def project_breakdown(
                 continue
             # Sessions only carry the legacy local id. Resolve it through the
             # cache so a project that exists on the Server reports as ONE row
-            # (its `r:` bucket) instead of splitting meeting/overtime into a
+            # (its `r:` bucket) instead of splitting meeting time into a
             # second `l:` row with no worked time. Only genuinely legacy rows
             # (no cached Server id) stay in the `l:` namespace.
             key = _session_usage_key(pid, projects)
@@ -784,12 +775,9 @@ def project_breakdown(
             if session_type == "meeting":
                 meeting[key] = meeting.get(key, 0) + dur
                 sessions_count[key] = sessions_count.get(key, 0) + 1
-            elif session_type == "overtime":
-                overtime[key] = overtime.get(key, 0) + dur
-                sessions_count[key] = sessions_count.get(key, 0) + 1
 
     rows: list[dict[str, Any]] = []
-    for key in set(worked) | set(meeting) | set(overtime):
+    for key in set(worked) | set(meeting):
         remote_id: str | None = None
         project_id: int | None = None
 
@@ -836,7 +824,6 @@ def project_breakdown(
                 "name": name,
                 "worked_sec": worked.get(key, 0),
                 "meeting_sec": meeting.get(key, 0),
-                "overtime_sec": overtime.get(key, 0),
                 "sessions": sessions_count.get(key, 0),
             }
         )
@@ -845,7 +832,6 @@ def project_breakdown(
     for row in rows:
         row["worked_hours"] = round(int(row["worked_sec"]) / 3600.0, 2)
         row["meeting_hours"] = round(int(row["meeting_sec"]) / 3600.0, 2)
-        row["overtime_hours"] = round(int(row["overtime_sec"]) / 3600.0, 2)
         row["worked_formatted"] = format_duration_hm(int(row["worked_sec"]))
         row["percentage"] = round((int(row["worked_sec"]) / total_worked) * 100.0, 1) if total_worked else 0.0
 

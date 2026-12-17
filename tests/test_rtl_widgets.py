@@ -42,9 +42,9 @@ class TestRtlWiring(unittest.TestCase):
 
         self.assertIsNone(re.search(r"(?<!t)tk\.Checkbutton\(", SOURCE))
         self.assertIsNone(re.search(r"(?<!t)tk\.Radiobutton\(", SOURCE))
-        # The settings feature checkboxes were retired (always-on policy), so
-        # the factory call count dropped from 7 to 6.
-        self.assertGreaterEqual(SOURCE.count('make_selection_widget('), 6)
+        # The settings feature checkboxes and the overtime dialogs were retired,
+        # so the factory call count dropped from 7 to 4.
+        self.assertGreaterEqual(SOURCE.count('make_selection_widget('), 4)
 
     def test_settings_dialog_builds_with_factory(self) -> None:
         start = SOURCE.index("def show_settings_dialog_async(")

@@ -6,7 +6,6 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 from time_tracker.core.remote_eligibility import (
-    OvertimeRequest,
     evaluate_capture_policy,
     evaluate_capture_eligibility,
     parse_utc,
@@ -44,66 +43,11 @@ def test_active_mobile_clock_in_authorizes_without_shift() -> None:
     assert result.reason == "attendance"
 
 
-def test_pending_overtime_request_inside_its_interval_authorizes() -> None:
-    request = OvertimeRequest(
-        "ot-1",
-        NOW - timedelta(minutes=30),
-        NOW + timedelta(minutes=30),
-        "pending",
-    )
-    result = evaluate_capture_eligibility(NOW, overtime_requests=[request])
-    assert result.eligible is True
-    assert result.reason == "overtime"
-    assert result.overtime_request_id == "ot-1"
-
-
-def test_approved_overtime_request_authorizes() -> None:
-    request = OvertimeRequest(
-        "ot-2",
-        NOW - timedelta(minutes=30),
-        NOW + timedelta(minutes=30),
-        "approved",
-    )
-    assert evaluate_capture_eligibility(NOW, overtime_requests=[request]).eligible is True
-
-
-def test_server_overtime_eligibility_authorizes_only_when_server_says_it_is_usable() -> None:
-    active = evaluate_capture_eligibility(
-        NOW,
-        server_overtime_active=True,
-        server_overtime_request_id="ot-3",
-    )
-    assert active.eligible is True
-    assert active.reason == "overtime"
-    assert active.overtime_request_id == "ot-3"
-
-    inactive = evaluate_capture_eligibility(NOW, server_overtime_active=False)
-    assert inactive.eligible is False
-
-
-def test_rejected_cancelled_expired_and_future_requests_do_not_authorize() -> None:
-    window = (NOW - timedelta(minutes=30), NOW + timedelta(minutes=30))
-    for status in ("rejected", "cancelled", "expired", "declined"):
-        request = OvertimeRequest("ot", window[0], window[1], status)
-        result = evaluate_capture_eligibility(NOW, overtime_requests=[request])
-        assert result.eligible is False, status
-
-    future = OvertimeRequest(
-        "ot-future",
-        NOW + timedelta(minutes=10),
-        NOW + timedelta(minutes=70),
-        "pending",
-    )
-    result = evaluate_capture_eligibility(NOW, overtime_requests=[future])
-    assert result.eligible is False
-    assert result.overtime_active is False
-
-
 def test_no_authoritative_source_means_no_tracking() -> None:
     result = evaluate_capture_eligibility(NOW)
     assert result.eligible is False
     assert result.reason is None
-    assert (result.shift_active, result.attendance_active, result.overtime_active) == (False, False, False)
+    assert (result.shift_active, result.attendance_active) == (False, False)
 
 
 def test_naive_timestamps_are_not_interpreted() -> None:

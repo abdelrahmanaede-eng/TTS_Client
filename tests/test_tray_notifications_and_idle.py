@@ -14,12 +14,10 @@ from time_tracker.localization.i18n import t
 from time_tracker.system.tts_api import (
     TrackerAttendanceState,
     TrackerHelloData,
-    TrackerOvertimeDecision,
     TrackerServerSettings,
     TrackerSessionClosed,
     TrackerShift,
     TrackerWorkSession,
-    parse_overtime_decision,
     parse_session,
 )
 from time_tracker.ui.tray import TrayApp, clockout_message
@@ -149,8 +147,6 @@ def test_tray_emits_remote_active_and_clockout_fallback_notifications(tmp_path: 
         state="clocked_out",
         attendance_id="att-42",
         clock_out_at_utc=_iso_offset(-5),
-        can_clock_in_with_overtime=False,
-        overtime_request_id=None,
         evaluated_at_utc=_iso_offset(0),
     )
     tray._apply_attendance_clock(state, authoritative=True)
@@ -171,8 +167,6 @@ def test_tray_auto_clockout_notification_is_distinct_from_mobile_clockout(tmp_pa
             state="clocked_out",
             attendance_id="att-99",
             clock_out_at_utc=_iso_offset(-5),
-            can_clock_in_with_overtime=False,
-            overtime_request_id=None,
             evaluated_at_utc=_iso_offset(0),
             close_reason="autoClockOut",
         ),
@@ -190,8 +184,6 @@ def test_tray_auto_clockout_notification_is_distinct_from_mobile_clockout(tmp_pa
             state="clocked_out",
             attendance_id="att-100",
             clock_out_at_utc=_iso_offset(-1),
-            can_clock_in_with_overtime=False,
-            overtime_request_id=None,
             evaluated_at_utc=_iso_offset(0),
         ),
         authoritative=True,
@@ -220,7 +212,7 @@ def test_parse_session_reads_optional_close_reason_and_stays_backward_compatible
     assert parsed_legacy is not None and parsed_legacy.close_reason is None
 
 
-def test_tray_emits_missing_clockin_outside_shift_and_overtime_notifications(tmp_path: Path) -> None:
+def test_tray_emits_missing_clockin_and_outside_shift_notifications(tmp_path: Path) -> None:
     tray, _, notifications = _make_tray(tmp_path)
     now_mono = time.monotonic()
     settings = TrackerServerSettings(
@@ -255,8 +247,6 @@ def test_tray_emits_missing_clockin_outside_shift_and_overtime_notifications(tmp
         state="none",
         attendance_id=None,
         clock_out_at_utc=None,
-        can_clock_in_with_overtime=False,
-        overtime_request_id=None,
         evaluated_at_utc=_iso_offset(0),
     )
     tray._evaluate_capture_eligibility()
@@ -265,7 +255,7 @@ def test_tray_emits_missing_clockin_outside_shift_and_overtime_notifications(tmp
         (t("notif_missing_clockin", "en"), t("notif_missing_clockin_title", "en"))
     ]
 
-    # 2) Outside shift without clock-in + active overtime request -> Outside Shift + Overtime.
+    # 2) Outside shift without clock-in -> Outside Shift notification.
     notifications.clear()
     tray._server_snapshot = TrackerHelloData(
         session=None,
@@ -286,21 +276,6 @@ def test_tray_emits_missing_clockin_outside_shift_and_overtime_notifications(tmp
         state="none",
         attendance_id=None,
         clock_out_at_utc=None,
-        can_clock_in_with_overtime=True,
-        overtime_request_id="ot-99",
-        evaluated_at_utc=_iso_offset(0),
-    )
-    tray._evaluate_capture_eligibility()
-    assert (t("notif_overtime_active", "en", request_id="ot-99"), t("notif_overtime_active_title", "en")) in notifications
-
-    # 3) Outside shift without overtime -> Outside Shift notification.
-    notifications.clear()
-    tray._attendance_state = TrackerAttendanceState(
-        state="none",
-        attendance_id=None,
-        clock_out_at_utc=None,
-        can_clock_in_with_overtime=False,
-        overtime_request_id=None,
         evaluated_at_utc=_iso_offset(0),
     )
     tray._evaluate_capture_eligibility()
@@ -325,60 +300,6 @@ def test_tray_emits_connection_lost_notification_once_on_disconnect(tmp_path: Pa
     assert notifications == [
         (t("notif_connection_lost", "en"), t("notif_connection_lost_title", "en"))
     ]
-
-
-def test_overtime_decision_notifies_once_per_request_and_status(tmp_path: Path) -> None:
-    """FR-17.7: the Server decides; the Desktop announces it exactly once."""
-    tray, _, notifications = _make_tray(tmp_path)
-    tray._on_signalr_overtime_request_changed(
-        TrackerOvertimeDecision(request_id="481", status="Approved")
-    )
-    # A replayed decision (reconnect, duplicate Server event) stays silent.
-    tray._on_signalr_overtime_request_changed(
-        TrackerOvertimeDecision(request_id="481", status="approved")
-    )
-    assert notifications == [
-        (
-            t("notif_overtime_approved", "en", request_id="481"),
-            t("notif_overtime_approved_title", "en"),
-        )
-    ]
-
-    notifications.clear()
-    tray._on_signalr_overtime_request_changed(
-        TrackerOvertimeDecision(request_id="481", status="Rejected")
-    )
-    assert notifications == [
-        (
-            t("notif_overtime_rejected", "en", request_id="481"),
-            t("notif_overtime_rejected_title", "en"),
-        )
-    ]
-
-    # Pending is not a decision and must not be announced.
-    notifications.clear()
-    tray._on_signalr_overtime_request_changed(
-        TrackerOvertimeDecision(request_id="482", status="Pending")
-    )
-    assert notifications == []
-
-
-def test_parse_overtime_decision_reads_optional_review_fields() -> None:
-    parsed = parse_overtime_decision(
-        {
-            "requestId": 481,
-            "status": "Approved",
-            "reviewedAtUtc": "2026-12-02T09:00:00Z",
-            "reason": "Approved by PM",
-        }
-    )
-    assert parsed.request_id == "481"
-    assert parsed.status == "Approved"
-    assert parsed.reviewed_at_utc == "2026-12-02T09:00:00.000Z"
-    assert parsed.reason == "Approved by PM"
-
-    minimal = parse_overtime_decision({"requestId": "482", "status": "Rejected"})
-    assert minimal.reviewed_at_utc is None and minimal.reason is None
 
 
 # ---------------------------------------------------------------------------
@@ -487,19 +408,6 @@ def test_hello_last_closed_session_records_the_server_clock_out(tmp_path: Path) 
     assert tray.db.get_remote_work_session_windows(start - 60, end + 60) == [(start, end)]
 
 
-def test_replayed_overtime_decisions_are_announced_once_across_restarts(tmp_path: Path) -> None:
-    tray, _tracker, notifications = _make_tray(tmp_path)
-    decision = TrackerOvertimeDecision(request_id="481", status="Rejected")
-
-    tray._announce_overtime_decisions((decision,))
-    assert len(notifications) == 1
-
-    # Same Hello replayed on the next start: the key was persisted, so silence.
-    restarted, _tracker2, restarted_notifications = _make_tray(tmp_path)
-    restarted._announce_overtime_decisions((decision,))
-    assert restarted_notifications == []
-
-
 # ---------------------------------------------------------------------------
 # End of the work day (2026-12-10: "tell me the time is over")
 # ---------------------------------------------------------------------------
@@ -549,18 +457,6 @@ def test_work_time_over_is_silent_when_nothing_was_open(tmp_path: Path) -> None:
         capture_allowed=False,
         remote_session_active=False,
         attendance_active=False,
-    )
-    assert notifications == []
-
-
-def test_work_time_over_is_silent_during_approved_overtime(tmp_path: Path) -> None:
-    tray, _tracker, notifications = _make_tray(tmp_path)
-    tray._notify_shift_end(
-        shift_end=_ended(),
-        capture_allowed=True,
-        remote_session_active=True,
-        attendance_active=True,
-        overtime_active=True,
     )
     assert notifications == []
 
@@ -682,7 +578,6 @@ def test_the_outside_shift_toast_does_not_repeat_the_work_time_over_message(
     result = MagicMock()
     result.shift_active = False
     result.attendance_active = False
-    result.overtime_active = False
     result.eligible = False
     result.reason = None
     tray._notify_eligibility_transitions(

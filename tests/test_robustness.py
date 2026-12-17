@@ -102,35 +102,6 @@ class TestDayAndClockChanges(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmp_dir.cleanup()
 
-    def test_overtime_session_closes_at_day_change(self) -> None:
-        start_ts = int(self.env.get_time())
-        self.db.start_session("overtime", "auto", start_ts, reason="Stayed late")
-
-        self.tracker._tick()  # registers the day / keeps the open session
-        open_session = self.db.get_open_session("overtime")
-        self.assertIsNotNone(open_session)
-
-        self.env.advance(11 * 60)  # crosses midnight
-        self.tracker._tick()
-
-        self.assertIsNone(self.db.get_open_session("overtime"))
-        sessions = self.db.get_sessions_between(start_ts - 60, int(self.env.get_time()) + 60)
-        self.assertEqual(len(sessions), 1)
-        self.assertEqual(sessions[0]["session_type"], "overtime")
-        self.assertLessEqual(sessions[0]["end_ts"], _ts(date(2026, 11, 10), 0, 1))
-
-    def test_sleep_wake_clock_jump_closes_overtime_at_last_input(self) -> None:
-        start_ts = int(self.env.get_time())
-        self.db.start_session("overtime", "auto", start_ts, reason="Late work")
-        self.tracker._tick()
-
-        self.env.advance(400)  # no input for 6.7 minutes after wake-up
-        self.tracker._tick()
-
-        self.assertIsNone(self.db.get_open_session("overtime"))
-        sessions = self.db.get_sessions_between(start_ts - 60, int(self.env.get_time()) + 300)
-        self.assertEqual(sessions[0]["end_ts"], start_ts)
-
 
 class TestMeetingOverlappingBreak(unittest.TestCase):
     def test_meeting_time_is_not_double_counted_in_break(self) -> None:
@@ -165,7 +136,6 @@ class TestMeetingOverlappingBreak(unittest.TestCase):
         # inside the meeting, so nothing is reported as Break.
         self.assertEqual(m.break_seconds, 0)
         self.assertEqual(m.worked_seconds, 1800)
-        self.assertEqual(m.overtime_seconds, 0)
 
 
 class TestStartupCleanup(unittest.TestCase):
@@ -174,7 +144,7 @@ class TestStartupCleanup(unittest.TestCase):
             db = Database(Path(tmp) / "data.db")
             old_start = int(datetime(2026, 11, 9, 9, 0).timestamp())
             db.start_session("meeting", "tray", old_start)
-            db.start_session("overtime", "tray", old_start)
+            db.start_session("break", "tray", old_start)
             self.assertIsNotNone(db.get_open_session("meeting"))
 
             tracker = ActivityTracker(db, Config(active_check_enabled=False))
@@ -183,7 +153,7 @@ class TestStartupCleanup(unittest.TestCase):
                 tracker.stop()
 
             self.assertIsNone(db.get_open_session("meeting"))
-            self.assertIsNone(db.get_open_session("overtime"))
+            self.assertIsNone(db.get_open_session("break"))
             sessions = db.get_sessions_between(old_start - 60, old_start + 60)
             self.assertEqual(len(sessions), 2)
             for session in sessions:

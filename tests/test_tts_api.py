@@ -135,8 +135,7 @@ def test_get_attendance_state_parses_active_clock_in_and_overtime(monkeypatch: p
     assert request.full_url == "https://apiv2.bussma.com/api/Attendance/state"
     assert request.get_method() == "GET"
     assert state.attendance_active is True
-    assert state.can_clock_in_with_overtime is True
-    assert state.overtime_request_id == "456"
+    assert state.attendance_id == "123"
 
 
 def test_get_tracker_timeline_fetches_the_requested_day_and_parses_finality(
@@ -753,90 +752,6 @@ def test_is_on_site_covers_the_plan_and_the_flexible_on_site_flag() -> None:
     # A Server that sends no work type at all is not read as on site.
     assert option(work_type="").is_on_site is False
 
-
-def test_create_overtime_request_sends_documented_payload(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured = _capture(monkeypatch, {
-        "id": 456,
-        "category": "afterShift",
-        "status": "pending",
-        "reason": "Deploy hotfix",
-        "createdAtUtc": "2026-11-30T14:00:00Z",
-        "canClockIn": True,
-        "attendanceId": None,
-        "projectId": 123,
-        "workDate": "2026-11-30",
-        "workType": "remote",
-    })
-
-    result = tts_api.TrackerApiClient(_session()).create_overtime_request(123, "  Deploy hotfix  ")
-
-    request = captured["request"]
-    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/overtime-requests"
-    assert request.get_method() == "POST"
-    assert json.loads(request.data) == {"reason": "Deploy hotfix", "projectId": 123}
-    assert result.request_id == 456
-    assert result.can_clock_in is True
-    assert result.work_type == "remote"
-
-
-def test_create_overtime_request_rejects_empty_reason_without_network() -> None:
-    with pytest.raises(tts_api.TrackerApiError) as raised:
-        tts_api.TrackerApiClient(_session()).create_overtime_request(123, "   ")
-    assert raised.value.code == "overtime.reason_required"
-
-
-@pytest.mark.parametrize("code", [
-    "overtime.outside_window",
-    "overtime.work_type_mismatch",
-    "overtime.conflicting_attendance",
-])
-def test_overtime_server_error_codes_are_propagated(
-    monkeypatch: pytest.MonkeyPatch, code: str
-) -> None:
-    def fake_urlopen(request: object, timeout: int) -> None:
-        raise HTTPError(
-            request.full_url,
-            400,
-            "Bad Request",
-            None,
-            io.BytesIO(json.dumps({"code": code, "detail": "Rejected"}).encode("utf-8")),
-        )
-
-    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
-    with pytest.raises(tts_api.TrackerApiError) as raised:
-        tts_api.TrackerApiClient(_session()).create_overtime_request(123, "reason")
-    assert raised.value.code == code
-    assert raised.value.message == "Rejected"
-
-
-def test_clock_in_remote_overtime_sends_payload_and_parses_attendance_id(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    captured = _capture(monkeypatch, {
-        "success": True,
-        "attendanceId": 900,
-        "projectId": 123,
-        "message": None,
-    })
-
-    result = tts_api.TrackerApiClient(_session()).clock_in_remote_overtime(123, 456)
-
-    request = captured["request"]
-    assert request.full_url == "https://apiv2.bussma.com/api/Attendance/WorkFromHome"
-    assert request.get_method() == "POST"
-    # `userId` is mandatory: the Server's DTO declares a non-nullable `UserId`,
-    # so [ApiController] refuses a body without it (INT-005, DECISIONS §64).
-    assert json.loads(request.data) == {
-        "projectId": 123,
-        "overtimeRequestId": 456,
-        "userId": "employee-1",
-    }
-    assert result.success is True
-    assert result.attendance_id == "900"
-
-
 def test_clock_out_remote_sends_full_payload(monkeypatch: pytest.MonkeyPatch) -> None:
     captured = _capture(monkeypatch, {
         "success": True,
@@ -856,7 +771,7 @@ def test_clock_out_remote_sends_full_payload(monkeypatch: pytest.MonkeyPatch) ->
         "isWorkFromHome": True,
         "latitude": 0,
         "longitude": 0,
-        "reason": "Stopped overtime from TTS Desktop",
+        "reason": "Clocked out from TTS Desktop",
         # Mandatory: the Server's DTO declares a non-nullable `UserId`, so
         # [ApiController] refuses a body without it (DECISIONS §64).
         "userId": "employee-1",
@@ -1376,48 +1291,3 @@ def test_employee_display_name_is_not_requested_without_a_user_id(
     without_id = TrackerAuthSession(session.profile, "access-token", None, None, "Employee One", session.email)
 
     assert tts_api.TrackerApiClient(without_id).get_employee_display_name() is None
-
-
-def test_list_my_overtime_requests_reads_the_employees_own_week(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The dashboard's Approvals card needs the requests and their status."""
-    captured: dict[str, object] = {}
-    response = [
-        {"id": 105, "status": "Pending", "category": "OvertimeDayOff", "workDate": "2026-12-12"},
-        {"id": 106, "status": "Approved", "category": "OvertimeDayOff", "workDate": "2026-12-12"},
-        "not-a-row",
-    ]
-
-    def fake_urlopen(request: object, timeout: int) -> _Response:
-        captured["request"] = request
-        return _Response(response)
-
-    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
-
-    rows = tts_api.TrackerApiClient(_session()).list_my_overtime_requests(
-        date(2026, 12, 5), date(2026, 12, 12)
-    )
-
-    request = captured["request"]
-    assert request.full_url == (
-        "https://apiv2.bussma.com/api/Attendance/overtime-requests/me"
-        "?from=2026-12-05&to=2026-12-12"
-    )
-    assert request.get_method() == "GET"
-    # Unreadable entries are dropped, never raised.
-    assert [row["id"] for row in rows] == [105, 106]
-
-
-def test_list_my_overtime_requests_unwraps_a_wrapped_reply(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    def fake_urlopen(request: object, timeout: int) -> _Response:
-        return _Response({"items": [{"id": 7, "status": "Rejected"}]})
-
-    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
-
-    rows = tts_api.TrackerApiClient(_session()).list_my_overtime_requests(
-        date(2026, 12, 12), date(2026, 12, 12)
-    )
-    assert rows == [{"id": 7, "status": "Rejected"}]

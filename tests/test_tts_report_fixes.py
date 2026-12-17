@@ -359,8 +359,12 @@ def test_hello_without_days_still_parses() -> None:
     assert parse_hello(payload).days == ()
 
 
-def test_hello_parses_the_last_closed_session_and_recent_decisions() -> None:
-    """2026-12-02 contract: Hello replays the last close and overtime decisions."""
+def test_hello_parses_the_last_closed_session_and_ignores_overtime_decisions() -> None:
+    """2026-12-02 contract: Hello replays the last close.
+
+    Overtime is mobile/Server-owned now: a ``recentOvertimeDecisions`` list in
+    the payload is ignored instead of parsed.
+    """
     payload = {
         "session": None,
         "settings": {
@@ -394,8 +398,7 @@ def test_hello_parses_the_last_closed_session_and_recent_decisions() -> None:
     assert hello.last_closed_session.project_name == "ERP"
     assert hello.last_closed_session.close_reason == "autoClockOut"
     assert hello.last_closed_session.close_source == "shift_end"
-    assert [decision.request_id for decision in hello.recent_overtime_decisions] == ["71", "72"]
-    assert hello.recent_overtime_decisions[0].reason == "No budget"
+    assert not hasattr(hello, "recent_overtime_decisions")
 
 
 def test_hello_ignores_unusable_close_and_decision_entries() -> None:
@@ -418,7 +421,7 @@ def test_hello_ignores_unusable_close_and_decision_entries() -> None:
     hello = parse_hello(payload)
 
     assert hello.last_closed_session is None
-    assert hello.recent_overtime_decisions == ()
+    assert not hasattr(hello, "recent_overtime_decisions")
 
 
 def test_only_changed_finished_days_are_refreshed(tmp_path, monkeypatch) -> None:

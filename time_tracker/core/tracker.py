@@ -435,8 +435,8 @@ class ActivityTracker:
         self._current_date: date = self._now_dt_fn().date()
 
         # Clock-in state. Only a fresh Server attendance record sets these; a
-        # local launch, a Server shift or an overtime window never implies that
-        # the employee started a tracked work session.
+        # local launch or a Server shift never implies that the employee
+        # started a tracked work session.
         self._clocked_in: bool = False
         self._session_today: bool = False
         # An update restarts the app; a day the Server already confirmed keeps
@@ -769,8 +769,8 @@ class ActivityTracker:
         """Apply the authoritative Server clock-in state.
 
         This is the only input that authorizes the active-presence popup. A
-        fresh Server shift or overtime window authorizes capture but never a
-        tracked work session, so it must not ask "are you still active?".
+        fresh Server shift authorizes capture but never a tracked work session,
+        so it must not ask "are you still active?".
         """
         clocked_in = bool(clocked_in)
         changed = clocked_in != self._clocked_in
@@ -1117,9 +1117,6 @@ class ActivityTracker:
     def is_break_active(self) -> bool:
         return self.db.get_open_session("break") is not None
 
-    def is_overtime_active(self) -> bool:
-        return self.db.get_open_session("overtime") is not None
-
     # ---------------------------------------------------------
     # Lifecycle
     # ---------------------------------------------------------
@@ -1306,9 +1303,6 @@ class ActivityTracker:
         wall_elapsed = now_time_wall - self._prev_tick_wall_clock
         if wall_elapsed > SLEEP_WAKE_THRESHOLD_SECONDS:
             logger.warning("Clock jump / wake from sleep detected (%.1f s).", wall_elapsed)
-            open_ot = self.db.get_open_session("overtime")
-            if open_ot and open_ot.get("source") == "auto":
-                self.db.end_session("overtime", self._last_input_ts)
             self._continuous_active_seconds = 0.0
             # Decisons 21.4: a wake must also restart the presence-check cycle so
             # no popup appears before the user has had a chance to return.
@@ -1355,9 +1349,6 @@ class ActivityTracker:
             self._server_today_top_app_date = None
             self._clear_pause()
             self._reset_presence_cycle(now_time_wall)
-            open_ot = self.db.get_open_session("overtime")
-            if open_ot and open_ot.get("source") == "auto":
-                self.db.end_session("overtime", self._last_input_ts)
             # Reset app cache at day boundary — a new day likely starts with a
             # different foreground window than the one cached from the previous day.
             reset_active_app_cache()
@@ -1411,9 +1402,6 @@ class ActivityTracker:
         if locked:
             self._idle_seconds = max(self._idle_seconds, WORKSTATION_LOCK_IDLE_FLOOR_SECONDS)
             self._continuous_active_seconds = 0.0
-            open_ot = self.db.get_open_session("overtime")
-            if open_ot and open_ot.get("source") == "auto":
-                self.db.end_session("overtime", self._last_input_ts)
             is_new_input = False
 
         # If not paused and workstation not locked, record input only through
@@ -1729,9 +1717,9 @@ class ActivityTracker:
         """Evaluate whether to prompt user with Cattr-style 'Are you active?' presence check."""
         self._log_presence_cadence()
         if not self.capture_allowed or not self._clocked_in:
-            # Capture eligibility (a Server shift or overtime window) is not a
-            # clock-in. Without an authoritative attendance session there is no
-            # tracked work session to ask the user about.
+            # Capture eligibility (a Server shift) is not a clock-in. Without
+            # an authoritative attendance session there is no tracked work
+            # session to ask the user about.
             self._reset_presence_cycle(now_time_wall)
             return
         if not getattr(self.config, "active_check_enabled", True):
@@ -2008,8 +1996,6 @@ class ActivityTracker:
             status = "In Meeting"
         elif self.is_break_active():
             status = "In Break"
-        elif self.is_overtime_active():
-            status = "Overtime"
         elif self._active_check_idle_mode:
             status = "Idle"
         elif self._idle_seconds < self.idle_threshold_seconds:

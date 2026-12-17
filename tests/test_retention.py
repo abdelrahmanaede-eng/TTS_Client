@@ -61,7 +61,6 @@ class TestRetentionAggregation(unittest.TestCase):
         apps = {item.app_name: item.active_seconds for item in get_day_app_usage(self.db, self.config, self.old_day)}
         return {
             "worked": m.worked_seconds,
-            "overtime": m.overtime_seconds,
             "meeting": m.meeting_seconds,
             "break": m.break_seconds,
             "chrome": apps.get("chrome.exe", 0),
@@ -112,7 +111,6 @@ class TestRetentionAggregation(unittest.TestCase):
         after = period_totals(self.db, self.config, self.today - timedelta(days=90), self.today)
 
         self.assertEqual(before.worked_sec, after.worked_sec)
-        self.assertEqual(before.overtime_sec, after.overtime_sec)
         self.assertEqual(before.meeting_sec, after.meeting_sec)
         self.assertEqual(before.app_secs, after.app_secs)
 

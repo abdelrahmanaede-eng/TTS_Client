@@ -2,14 +2,14 @@
 
 The Desktop is a **remote-only** tool (Server team, 2026-12-02): it records only
 while an open *mobile remote* session exists, and that session is only ever
-carried by the tracker hub (``Hello.session`` / ``SessionChanged``). On-site,
-mission and overtime sessions never appear there, so nothing else can authorize
-recording — not the shift, not ``GET api/Attendance/state`` (which answers
-``CLOCKED_IN`` for every kind of open session).
+carried by the tracker hub (``Hello.session`` / ``SessionChanged``). On-site and
+mission sessions never appear there, so nothing else can authorize recording —
+not the shift, not ``GET api/Attendance/state`` (which answers ``CLOCKED_IN``
+for every kind of open session).
 
-Shift, attendance and overtime stay in :class:`Eligibility` because the Server
-still uses them for reporting, notifications and the missing clock-in banner.
-They are deliberately *not* part of :attr:`CapturePolicy.capture_allowed`.
+Shift and attendance stay in :class:`Eligibility` because the Server still uses
+them for reporting, notifications and the missing clock-in banner. They are
+deliberately *not* part of :attr:`CapturePolicy.capture_allowed`.
 
 This module is pure: it never reads local activity or local configuration and
 never invents Server values. Every input comes from the Server state supplied
@@ -27,9 +27,30 @@ from typing import Iterable, Sequence
 
 logger = logging.getLogger(__name__)
 
+
+def utc_now() -> datetime:
+    """The single clock read the callers use, so tests can patch one name."""
+    return datetime.now(timezone.utc)
+
+
+def plan_for_project(plans: Iterable[object] | None, project_id: object) -> object | None:
+    """The employee's attendance plan on one project, or ``None`` if unknown.
+
+    ``None`` is a real answer, not a failure: an employee may hold a project
+    the plans endpoint does not describe. Callers must treat it as "hours
+    unknown" and let the Server decide, never as "no hours, so always free".
+    """
+    wanted = str(project_id or "").strip()
+    if not wanted:
+        return None
+    for plan in plans or ():
+        if str(getattr(plan, "project_id", "") or "").strip() == wanted:
+            return plan
+    return None
+
+
 SHIFT_REASON = "shift"
 ATTENDANCE_REASON = "attendance"
-OVERTIME_REASON = "overtime"
 
 #: How long the Desktop may go without reaching the Server and still record.
 #:
@@ -46,9 +67,6 @@ OVERTIME_REASON = "overtime"
 #: that sits idle but keeps polling is never closed — the sweep counts requests,
 #: not tracked activity.
 OFFLINE_CAPTURE_CUTOFF_SECONDS = 600
-
-#: Only these Server states authorize activity inside the requested interval.
-OVERTIME_QUALIFYING_STATES = frozenset({"pending", "approved"})
 
 
 def as_utc(value: datetime | None) -> datetime | None:
@@ -79,32 +97,6 @@ def parse_utc(value: object) -> datetime | None:
 
 
 @dataclass(frozen=True)
-class OvertimeRequest:
-    """One Server overtime request with its requested interval and state."""
-
-    request_id: str
-    start_utc: datetime
-    end_utc: datetime
-    status: str
-
-    @property
-    def normalized_status(self) -> str:
-        return str(self.status or "").strip().casefold()
-
-    @property
-    def qualifies(self) -> bool:
-        return self.normalized_status in OVERTIME_QUALIFYING_STATES
-
-    def covers(self, now_utc: datetime) -> bool:
-        start = as_utc(self.start_utc)
-        end = as_utc(self.end_utc)
-        now = as_utc(now_utc)
-        if start is None or end is None or now is None:
-            return False
-        return start <= now < end
-
-
-@dataclass(frozen=True)
 class Eligibility:
     """Outcome of one eligibility evaluation."""
 
@@ -112,8 +104,6 @@ class Eligibility:
     reason: str | None
     shift_active: bool = False
     attendance_active: bool = False
-    overtime_active: bool = False
-    overtime_request_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,9 +115,9 @@ class CapturePolicy:
     app_tracking_enabled: bool
     tracker_allowed: bool
     #: An open *mobile remote* session, as carried by the tracker hub
-    #: (``Hello.session`` / ``SessionChanged``). On-site, mission and overtime
-    #: sessions are never sent there, so this flag is the whole remote-only
-    #: rule: no session, no recording.
+    #: (``Hello.session`` / ``SessionChanged``). On-site and mission sessions
+    #: are never sent there, so this flag is the whole remote-only rule: no
+    #: session, no recording.
     remote_session_active: bool = False
     #: The Server was reached recently (see
     #: :data:`OFFLINE_CAPTURE_CUTOFF_SECONDS`). A device that has been offline
@@ -146,8 +136,8 @@ class CapturePolicy:
         * the session's project allowed the tracker when it started;
         * the device has reached the Server within the last ten minutes.
 
-        Shift and overtime windows keep their Server meaning for reporting, but
-        they never authorize recording — neither does a plain attendance
+        Shift windows keep their Server meaning for reporting, but they never
+        authorize recording — neither does a plain attendance
         (on-site or mission) reported by ``GET api/Attendance/state``.
         """
         return (
@@ -208,9 +198,6 @@ def evaluate_capture_policy(
     shift_start_utc: datetime | None = None,
     shift_end_utc: datetime | None = None,
     attendance_active: bool = False,
-    server_overtime_active: bool = False,
-    server_overtime_request_id: str | None = None,
-    overtime_requests: Iterable[OvertimeRequest] | Sequence[OvertimeRequest] = (),
     tracking_enabled: bool = False,
     app_tracking_enabled: bool = False,
     tracker_allowed: bool = True,
@@ -223,9 +210,6 @@ def evaluate_capture_policy(
         shift_start_utc=shift_start_utc,
         shift_end_utc=shift_end_utc,
         attendance_active=attendance_active,
-        server_overtime_active=server_overtime_active,
-        server_overtime_request_id=server_overtime_request_id,
-        overtime_requests=overtime_requests,
     )
     return CapturePolicy(
         eligibility=eligibility,
@@ -253,57 +237,14 @@ def shift_window(shift: object | None) -> tuple[datetime | None, datetime | None
     return start, end
 
 
-def is_scheduled_day_off(
-    shift: object | None,
-    plans: Iterable[object] | None,
-    now_utc: datetime,
-) -> bool:
-    """True when the Server has told us today has **no scheduled shift**.
-
-    This is the day-off case in which the Server books a remote session as
-    remote overtime rather than an ordinary clock-in (D3, FR-12). It is
-    deliberately stricter than "no shift window": an empty plan cache, an
-    unreadable time zone or an unavailable Server are all *unknown*, not a
-    confirmed day off, and must not be reported as overtime.
-
-    Only two authoritative answers count:
-
-    * ``Hello.shift.is_day_off`` — the Server's employee-wide answer;
-    * a loaded plan whose weekly grid marks today as not a working day, or a
-      plan with usable clock times whose shift window for today is empty.
-    """
-    if bool(getattr(shift, "is_day_off", False)):
-        return True
-    plan = select_remote_plan(plans, now_utc)
-    if plan is None:
-        return False
-    # A weekly grid is the strongest per-project answer. A day explicitly
-    # marked off (or a status of weekend/off) is a day off even when the plan
-    # still carries clock times.
-    status = plan_today_status(plan, now_utc)
-    if status in {"off", "weekend", "dayoff", "day_off", "holiday"}:
-        return True
-    start, end = plan_shift_window(plan, now_utc)
-    # No window from a *loaded, usable* plan is a day off. Distinguish it from
-    # a plan whose clock times or time zone could not be read at all.
-    zone = _zone(getattr(plan, "time_zone_id", None))
-    clock_in = _parse_clock(getattr(plan, "clock_in", None))
-    if zone is None or clock_in is None:
-        return False
-    return start is None or end is None
-
-
 def evaluate_capture_eligibility(
     now_utc: datetime,
     *,
     shift_start_utc: datetime | None = None,
     shift_end_utc: datetime | None = None,
     attendance_active: bool = False,
-    server_overtime_active: bool = False,
-    server_overtime_request_id: str | None = None,
-    overtime_requests: Iterable[OvertimeRequest] | Sequence[OvertimeRequest] = (),
 ) -> Eligibility:
-    """Evaluate the OR of the three approved authoritative conditions."""
+    """Evaluate the OR of the approved authoritative conditions."""
     now = as_utc(now_utc)
     if now is None:
         return Eligibility(eligible=False, reason=None)
@@ -314,36 +255,18 @@ def evaluate_capture_eligibility(
 
     attendance = bool(attendance_active)
 
-    overtime_active = bool(server_overtime_active)
-    overtime_request_id: str | None = (
-        str(server_overtime_request_id) if server_overtime_active and server_overtime_request_id else None
-    )
-    for request in overtime_requests or ():
-        if overtime_active:
-            break
-        if not isinstance(request, OvertimeRequest):
-            continue
-        if request.qualifies and request.covers(now):
-            overtime_active = True
-            overtime_request_id = request.request_id
-            break
-
     if shift_active:
         reason: str | None = SHIFT_REASON
     elif attendance:
         reason = ATTENDANCE_REASON
-    elif overtime_active:
-        reason = OVERTIME_REASON
     else:
         reason = None
 
     return Eligibility(
-        eligible=bool(shift_active or attendance or overtime_active),
+        eligible=bool(shift_active or attendance),
         reason=reason,
         shift_active=shift_active,
         attendance_active=attendance,
-        overtime_active=overtime_active,
-        overtime_request_id=overtime_request_id,
     )
 
 
@@ -410,13 +333,7 @@ def _zone(time_zone_id: object):
 
 
 def plan_time_zone(plan: object | None):
-    """The plan's ``tzinfo``, or ``None`` when it is missing or unusable.
-
-    Public so the overtime rules can print a working window in the project's
-    own zone instead of the machine's — the two differ for a remote employee
-    working across zones, and a window quoted in the wrong zone would send them
-    to file an overtime request for hours they are not working.
-    """
+    """The plan's ``tzinfo``, or ``None`` when it is missing or unusable."""
     return _zone(getattr(plan, "time_zone_id", None))
 
 

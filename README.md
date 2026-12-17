@@ -82,15 +82,15 @@ The source modules live under `time_tracker/` in focused packages. The root `mai
 
 ## Current TTS Desktop behavior
 
-- **Server-controlled, attendance-bound tracking:** Capture requires a fresh Server active attendance (clock-in) **and** the Server tracking policy. A shift window or an applicable pending/approved overtime request never authorizes recording on its own. This gate applies to manual launch, Windows autostart, and recovery; a tracker cannot resume capture without attendance. Clock-out stops recording and invalidates the session state immediately.
+- **Server-controlled, attendance-bound tracking:** Capture requires a fresh Server active attendance (clock-in) **and** the Server tracking policy. A shift window never authorizes recording on its own. This gate applies to manual launch, Windows autostart, and recovery; a tracker cannot resume capture without attendance. Clock-out stops recording and invalidates the session state immediately.
 - **Remote Work permission:** the open Server session is the permission. `Project.TrackerAllowed` is still read and shown, but since decision 1a (2026-12-12) it no longer decides anything: every remote session the Server opens is recorded and uploaded, on every project. The Server supplies session and project identity; Desktop does not select or submit a local project.
-- **Overtime only outside the project's schedule:** **Start Remote Overtime** is refused while any session is open — on-site, mission, remote or another overtime — because a request opens a new attendance and only one can be open at a time. It is also refused for a project that is inside its own working hours right now: at 15:00 a 13:00-17:00 project is work time, so the employee is told to clock in normally rather than file overtime. The hours come from the employee's per-project attendance plan (printed in the project's own zone, night shifts included); a project with no known plan is left to the Server. The picker only offers the projects where overtime is real, and both rules are re-checked when the request is filed, so a dialog left open across the start of the working day cannot slip a request through.
-- **No local attendance workflow:** Local overtime prompts/actions, manual meeting and ordinary break controls, past-meeting entry, half-day mode, and client-side daily/weekly/monthly targets have been retired. Work targets are calculated only by the TTS Server. Pause remains as a local privacy control, available only while clocked in and actively recording; Resume requires the same attendance to still be active, and clock-out clears any pause. Meeting sessions are no longer created by hand; see **Browser tab context & meeting detection** below for the automatic, local-only replacement.
+- **No Overtime workflow on the Desktop (2026-12-17):** Overtime is handled entirely by the Mobile app and the Server. The Desktop has no overtime requests, prompts, sessions, state machine, notifications or clock-in flow. The only place overtime appears is the Dashboard's **Official TTS Server** tab, which shows the Server's approved Overtime figure if the Server sends it.
+- **No local attendance workflow:** Manual meeting and ordinary break controls, past-meeting entry, half-day mode, and client-side daily/weekly/monthly targets have been retired. Work targets are calculated only by the TTS Server. Pause remains as a local privacy control, available only while clocked in and actively recording; Resume requires the same attendance to still be active, and clock-out clears any pause. Meeting sessions are no longer created by hand; see **Browser tab context & meeting detection** below for the automatic, local-only replacement.
 - **No report exports:** PDF, CSV, and Excel export actions and automatic weekly exports are removed from the Desktop UI. Existing historical data is preserved. The tray also has no "Open Data Folder" entry; only the log folder and diagnostics bundle are exposed for support, and the local database/directory remains on disk.
 - **Server-driven Visual Dashboard:** All official dashboard metrics, 14-day history, period comparisons (week/month/year), project breakdowns, targets/progress/remaining time, hourly breakdowns, timelines, and session logs are retrieved from the TTS Server (`GET /api/Attendance/tracker/dashboard/client`) as the Single Source of Truth. The Dashboard never falls back to local SQLite calculations for official metrics. Local activity recording and SQLite persistence remain strictly for attendance-bound capture, upload, and diagnostics.
 - **Privacy:** Input activity is monitored with Win32 `GetLastInputInfo`. The client does not record keystrokes, URLs, clipboard contents, or screenshots, and it never stores the title of a native (non-browser) window. With **browser tab context** enabled it keeps a short label for the foreground browser tab (`chrome.exe · YouTube`) and the meeting provider when a meeting is recognised; that label is capped at 80 characters and is only sent to the Server when the Server supports it (`activityContextEnabled`). Foreground executable-name tracking, tab context, and meeting detection are each switchable in Settings.
 - **Sign-in and troubleshooting:** Tenant-aware ERP login, protected device credentials, SignalR synchronization, retention, backup, diagnostics, and essential settings remain available.
-- **Pause and active-presence check:** Pause is an explicit local privacy control and is offered only while the employee is clocked in, the Server permits recording, and the tracker is actually recording. Resume is offered only while that attendance is still active. Clock-out closes a pause and clears Resume. An active-presence prompt is shown only inside an active attendance session; a shift or overtime window alone never triggers it. The tray's today total is 0 before clock-in and otherwise reflects the attendance-bound local capture, floored by the Server's worked total for the same day so a machine that lost its local database (reinstall, repaired profile) still shows the day the Server already recorded.
+- **Pause and active-presence check:** Pause is an explicit local privacy control and is offered only while the employee is clocked in, the Server permits recording, and the tracker is actually recording. Resume is offered only while that attendance is still active. Clock-out closes a pause and clears Resume. An active-presence prompt is shown only inside an active attendance session; a shift window alone never triggers it. The tray's today total is 0 before clock-in and otherwise reflects the attendance-bound local capture, floored by the Server's worked total for the same day so a machine that lost its local database (reinstall, repaired profile) still shows the day the Server already recorded.
 
 ## Browser tab context & meeting detection
 
@@ -111,7 +111,7 @@ Both features derive from the foreground window that the tracker already reads. 
 - The session closes after `meeting_end_grace_seconds` (default 120 s) without the signal, at the last moment the meeting was actually visible, so alt-tabbing to answer a message does not split one meeting in two. A second provider while a meeting is open never starts a second session.
 - The note carries the label the request asked for: `Meeting · Google Meet on chrome.exe`, `Meeting · Zoom on zoom.exe`, `Meeting · Zoom on chrome.exe`. While it is open the tray status reads **In Meeting**, and the presence prompt is suppressed as it was for a manual meeting.
 - Detection is only active while capture is authorised (Server session, not paused, workstation unlocked, no open break). With app tracking off — or the Server withholding it — no title is read at all.
-- Sessions are `source='auto'` and are never uploaded: the `client-sessions` endpoint receives closed **meeting** and **overtime** sessions only (break/pause is local-only since 2026-12-12). A meeting reaches the Server as Segment time with `isMeeting: true`, never as a session.
+- Sessions are `source='auto'` and are never uploaded: the `client-sessions` endpoint receives closed **meeting** sessions only (break/pause and any legacy row are local-only). A meeting reaches the Server as Segment time with `isMeeting: true`, never as a session.
 
 ### Sending the label to the Server
 
@@ -247,10 +247,10 @@ The app checks at startup and once a day. If `version.json` advertises a newer v
 - Segments use a stable client ID and remember their original UTC instants. Every item is acknowledged individually. Accepted (`saved`/`unchanged`) and finally refused (`refused`) items are removed locally; a Segment that is not wholly inside the session (`outside`) is re-split against a refreshed session with a new ID; a same-ID/different-payload answer (`conflict`) is retained for support; timeouts, `429`, `5xx`, and sign-in failures are retried with the identical bytes and bounded backoff.
 - `trackerAllowed` is no longer a collection condition (decision 1a, 2026-12-12): a session the Server opens is recorded and uploaded whatever the project's flag says, so a project admin switching the desktop tracker off cannot leave an employee with a clock running and nothing recorded. The flag is still displayed where it matters (the project list), never as a silent block.
 - Evidence is durable before upload (SQLite Outbox) and survives a crash or restart; interrupted uploads return to the retry queue with the same IDs. The Server remains authoritative for validation, official figures, and day finality.
-- **Autostart is a hidden watcher.** The Windows autostart entry passes `--autostart`. Both automatic and manual launches use the same fresh Server eligibility rules for capture. Desktop does not create local overtime sessions or ask the employee to submit overtime; those decisions belong to Server/Mobile.
+- **Autostart is a hidden watcher.** The Windows autostart entry passes `--autostart`. Both automatic and manual launches use the same fresh Server eligibility rules for capture. Overtime is not part of the Desktop at all; those decisions belong to Server/Mobile.
 - A Desktop shutdown, crash, or sleep never ends the official Mobile session; only the Server/Mobile lifecycle does.
 - Official shift times and holidays are Server-owned (`Hello.shift` / `Hello.holidays`), not editable or stored as local configuration. Old `work_start`, `work_end`, `work_days`, and `holidays` keys are removed from existing config files on load. The local end-of-day summary has been removed. After `SessionChanged`, Desktop reports a mobile clock-out only when the prior session/attendance matches a non-null `clockOutAtUtc` from `/api/Attendance/state` and capture is no longer authorized.
-- Local reports count observed tracked intervals without applying a local work calendar. They do not infer late arrival, shift remaining, holiday/weekend status, or overtime from time of day. The client stores no daily, weekly, or monthly target and performs no target/progress/remaining calculation; those figures are Server-owned.
+- Local reports count observed tracked intervals without applying a local work calendar. They do not infer late arrival, shift remaining, or holiday/weekend status from time of day. The client stores no daily, weekly, or monthly target and performs no target/progress/remaining calculation; those figures are Server-owned.
 
 ---
 
@@ -296,7 +296,7 @@ a report.
 python -m pytest tests -q
 ```
 
-The suite is fully offline and has grown past older release counts. Run `python -m pytest tests -q` for the current verified count. Coverage includes the grace model, interval algebra, presence-credit cap, overtime state machine, meeting/break accounting (D1/D2), non-work-day overtime (D3), migrations (including a simulated crash), retention aggregation, holiday import, CSV encoding, projects, updater path safety, pause sessions, i18n key coverage, logging/rotation/crash capture/diagnostics bundles, ERP sign-in/API/SignalR behavior and the dashboard (including `</script>` escaping).
+The suite is fully offline and has grown past older release counts. Run `python -m pytest tests -q` for the current verified count. Coverage includes the grace model, interval algebra, presence-credit cap, meeting/break accounting (D1/D2), migrations (including a simulated crash), retention aggregation, holiday import, CSV encoding, projects, updater path safety, pause sessions, i18n key coverage, logging/rotation/crash capture/diagnostics bundles, ERP sign-in/API/SignalR behavior, quit hardening and the dashboard (including `</script>` escaping).
 
 A single instance per Windows session is enforced with the `Local\TimeTrackerSingleton` mutex, so a second Windows user (RDP / fast user switching) gets their own instance.
 
@@ -361,10 +361,8 @@ The `What's changed` sections below are **historical release notes**: their test
   zone and its stored summaries, and the `timeZoneId` it returns is what defines "today"
   for the page (`DashboardDataService.today()`).
 - **The Server's session-close facts are consumed.** `SessionClosed` is subscribed, and
-  `Hello.lastClosedSession` / `Hello.recentOvertimeDecisions` are parsed, so a session the
-  Server closed (auto clock-out, project switch, admin override, missed clock-out) tells the
-  employee *why*, and an overtime decision made while the app was closed is announced once
-  (the announced ids are persisted, so a restart does not repeat them).
+  `Hello.lastClosedSession` is parsed, so a session the Server closed (auto clock-out,
+  project switch, admin override, missed clock-out) tells the employee *why*.
 - **The local dashboard server serves requests concurrently.** `ThreadingTCPServer` replaces
   the single-threaded `TCPServer`: a slow Server call no longer blocks `/api/ping` or the
   page's other fetches.
@@ -389,10 +387,9 @@ The `What's changed` sections below are **historical release notes**: their test
   automatically — clock in again on the mobile app". A closed application still cannot send
   anything, so that case stays with the Server; the Desktop's part is the return.
   `tests/test_away_clockout.py` (21) and `TestAutomaticClose` (10) pin it.
-- **Smaller fixes.** The outbox drain interval is 60 s; `clock_out_remote()` no longer claims
-  `departure: "leavingEarly"` for an overtime punch (the Server never scores overtime
-  sessions as early, and the field is now an explicit parameter); the archived-project
-  message names the project; tests: 920 pass.
+- **Smaller fixes.** The outbox drain interval is 60 s; `clock_out_remote()` sends
+  `departure` only when the caller passes one; the archived-project message names the
+  project; tests: 920 pass.
 - **One palette for the dashboard and the windows (2026-12-07).** `ui/theme.py` mirrors the
   dashboard's light/dark/warm tokens; `UI` reads the active palette when a dialog opens, so
   choosing "dark" no longer leaves white Tkinter windows behind. The light theme keeps the
@@ -400,8 +397,7 @@ The `What's changed` sections below are **historical release notes**: their test
 - **The tray says why recording stopped.** `CapturePolicy.block_reason` names one cause
   (`no_session` / `tracking_off` / `project_blocked` / `offline`); the tooltip and the status
   submenu show it next to `Last sync:`. Reconnecting the hub now flushes the outbox
-  immediately, and a double-click on "start overtime" can no longer open two requests.
-  `tests/test_tray_status_and_guards.py`.
+  immediately. `tests/test_tray_status_and_guards.py`.
 - **The Missing Clock-in banner can be dragged, and ✕ snoozes it for 30 minutes** instead of
   hiding it for the rest of the shift; the prompt returns on the next poll after the window
   passes. `tests/test_banner_hide.py`, `TestSnooze` in `tests/test_missing_clockin_state.py`.
