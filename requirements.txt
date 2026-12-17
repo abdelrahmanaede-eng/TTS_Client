@@ -2,6 +2,9 @@ pystray==0.19.5
 Pillow==12.3.0
 openpyxl==3.1.5
 pyinstaller==6.22.3
+# Build-time only: compiles time_tracker to native .pyd in release builds
+# (scripts/compile_protected.py, run by build_installer.bat before PyInstaller).
+cython==3.3.2
 tzlocal==5.4.5
 # IANA time-zone data for `zoneinfo` on Windows: the attendance plan arrives as
 # local wall-clock times in the plan's zone (Africa/Cairo), and Windows has no

@@ -1,5 +1,6 @@
 # -*- mode: python ; coding: utf-8 -*-
 
+import json
 import os
 import re
 
@@ -15,15 +16,41 @@ _spec_dir = globals().get('SPECPATH') or os.getcwd()
 _local_server_hook = os.path.join(
     _spec_dir, 'time_tracker', 'system', 'server_local.py'
 )
-hiddenimports = []
-if os.path.isfile(_local_server_hook):
+
+# Release builds (build_installer.bat) set TT_PROTECTED=1 after
+# scripts/compile_protected.py compiled the package to native .pyd modules.
+# The protected tree has no readable .py logic and no .pyc, so PyInstaller
+# cannot discover imports by scanning bytecode: the module list comes from
+# build_protected/hidden_imports.json instead.
+_protected = os.environ.get("TT_PROTECTED") == "1"
+if _protected:
+    _protected_dir = os.path.join(_spec_dir, "build_protected")
+    _entry = os.path.join(_protected_dir, "main.py")
+    _hidden_file = os.path.join(_protected_dir, "hidden_imports.json")
+    if not os.path.isfile(_entry) or not os.path.isfile(_hidden_file):
+        raise SystemExit(
+            "TT_PROTECTED=1 but build_protected/ is missing or incomplete; "
+            "run scripts/compile_protected.py first."
+        )
+    with open(_hidden_file, "r", encoding="utf-8") as _fh:
+        hiddenimports = list(json.load(_fh))
+    pathex = [_protected_dir]
+else:
+    _entry = os.path.join(_spec_dir, "main.py")
+    hiddenimports = []
+    pathex = []
+
+if os.path.isfile(_local_server_hook) and "time_tracker.system.server_local" not in hiddenimports:
     hiddenimports.append('time_tracker.system.server_local')
 
 a = Analysis(
-    ['main.py'],
-    pathex=[],
+    [_entry],
+    pathex=pathex,
     binaries=[],
-    datas=[('assets', 'assets'), ('scripts/post_update_prompt.ps1', 'scripts')],
+    datas=[
+        (os.path.join(_spec_dir, 'assets'), 'assets'),
+        (os.path.join(_spec_dir, 'scripts', 'post_update_prompt.ps1'), 'scripts'),
+    ],
     hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},

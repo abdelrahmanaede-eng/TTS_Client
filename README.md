@@ -147,12 +147,28 @@ Run `python main.py --dashboard` (or `-d`) to build and open the visual dashboar
 
 ### 1-Click Complete Build (Recommended):
 Double-click `build_installer.bat` (or run `build_installer.bat` from terminal).
+The version prompt accepts only three dot-separated numbers (`x.y.z`) strictly higher than the current `APP_VERSION` (e.g. `1.9.9` after `1.9.8`); a lower, equal or malformed value is refused and the prompt asks again.
+
 It automatically:
-1. Compiles the latest code into the `dist\TimeTracker\` application folder (PyInstaller onedir; runtime DLLs stay beside the app instead of being extracted to `%TEMP%\_MEI...`).
+1. **Compiles the app package to native modules (code protection):** `scripts\compile_protected.py` runs Cython + MSVC over every module of `time_tracker/` and writes native `.pyd` files into `build_protected\` — the shipped build contains machine code, not readable `.pyc` bytecode.
+   - Needs **Cython** (`pip install -r requirements.txt`), the **Visual Studio Build Tools** C++ workload (MSVC `cl.exe`) and a **Windows SDK** on the build machine. The step fails the build with a clear message when one is missing; it never falls back to an unprotected build.
+   - Takes about 1.5 minutes (8 parallel compiles).
+2. Compiles the protected tree into the `dist\TimeTracker\` application folder (PyInstaller onedir, run with `TT_PROTECTED=1`; runtime DLLs stay beside the app instead of being extracted to `%TEMP%\_MEI...`).
    - The PyInstaller build excludes Java JDK `bin` folders from dependency resolution so unrelated Windows API-set DLL shims are not bundled.
-2. Optionally signs the executable (see [Code Signing](#code-signing-optional)).
-3. Packages it into a single-file wizard installer `TimeTracker_Setup.exe`.
-4. Writes `dist\version.json` (version + SHA-256) for the local update share.
+3. Optionally signs the executable (see [Code Signing](#code-signing-optional)).
+4. Packages it into a single-file wizard installer `TimeTracker_Setup.exe`.
+5. Writes `dist\version.json` (version + SHA-256) for the local update share.
+
+### Source-code protection (release builds)
+
+`build_installer.bat` runs `scripts\compile_protected.py` before PyInstaller. The script copies `time_tracker/` into `build\protected_compile\`, compiles every module (35 modules) to a native `.pyd` with Cython, and assembles `build_protected\`:
+
+- `time_tracker\**\*.pyd` — native machine code (no `.py` logic, no `.pyc`).
+- `time_tracker\**\__init__.py` — tiny package markers.
+- `main.py` — the 7-line entry point.
+- `hidden_imports.json` — every import PyInstaller must bundle; a `.pyd` carries no bytecode for PyInstaller to scan, so the list is generated from the original sources.
+
+`TimeTracker.spec` uses that folder when `TT_PROTECTED=1` (set by `build_installer.bat`); running `pyinstaller TimeTracker.spec` directly without the variable still builds from source for local development. Tools like `pyinstxtractor` + `pycdc` no longer recover readable logic from a release build — reversing it means reversing compiled x86-64 code.
 
 ### Generated Files in `dist\`:
 - `dist\TimeTracker_Setup.exe` (~27 MB): **The file to send to employees.**

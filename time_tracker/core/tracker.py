@@ -7,7 +7,6 @@ handles local pause mode, and provides health reminders and local dashboard metr
 from __future__ import annotations
 
 import ctypes
-import functools
 import logging
 import os
 import sys
@@ -100,19 +99,9 @@ def _clamp_minutes(value: Any, *, allow_zero: bool = False) -> int:
     return min(MAX_PRESENCE_CHECK_MINUTES, minutes)
 
 
-def _command(method):
-    """Execute a tracker method on the single command-bus owner thread.
-
-    Re-entrant calls (a handler calling another handler) run inline because the
-    bus recognises its owner; calls made while the bus is not running also run
-    inline, which is how the unit tests drive the tracker directly.
-    """
-
-    @functools.wraps(method)
-    def wrapper(self, *args, **kwargs):
-        return self._bus.invoke(method, self, *args, **kwargs)
-
-    return wrapper
+#: Decorator lives in a plain-Python module so the Cython release build keeps
+#: normal method binding (a Cython-nested wrapper does not bind ``self``).
+from time_tracker.core.command_decorator import command as _command
 
 
 # Windows API structures

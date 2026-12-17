@@ -75,7 +75,7 @@ if not "%~1"=="" (
 )
 
 set "INPUT_VER="
-set /p "INPUT_VER=Enter new version (Press Enter to keep %CURRENT_VER%): "
+set /p "INPUT_VER=Enter new version (x.y.z, higher than %CURRENT_VER% - Press Enter to keep %CURRENT_VER%): "
 
 :process_version
 if not defined INPUT_VER goto :keep_version
@@ -85,7 +85,7 @@ if "%INPUT_VER%"=="" goto :keep_version
 %PY% scripts\set_version.py "%INPUT_VER%" >nul
 if errorlevel 1 (
     echo.
-    echo [ERROR] Failed to set version. Please try again.
+    echo [ERROR] Version was not changed. Use three numbers like 1.9.9, higher than %CURRENT_VER%.
     goto :ask_version
 )
 
@@ -100,12 +100,12 @@ echo [INFO] Keeping current version: %APP_VER%
 :version_confirmed
 echo.
 
-echo [1/4] Ensuring icon is generated...
+echo [1/6] Ensuring icon is generated...
 if not exist "assets\setup_icon.ico" (
     %PY% -c "from PIL import Image; img = Image.open('assets/icon_active.png').convert('RGBA'); img.save('assets/setup_icon.ico', format='ICO', sizes=[(16,16),(32,32),(48,48)], bitmap_format='bmp')"
 )
 
-echo [2/4] Closing any running TimeTracker instance (if any)...
+echo [2/6] Closing any running TimeTracker instance (if any)...
 powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\close_running_instance.ps1"
 if errorlevel 1 (
     echo.
@@ -114,8 +114,36 @@ if errorlevel 1 (
     exit /b 1
 )
 
-echo [2/4] Building TimeTracker application folder with PyInstaller...
+:: ------------------------------------------------------------------
+:: 3. Compile the app package to native .pyd modules (Cython + MSVC).
+::
+::    PyInstaller alone ships readable .pyc bytecode that free tools turn
+::    back into source in minutes. scripts\compile_protected.py compiles
+::    every time_tracker module to machine code in build_protected\, and
+::    TT_PROTECTED=1 makes the spec package that tree instead of the source.
+::    Needs Cython in the build interpreter:  %PY% -m pip install cython
+:: ------------------------------------------------------------------
+echo [3/6] Compiling protected native modules with Cython...
+%PY% -c "import Cython" >nul 2>&1
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Cython is not installed in the build Python ^(%PY%^).
+    echo         Install it with:  %PY% -m pip install cython
+    pause
+    exit /b 1
+)
+%PY% scripts\compile_protected.py
+if errorlevel 1 (
+    echo.
+    echo [ERROR] Protected compile failed! Installer was not built.
+    pause
+    exit /b 1
+)
+
+echo [4/6] Building TimeTracker application folder with PyInstaller (protected)...
+set "TT_PROTECTED=1"
 %PY% -m PyInstaller --clean --noconfirm TimeTracker.spec
+set "TT_PROTECTED="
 if errorlevel 1 (
     echo.
     echo [ERROR] PyInstaller build failed!
@@ -158,15 +186,15 @@ if not defined SIGNTOOL if exist "%ProgramFiles(x86)%\Windows Kits\10\bin\x64\si
 if not defined SIGNTOOL if exist "%ProgramFiles%\Windows Kits\10\bin\x64\signtool.exe" set "SIGNTOOL=%ProgramFiles%\Windows Kits\10\bin\x64\signtool.exe"
 
 if not defined SIGNTOOL (
-    echo [3/4] [WARN] signtool.exe not found - skipping code signing.
+    echo [5/6] [WARN] signtool.exe not found - skipping code signing.
     echo       Install the Windows SDK: winget install Microsoft.WindowsSDK.10.0.22621
     goto :build_setup
 )
 
 if "%SIGN_MODE%"=="thumbprint" goto :sign_thumbprint
-echo [3/4] [WARN] SIGN_CERT_PASSWORD is deprecated: the password is visible in process listings.
+echo [5/6] [WARN] SIGN_CERT_PASSWORD is deprecated: the password is visible in process listings.
 echo       Import the certificate into the CurrentUser store and set SIGN_CERT_THUMBPRINT instead.
-echo [3/4] Signing TimeTracker.exe with the configured certificate...
+echo [5/6] Signing TimeTracker.exe with the configured certificate...
 :: /tr + /td stamp an RFC 3161 timestamp. Without it the signature stops being
 :: valid the day the certificate expires, so every published installer would
 :: start failing verification (NotTimeValid) at once.
@@ -179,7 +207,7 @@ set "SIGN_CERT_PASSWORD="
 goto :build_setup
 
 :sign_thumbprint
-echo [3/4] Signing TimeTracker.exe with the certificate store entry...
+echo [5/6] Signing TimeTracker.exe with the certificate store entry...
 "%SIGNTOOL%" sign /fd SHA256 /sha1 "%SIGN_CERT_THUMBPRINT%" /tr %SIGN_TIMESTAMP_URL% /td SHA256 "dist\TimeTracker\TimeTracker.exe"
 if errorlevel 1 goto :sign_failed
 set "SIGN_ARGS=/DSIGNING_ENABLED /Sbycert="%SIGNTOOL%" sign /fd SHA256 /sha1 "%SIGN_CERT_THUMBPRINT%" /tr %SIGN_TIMESTAMP_URL% /td SHA256 $f"
@@ -194,13 +222,13 @@ pause
 exit /b 1
 
 :no_signing
-echo [3/4] Code signing skipped: no certificate found.
+echo [5/6] Code signing skipped: no certificate found.
 echo       Run: python scripts\signing.py doctor
 echo       Setup: docs\SIGNING.md
 
 :build_setup
 echo.
-echo [4/4] Compiling Setup Installer with Inno Setup...
+echo [6/6] Compiling Setup Installer with Inno Setup...
 set "APP_VER="
 for /f "delims=" %%v in ('%PY% -c "import sys; sys.path.insert(0, '.'); from time_tracker.core.config import APP_VERSION; print(APP_VERSION)"') do set "APP_VER=%%v"
 if not defined APP_VER (
@@ -232,11 +260,11 @@ if errorlevel 1 (
 %PY% scripts\signing.py sign --no-manifest
 if errorlevel 3 goto :sign_skipped
 if errorlevel 1 goto :sign_failed
-echo [4a] Release signed with the configured certificate.
+echo [6a] Release signed with the configured certificate.
 goto :write_manifest
 
 :sign_skipped
-echo [4a] Code signing skipped: no certificate on this machine.
+echo [6a] Code signing skipped: no certificate on this machine.
 echo       Free setup: python scripts\signing.py bootstrap  (see docs\SIGNING.md)
 
 :write_manifest

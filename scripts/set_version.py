@@ -1,4 +1,5 @@
 """Helper script to get or update APP_VERSION in config.py."""
+
 from __future__ import annotations
 
 import re
@@ -6,6 +7,22 @@ import sys
 from pathlib import Path
 
 CONFIG_PATH = Path(__file__).resolve().parent.parent / "time_tracker" / "core" / "config.py"
+
+#: Release versions are three dot-separated numbers (``1.9.8``). The build
+#: prompt asks for a version on every release, and a typo that lowered it
+#: (or reused the current one) would make the updater skip the release
+#: ("not newer"), so the format is enforced here.
+VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+def parse_version(value: str) -> tuple[int, int, int]:
+    match = VERSION_PATTERN.match(value)
+    if not match:
+        raise ValueError(
+            f"Invalid version format: '{value}'. Use three numbers separated by dots, e.g. 1.9.8."
+        )
+    major, minor, patch = (int(part) for part in value.split("."))
+    return major, minor, patch
 
 
 def get_version() -> str:
@@ -23,13 +40,26 @@ def set_version(new_version: str) -> str:
     if not cleaned:
         raise ValueError("Version string cannot be empty")
 
-    if not re.match(r"^\d+(\.\d+)*(?:-[a-zA-Z0-9.]+)?$", cleaned):
-        raise ValueError(
-            f"Invalid version format: '{new_version}'. Expected format like '1.3.5' or '1.4.0'."
-        )
+    parsed = parse_version(cleaned)
 
     if not CONFIG_PATH.exists():
         raise FileNotFoundError(f"config.py not found at {CONFIG_PATH}")
+
+    current = get_version()
+    try:
+        current_parsed = parse_version(current)
+    except ValueError:
+        current_parsed = None
+    if current_parsed is not None and parsed <= current_parsed:
+        if parsed == current_parsed:
+            raise ValueError(
+                f"Version {cleaned} is the same as the current version ({current}). "
+                "Enter a higher version, or press Enter to keep the current one."
+            )
+        raise ValueError(
+            f"Version {cleaned} is lower than the current version ({current}). "
+            "Enter a higher version."
+        )
 
     content = CONFIG_PATH.read_text(encoding="utf-8")
     new_content, count = re.subn(
