@@ -146,7 +146,6 @@ class RemoteUploader:
         event_batch_size: int = EVENT_BATCH_LIMIT,
         client_session_batch_size: int = CLIENT_SESSION_BATCH_LIMIT,
         now_fn: Callable[[], datetime] | None = None,
-        on_uploaded: Callable[[dict[str, int]], None] | None = None,
     ) -> None:
         self.db = db
         self.api_client = api_client
@@ -164,7 +163,6 @@ class RemoteUploader:
         #: When a cycle last moved at least one item to the Server. The tray
         #: shows it so "my data is not arriving" can be answered at a glance.
         self._last_success_utc: datetime | None = None
-        self._on_uploaded = on_uploaded
 
     @property
     def last_success_utc(self) -> datetime | None:
@@ -222,11 +220,6 @@ class RemoteUploader:
         # raised no failure. An empty cycle is not a sync worth reporting.
         if any(counts.values()) and not self.last_upload_failed:
             self._last_success_utc = self._now_fn()
-        if self._on_uploaded is not None and any(counts.values()):
-            try:
-                self._on_uploaded(dict(counts))
-            except Exception as exc:
-                logger.warning("Upload notification hook failed: %s", exc)
         return counts
 
     # ------------------------------------------------------------------
