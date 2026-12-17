@@ -4615,6 +4615,26 @@ class TrayApp:
 
         def _on_options(options: list[tuple[int, str]], _err: str | None) -> None:
             def _handle_choice(choice: str, new_pid: int | None, new_pname: str | None) -> None:
+                # The Server needs the project picked here even when no clock
+                # switch follows ("same" and "unlisted" both stay on the
+                # covering remote session). Store it on the meeting session
+                # recorded at this call's start: the Outbox then includes
+                # meetingProjectId on the client-session item, and a late
+                # answer re-sends the same clientSessionId with the new value.
+                # "unlisted" stores null, so the field is omitted and the
+                # Server uses the remote session's project.
+                meeting_pid = (
+                    new_pid if choice == "switch" else orig_pid if choice == "same" else None
+                )
+                try:
+                    self.db.set_meeting_project_choice(
+                        start_ts,
+                        meeting_project_id=meeting_pid,
+                        remote_project_id=orig_pid,
+                    )
+                except Exception as exc:
+                    logger.warning("Could not record meeting project choice: %s", exc)
+
                 def _worker() -> None:
                     if choice == "same":
                         return

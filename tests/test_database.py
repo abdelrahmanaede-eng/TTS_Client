@@ -552,3 +552,76 @@ class TestClientSessionOutbox(unittest.TestCase):
             row = db.get_client_session_outbox_row(session_id)
             self.assertEqual(row["client_session_id"], original)
             self.assertEqual(json.loads(row["payload_json"])["clientSessionId"], original)
+
+    def test_call_start_project_choice_is_uploaded_and_resends_the_same_key(self) -> None:
+        """meetingProjectId comes from the call-start prompt, not the legacy local id."""
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            base = 1_764_000_000
+            meeting = db.start_session(session_type="meeting", source="auto", start_ts=base)
+            self.assertTrue(
+                db.set_meeting_project_choice(
+                    base, meeting_project_id=12, remote_project_id=7
+                )
+            )
+            db.end_session("meeting", base + 600)
+            self.assertEqual(db.sync_client_session_outbox(), 1)
+            row = db.get_client_session_outbox_row(meeting)
+            key = str(row["client_session_id"])
+            payload = json.loads(row["payload_json"])
+            self.assertEqual(payload["remoteProjectId"], 7)
+            self.assertEqual(payload["meetingProjectId"], 12)
+            # The legacy local project id stays untouched: dashboards read it.
+            conn = sqlite3.connect(db.db_path)
+            try:
+                self.assertIsNone(
+                    conn.execute("SELECT project_id FROM sessions WHERE id = ?", (meeting,)).fetchone()[0]
+                )
+            finally:
+                conn.close()
+
+            # "Unlisted project" is a late answer after the row was synced:
+            # the field is omitted and the SAME clientSessionId is re-queued.
+            conn = sqlite3.connect(db.db_path)
+            try:
+                conn.execute("UPDATE remote_client_session_outbox SET state = 'synced'")
+                conn.commit()
+            finally:
+                conn.close()
+            self.assertTrue(
+                db.set_meeting_project_choice(
+                    base, meeting_project_id=None, remote_project_id=7
+                )
+            )
+            self.assertEqual(db.sync_client_session_outbox(), 1)
+            row = db.get_client_session_outbox_row(meeting)
+            self.assertEqual(row["client_session_id"], key)
+            resent = json.loads(row["payload_json"])
+            self.assertNotIn("meetingProjectId", resent)
+            self.assertEqual(resent["remoteProjectId"], 7)
+            self.assertEqual(resent["startTs"], base)
+            self.assertEqual(resent["endTs"], base + 600)
+
+    def test_non_meeting_rows_never_carry_meeting_project_id(self) -> None:
+        import sqlite3
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            db = Database(Path(tmp_dir) / "data.db")
+            base = 1_764_000_000
+            overtime = db.start_session(session_type="overtime", source="tray", start_ts=base)
+            conn = sqlite3.connect(db.db_path)
+            try:
+                conn.execute(
+                    "UPDATE sessions SET meeting_project_id = 12, remote_project_id = 7 WHERE id = ?",
+                    (overtime,),
+                )
+                conn.commit()
+            finally:
+                conn.close()
+            db.end_session("overtime", base + 600)
+            db.sync_client_session_outbox()
+            payload = json.loads(db.get_client_session_outbox_row(overtime)["payload_json"])
+            self.assertNotIn("meetingProjectId", payload)
+            self.assertEqual(payload["remoteProjectId"], 7)

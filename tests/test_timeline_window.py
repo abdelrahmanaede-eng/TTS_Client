@@ -461,6 +461,39 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertIn("function isHiddenBlock", template)
         self.assertIn("const HIDDEN_LOG_CATEGORIES", template)
 
+    def test_shift_card_is_gone_from_the_official_tab(self) -> None:
+        """Owner rule (2026-12-16): "شيل الوردية دي".
+
+        The Shift KPI card and the Shift composition card were removed from
+        the Official tab: the Server's shift target is a schedule figure that
+        read "7h 30m" with 0% covered on a day still awaiting finality. The
+        Active and Overtime cards stay.
+        """
+        template = self._html()
+        for gone in (
+            'id="official-shift"',
+            'id="official-shift-sub"',
+            'id="official-title-shift"',
+            'id="official-active-sub"',
+            '"official.shift"',
+            "kpi-shift",
+            'id="official-comp-bar"',
+            'id="official-comp-legend"',
+            '"official.composition"',
+            '"official.covered"',
+            '"official.ofShift"',
+            '"official.uncovered"',
+            '"official.noComposition"',
+            '"official.meetingNote"',
+            "renderOfficialComposition",
+            "shift-bar",
+            "shift-legend",
+            "shift-seg-active",
+        ):
+            self.assertNotIn(gone, template, f"shift surface survived: {gone}")
+        self.assertIn('id="official-active"', template)
+        self.assertIn('id="official-overtime"', template)
+
     def test_meeting_track_is_gone_because_it_duplicated_row_one(self) -> None:
         template = self._html()
         self.assertNotIn('id="track-meetings"', template)
@@ -536,13 +569,21 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertIn("if (!pending && workDate !== ACTIVE_DATE) return;", template)
         # The remote sessions the project lead has not reviewed are listed too.
         self.assertIn("session.remoteApproval", template)
-        # The card lives inside the Summary panel, so switching to the Official
-        # or Timeline tab hides it instead of carrying it across tabs.
+        # The card is pinned inside the Official panel: its rows come from
+        # /api/official, so it renders beside the Server's figures the moment
+        # that fetch lands — no tab switch needed. It must not sit in Summary.
         summary_at = template.index('id="view-summary"')
-        pending_at = template.index('id="pending-card"')
         timeline_at = template.index('id="view-timeline"')
-        self.assertLess(summary_at, pending_at)
-        self.assertLess(pending_at, timeline_at)
+        official_at = template.index('id="view-official"')
+        pending_at = template.index('id="pending-card"')
+        self.assertLess(timeline_at, official_at)
+        self.assertLess(official_at, pending_at)
+        self.assertNotIn('id="pending-card"', template[summary_at:timeline_at])
+        self.assertNotIn('id="pending-card"', template[timeline_at:official_at])
+        # The Official fetch renders it after the payload lands.
+        self.assertIn("renderOfficial(json);", template)
+        official_fetch = template[template.index("async function fetchOfficialDashboardData"):]
+        self.assertIn("renderPendingApprovals();", official_fetch)
 
     def test_trend_strip_follows_the_language_direction(self) -> None:
         template = self._html()

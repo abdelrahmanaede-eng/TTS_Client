@@ -604,29 +604,27 @@ class Database:
                             reason TEXT,
                             is_pause INTEGER NOT NULL DEFAULT 0,
                             project_id INTEGER,
+                            meeting_project_id INTEGER,
+                            remote_project_id INTEGER,
                             day TEXT,
                             change_day TEXT
                         );
                     """)
                     # Copy existing data safely. project_id only exists on newer
                     # schemas, so select it conditionally to support oldest DBs.
+                    # The two server-only ids are the call-start choice; they
+                    # are additive and never affect local project attribution.
                     old_cols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
-                    if "project_id" in old_cols:
-                        insert_sql = """
-                            INSERT INTO sessions_new (id, start_ts, end_ts, session_type, source, note, reason, is_pause, project_id, day, change_day)
-                            SELECT id, start_ts, end_ts, session_type, source,
-                                   COALESCE(note, ''), COALESCE(reason, ''), COALESCE(is_pause, 0),
-                                   project_id, day, change_day
-                            FROM sessions;
-                        """
-                    else:
-                        insert_sql = """
-                            INSERT INTO sessions_new (id, start_ts, end_ts, session_type, source, note, reason, is_pause, project_id, day, change_day)
-                            SELECT id, start_ts, end_ts, session_type, source,
-                                   COALESCE(note, ''), COALESCE(reason, ''), COALESCE(is_pause, 0),
-                                   NULL, day, change_day
-                            FROM sessions;
-                        """
+                    project_col = "project_id" if "project_id" in old_cols else "NULL"
+                    meeting_col = "meeting_project_id" if "meeting_project_id" in old_cols else "NULL"
+                    remote_col = "remote_project_id" if "remote_project_id" in old_cols else "NULL"
+                    insert_sql = f"""
+                        INSERT INTO sessions_new (id, start_ts, end_ts, session_type, source, note, reason, is_pause, project_id, meeting_project_id, remote_project_id, day, change_day)
+                        SELECT id, start_ts, end_ts, session_type, source,
+                               COALESCE(note, ''), COALESCE(reason, ''), COALESCE(is_pause, 0),
+                               {project_col}, {meeting_col}, {remote_col}, day, change_day
+                        FROM sessions;
+                    """
                     conn.execute(insert_sql)
                     conn.execute("DROP TABLE sessions;")
                     conn.execute("ALTER TABLE sessions_new RENAME TO sessions;")
@@ -643,6 +641,14 @@ class Database:
                     cursor.execute("ALTER TABLE sessions ADD COLUMN reason TEXT")
                 if "project_id" not in s_cols:
                     cursor.execute("ALTER TABLE sessions ADD COLUMN project_id INTEGER")
+                # Call-start project choice (client-sessions contract). Kept
+                # separate from the legacy LOCAL `project_id`: a Server project
+                # id stored there would be misread as a local one by
+                # retention/dashboard attribution.
+                if "meeting_project_id" not in s_cols:
+                    cursor.execute("ALTER TABLE sessions ADD COLUMN meeting_project_id INTEGER")
+                if "remote_project_id" not in s_cols:
+                    cursor.execute("ALTER TABLE sessions ADD COLUMN remote_project_id INTEGER")
                 if "is_pause" not in s_cols:
                     cursor.execute("ALTER TABLE sessions ADD COLUMN is_pause INTEGER NOT NULL DEFAULT 0")
 
@@ -1813,13 +1819,20 @@ class Database:
         key it was created with.
 
         ``startTs``/``endTs`` are Unix seconds and ``source`` is the stored
-        auto/tray/manual value. There is no project field: the Server attributes
-        the session to the attendance it fell inside.
+        auto/tray/manual value.
+
+        Project ids are additive. ``remoteProjectId`` is the project of the
+        remote session that covered the call when it started. On ``meeting``
+        rows ``meetingProjectId`` is the project picked in the call-start
+        prompt; the Server uses it instead of the covering remote session's
+        project. "Unlisted project" stores null, so the field is omitted and
+        the Server falls back to the remote session's project as before.
+        Other session types carry no project field.
         """
         end_ts = row["end_ts"]
         note = str(row["note"] or "").strip()
         reason = str(row["reason"] or "").strip()
-        return {
+        payload: dict[str, Any] = {
             "clientSessionId": client_session_id,
             "type": str(row["session_type"]),
             "source": str(row["source"]),
@@ -1829,6 +1842,14 @@ class Database:
             "reason": reason or None,
             "isPause": bool(row["is_pause"]),
         }
+        remote_pid = row["remote_project_id"] if "remote_project_id" in row.keys() else None
+        if remote_pid is not None:
+            payload["remoteProjectId"] = int(remote_pid)
+        if str(row["session_type"]) == "meeting":
+            meeting_pid = row["meeting_project_id"] if "meeting_project_id" in row.keys() else None
+            if meeting_pid is not None:
+                payload["meetingProjectId"] = int(meeting_pid)
+        return payload
 
     @staticmethod
     def _client_session_prefix(conn: sqlite3.Connection) -> str:
@@ -1926,7 +1947,8 @@ class Database:
             unsent = cursor.execute(
                 f"""
                 SELECT s.id, s.start_ts, s.end_ts, s.session_type, s.source,
-                       s.note, s.reason, s.is_pause
+                       s.note, s.reason, s.is_pause,
+                       s.meeting_project_id, s.remote_project_id
                 FROM sessions s
                 WHERE s.session_type IN ({type_placeholders})
                   AND s.end_ts IS NOT NULL
@@ -1944,6 +1966,7 @@ class Database:
                 f"""
                 SELECT s.id, s.start_ts, s.end_ts, s.session_type, s.source,
                        s.note, s.reason, s.is_pause,
+                       s.meeting_project_id, s.remote_project_id,
                        o.outbox_id, o.client_session_id, o.payload_json
                 FROM sessions s
                 JOIN remote_client_session_outbox o ON o.local_session_id = s.id
@@ -2401,6 +2424,48 @@ class Database:
                 self._bump_day_data_version(conn, self._day_from_ts(_ts))
 
         self._execute_with_retry(op)
+
+    def set_meeting_project_choice(
+        self,
+        start_ts: int,
+        meeting_project_id: int | None,
+        remote_project_id: int | None,
+    ) -> bool:
+        """Store the call-start choice on the meeting recorded at ``start_ts``.
+
+        The Server project ids are kept out of the legacy ``project_id``
+        column, which is a *local* id used by the dashboard's project
+        attribution. A late answer (after the meeting closed and was queued)
+        still updates the row: the Outbox rebuilds the payload and re-sends it
+        under the same ``clientSessionId``. ``None`` for the meeting project
+        means "Unlisted project" — the field is omitted on the wire and the
+        Server falls back to the remote session's project.
+        """
+        def op(conn: sqlite3.Connection) -> bool:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT id FROM sessions
+                WHERE session_type = 'meeting' AND start_ts = ?
+                ORDER BY (end_ts IS NOT NULL) ASC, id DESC
+                LIMIT 1
+                """,
+                (int(start_ts),),
+            )
+            row = cursor.fetchone()
+            if row is None:
+                return False
+            cursor.execute(
+                "UPDATE sessions SET meeting_project_id = ?, remote_project_id = ? WHERE id = ?",
+                (
+                    int(meeting_project_id) if meeting_project_id is not None else None,
+                    int(remote_project_id) if remote_project_id is not None else None,
+                    int(row["id"]),
+                ),
+            )
+            return True
+
+        return bool(self._execute_with_retry(op))
 
     def end_session(self, session_type: str, end_ts: int, note: str | None = None) -> list[dict[str, Any]]:
         """Close any open sessions of session_type at end_ts."""

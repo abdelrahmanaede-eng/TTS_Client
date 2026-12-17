@@ -694,6 +694,12 @@ class RemoteUploader:
                     state="synced",
                     server_ack_status=status,
                 )
+                if item.meeting_attendance_id is not None:
+                    logger.info(
+                        "Server stored meeting on attendance %s (client session %s).",
+                        item.meeting_attendance_id,
+                        row["client_session_id"],
+                    )
                 handled += 1
             elif status == "refused":
                 logger.info(

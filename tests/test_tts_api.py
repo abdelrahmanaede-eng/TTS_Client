@@ -1090,6 +1090,46 @@ def test_upload_client_sessions_sends_the_documented_wire_shape(monkeypatch: pyt
     assert result.results[0].code is None
 
 
+def test_meeting_client_session_sends_project_ids_and_parses_meeting_attendance_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: dict[str, object] = {}
+
+    def fake_urlopen(request: object, timeout: int) -> _Response:
+        captured["body"] = json.loads(request.data.decode("utf-8"))  # type: ignore[attr-defined]
+        return _Response(
+            {
+                "results": [
+                    {
+                        "clientSessionId": "pc1:9",
+                        "status": "saved",
+                        "attendanceId": 7,
+                        "meetingAttendanceId": 431,
+                        "code": None,
+                    }
+                ]
+            }
+        )
+
+    monkeypatch.setattr(tts_api, "urlopen", fake_urlopen)
+    item = {
+        "clientSessionId": "pc1:9",
+        "type": "meeting",
+        "source": "tray",
+        "startTs": 1_790_000_000,
+        "endTs": 1_790_001_800,
+        "note": None,
+        "reason": None,
+        "isPause": False,
+        "remoteProjectId": 7,
+        "meetingProjectId": 12,
+    }
+    result = tts_api.TrackerApiClient(_session()).upload_client_sessions([item])
+
+    assert captured["body"]["sessions"] == [item]
+    assert result.results[0].meeting_attendance_id == "431"
+
+
 def test_client_session_result_parses_null_id_and_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         tts_api,
@@ -1104,6 +1144,7 @@ def test_client_session_result_parses_null_id_and_refused(monkeypatch: pytest.Mo
     assert result.results[0].status == "refused"
     assert result.results[0].attendance_id is None
     assert result.results[0].code == "event_invalid"
+    assert result.results[0].meeting_attendance_id is None  # additive field absent on old servers
 
 
 def test_client_session_batch_response_without_results_is_invalid(monkeypatch: pytest.MonkeyPatch) -> None:

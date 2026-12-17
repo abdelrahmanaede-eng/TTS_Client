@@ -54,7 +54,9 @@
 | `note` | TEXT | NULL |
 | `reason` | TEXT | NULL |
 | `is_pause` | INTEGER | NOT NULL DEFAULT `0` |
-| `project_id` | INTEGER | NULL — مرجع منطقي إلى `projects.id` |
+| `project_id` | INTEGER | NULL — مرجع منطقي **محلي** إلى `projects.id` (لا يُستخدم لمعرفات الخادم) |
+| `meeting_project_id` | INTEGER | NULL — المشروع الذي اختاره الموظف في نافذة بدء المكالمة؛ يُرسل كـ `meetingProjectId` على صفوف `meeting` فقط في `client-sessions` |
+| `remote_project_id` | INTEGER | NULL — مشروع جلسة العمل عن بُعد التي غطّت بداية المكالمة؛ يُرسل كـ `remoteProjectId` (اختياري) |
 | `day` | TEXT | NULL — تاريخ البداية `YYYY-MM-DD` |
 | `change_day` | TEXT | NULL — تاريخ آخر تعديل/إغلاق `YYYY-MM-DD` |
 
@@ -147,7 +149,7 @@
 - العطلات (holidays) لم تعد محفوظة محلياً؛ أصبحت مملوكة للخادم (`Hello.holidays`)، ومفاتيح `holidays` القديمة تُزال من `config.json` عند التحميل.
 - الـ migrations تصير داخل معاملة واحدة (`BEGIN IMMEDIATE`) وهي idempotent، وتشمل:
   - إضافة أعمدة `app_name` / `source` / `project_id` / `day` إلى `input_events`.
-  - إضافة `note` / `reason` / `is_pause` / `day` / `change_day` / `project_id` إلى `sessions`.
+  - إضافة `note` / `reason` / `is_pause` / `day` / `change_day` / `project_id` / `meeting_project_id` / `remote_project_id` إلى `sessions`.
   - ترقية قيود CHECK في `sessions` (إضافة `break` و`manual`).
   - إضافة `unclassified_meeting_sec` و`data_version` إلى `daily_summary`.
 - كل الأعمدة المضافة حديثاً تُراجَع عبر `PRAGMA table_info` قبل الإضافة، حتى تعمل الترقية على قواعد بيانات قديمة جداً.

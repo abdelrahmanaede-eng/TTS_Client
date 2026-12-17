@@ -574,14 +574,17 @@ class TrackerClientSessionResult:
 
     ``status`` is one of the Server's ``saved`` / ``unchanged`` / ``refused``;
     ``client_session_id`` is null on the Server only when the sent item had no
-    usable id. ``attendance_id`` is the attendance session the break fell
-    inside (the Server derives it; the desktop never sends a project field).
+    usable id. ``attendance_id`` is the attendance session the item fell
+    inside (the Server derives it). ``meeting_attendance_id`` is new: the
+    Server sets it when a meeting row with ``meetingProjectId`` was saved as a
+    meeting session. It is absent on older servers and on non-meeting rows.
     """
 
     client_session_id: str | None
     status: str
     attendance_id: str | None
     code: str | None
+    meeting_attendance_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -1134,14 +1137,18 @@ class TrackerApiClient:
         return parse_event_batch_result(payload)
 
     def upload_client_sessions(self, sessions: list[dict[str, Any]]) -> TrackerClientSessionBatchResult:
-        """Upload the client's own closed break sessions (INT-002).
+        """Upload the client's own closed meetings and overtime (INT-002).
 
-        Each item carries ``clientSessionId`` (the local sessions row id as
-        text), ``type`` "break", ``source`` auto/tray/manual, Unix-second
-        ``startTs``/``endTs``, and optional ``note``/``reason``/``isPause``.
-        The wire body is ``{"sessions": [...]}`` (no batchId — that field only
-        exists on the segments/events/hub contracts). The Server answers with
-        per-item ``saved`` / ``unchanged`` / ``refused``; a resend updates.
+        Each item carries ``clientSessionId`` (stable per installation and
+        row), ``type`` "meeting"/"overtime", ``source`` auto/tray/manual,
+        Unix-second ``startTs``/``endTs``, and optional
+        ``note``/``reason``/``isPause``. Meeting items may also carry
+        ``remoteProjectId`` and ``meetingProjectId`` (the call-start choice);
+        the same shape is used by the hub's ``SendSessions``. The wire body is
+        ``{"sessions": [...]}`` (no batchId — that field only exists on the
+        segments/events contracts). The Server answers with per-item
+        ``saved`` / ``unchanged`` / ``refused``; a resend with the same key and
+        changed times/projects moves the stored meeting record.
         """
         payload = self._authorized_request(
             "POST",
@@ -2102,6 +2109,8 @@ def parse_client_session_batch_result(payload: Any) -> TrackerClientSessionBatch
     ``clientSessionId`` may be absent/null on a refused item that had no usable
     id, so unlike the segment parser it is optional here; ``status`` stays
     required. ``attendanceId`` is an integer or null on the wire.
+    ``meetingAttendanceId`` is optional and read without requiring the key, so
+    this parser keeps working against a Server that has not shipped it yet.
     """
     data = _require_object(payload, "Client session batch response")
     results_value = data.get("results")
@@ -2117,6 +2126,7 @@ def parse_client_session_batch_result(payload: Any) -> TrackerClientSessionBatch
                 status=str(_required_string(item, "status")),
                 attendance_id=_required_id(item, "attendanceId"),
                 code=_required_string(item, "code", nullable=True),
+                meeting_attendance_id=_optional_id(item.get("meetingAttendanceId")),
             )
         )
     return TrackerClientSessionBatchResult(results=tuple(results))

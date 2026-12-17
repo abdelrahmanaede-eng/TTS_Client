@@ -5053,3 +5053,66 @@ show immediately, approval is not a condition for display.
 - Tests: `tests/test_timeline_window.py::TestSegmentDrivenKpis::
   test_pending_meeting_shows_without_approval_and_stays_out_of_worked`
   (21 passed in the file).
+
+## 101. The Shift card is gone from the Official tab (2026-12-16)
+
+### Report
+
+The owner looked at the Official TTS Server tab on a day still awaiting
+finality and asked *"شيل الوردية دي مين حط الكارد دا"* — the Shift card read
+`7h 30m` with `0% covered` while the Summary showed `3h 54m` worked. The
+schedule target was not requested and only added a second, confusing number
+next to the Server's real figures.
+
+### Decision
+
+- The Shift KPI card (`official-shift`, `official-shift-sub`) and the
+  "Shift composition" card (`official-comp-bar`, `official-comp-legend`) are
+  removed from the Official tab in both languages. The tab now shows two KPI
+  cards: Active and Overtime.
+- `renderOfficialComposition()` and the shift-only helpers it used are gone;
+  the Active card's "% of the shift" sub-line is gone with it. The Server's
+  `shiftMinutes` / `shiftCoveredPercent` are still received and ignored for
+  display, like idle/break before them.
+- No other surface changes: the Summary tab, the timeline, and the Server's
+  own responses are untouched.
+
+### Consequences
+
+- The Official tab has no shift target, no coverage percentage and no
+  uncovered legend; nothing on the page prints `7h 30m` unless the Server
+  reports it as active or overtime.
+- Tests: `tests/test_timeline_window.py::TestSegmentDrivenKpis::
+  test_shift_card_is_gone_from_the_official_tab` pins every removed id, key
+  and CSS class.
+
+## 102. Approvals is pinned inside the Official tab (2026-12-16)
+
+### Report
+
+The owner: *"بفتح لوحة الملخص مش بلاقي الاعتمادات، أخش على لوحة خادم TTS
+الرسمية مش بلاقيها، أجي أرجع للملخص بلاقي الاعتمادات ظهرت — عايزك تثبتها في
+لوحة خادم TTS الرسمية"*. The Approvals card lived in the Summary panel while
+its rows come from `/api/official` (`overtime_requests` + `timeline.sessions`):
+opening Summary first showed nothing because the Official fetch had not run,
+visiting the Official tab filled the hidden Summary card, and only switching
+back revealed it.
+
+### Decision
+
+- `#pending-card` moves out of `#view-summary` into `#view-official`, right
+  after the KPI grid inside `#official-content`.
+- `renderPendingApprovals()` already runs at the end of
+  `fetchOfficialDashboardData()`, so the card now appears in the same tab as
+  the Server figures the moment the payload lands — no tab switch needed, and
+  it stays hidden while the Official fetch is in flight or has no rows.
+- The Summary tab no longer carries the card.
+
+### Consequences
+
+- Opening the Official TTS Server tab shows Approvals (when there is anything
+  pending or decided for the shown day) directly under the KPI cards.
+- Tests: `tests/test_timeline_window.py::TestSegmentDrivenKpis::
+  test_the_day_says_what_is_awaiting_approval` now asserts the card sits after
+  `view-official` and not in Summary/Timeline, and that the Official fetch
+  calls `renderPendingApprovals()`.

@@ -399,29 +399,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
   /* ---------------- Official server tab ---------------- */
   .official-pills { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 12px; }
-  .kpi-shift .kpi-mark { background: transparent; box-shadow: inset 0 0 0 1.5px var(--text-faint); }
   .kpi-overtime .kpi-mark { background: var(--overtime); }
-  .shift-bar {
-    display: flex; align-items: stretch;
-    width: 100%; height: 34px;
-    border-radius: 10px; overflow: hidden; gap: 3px;
-    background: var(--track);
-  }
-  .shift-bar > span {
-    height: 100%;
-    display: flex; align-items: center; justify-content: center;
-    font-size: 11px; font-weight: 600; color: #fff;
-    min-width: 3px; overflow: hidden; white-space: nowrap;
-    transition: width 0.4s ease;
-  }
-  .shift-seg-active { background: var(--work); }
-  .shift-legend {
-    display: flex; flex-wrap: wrap; gap: 8px 20px;
-    margin-top: 12px; font-size: 12px; color: var(--text-dim);
-  }
-  .shift-legend > span { display: inline-flex; align-items: center; gap: 7px; }
-  .shift-legend i { width: 9px; height: 9px; border-radius: 3px; flex: none; }
-  .shift-legend b { color: var(--text); font-weight: 600; }
   .official-bars { height: 150px; }
   .official-bars.is-empty-state { display: block; height: auto; min-height: 0; }
   #official-content.is-refreshing { opacity: 0.5; transition: opacity 0.15s ease; }
@@ -1028,17 +1006,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 
   <!-- VIEW 1: SUMMARY DASHBOARD -->
   <div id="view-summary" role="tabpanel" aria-labelledby="tab-summary-btn">
-    <!-- Approvals: a day the Server counts as 0 has to be able to say why.
-         Kept inside the Summary view so it is hidden with the tab instead of
-         travelling to the Timeline and Official TTS Server tabs. -->
-    <div class="card" id="pending-card" style="display:none;">
-      <div class="card-title">
-        <span data-i18n="card.pending">Approvals</span>
-        <span class="card-sub" id="pending-count"></span>
-      </div>
-      <div id="pending-list"></div>
-    </div>
-
     <div class="card">
       <div class="card-title">
         <span><span data-i18n="card.comparison">Period Comparison</span> <span class="card-sub" id="cmp-range"></span></span>
@@ -1179,12 +1146,6 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
         <div class="kpi-card kpi-worked" role="group" aria-labelledby="official-title-active">
           <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-active" data-i18n="official.active">Active</span></div>
           <div class="kpi-val" id="official-active">-</div>
-          <div class="kpi-sub" id="official-active-sub"></div>
-        </div>
-        <div class="kpi-card kpi-shift" role="group" aria-labelledby="official-title-shift">
-          <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-shift" data-i18n="official.shift">Shift</span></div>
-          <div class="kpi-val" id="official-shift">-</div>
-          <div class="kpi-sub" id="official-shift-sub"></div>
         </div>
         <div class="kpi-card kpi-overtime" role="group" aria-labelledby="official-title-overtime">
           <div class="kpi-title"><span class="kpi-mark" aria-hidden="true"></span><span id="official-title-overtime" data-i18n="official.overtime">Overtime</span></div>
@@ -1193,13 +1154,17 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
         </div>
       </div>
 
-      <div class="card">
+      <!-- Approvals: a day the Server counts as 0 has to be able to say why.
+           Pinned inside the Official panel: the rows come from /api/official
+           (overtime requests + timeline sessions), so they belong beside the
+           Server's own figures. Keeping it here means it renders the moment
+           the Official fetch lands, with no tab switch needed. -->
+      <div class="card" id="pending-card" style="display:none;">
         <div class="card-title">
-          <span data-i18n="official.composition">Shift composition</span>
-          <span class="card-sub" id="official-comp-sub"></span>
+          <span data-i18n="card.pending">Approvals</span>
+          <span class="card-sub" id="pending-count"></span>
         </div>
-        <div class="shift-bar" id="official-comp-bar"></div>
-        <div class="shift-legend" id="official-comp-legend"></div>
+        <div id="pending-list"></div>
       </div>
 
       <div class="card">
@@ -1335,7 +1300,6 @@ const I18N = {
     "official.refresh": "Refresh from Server",
     "official.refreshing": "Refreshing…",
     "official.active": "Active",
-    "official.shift": "Shift",
     "official.overtime": "Overtime",
     "official.days": "Official daily results",
     "official.finality": "Finality",
@@ -1347,13 +1311,7 @@ const I18N = {
     "official.noVersion": "Result version not provided",
     "official.version": "Result version: {v}",
     "official.noRows": "No official daily rows returned.",
-    "official.composition": "Shift composition",
-    "official.covered": "Covered {pct} of the shift",
-    "official.ofShift": "{pct} of the shift",
     "official.overtimeSub": "Approved by the TTS Server",
-    "official.uncovered": "Uncovered",
-    "official.meetingNote": "Meetings {meeting}",
-    "official.noComposition": "The Server returned no shift composition figures.",
     "official.trend": "Official daily activity",
     "official.trendSub": "Active per day, from the TTS Server",
     "official.legendActive": "Active",
@@ -1512,7 +1470,6 @@ const I18N = {
     "official.refresh": "تحديث من الخادم",
     "official.refreshing": "جارٍ التحديث…",
     "official.active": "نشط",
-    "official.shift": "الوردية",
     "official.overtime": "إضافي",
     "official.days": "النتائج اليومية الرسمية",
     "official.finality": "الاعتماد النهائي",
@@ -1524,13 +1481,7 @@ const I18N = {
     "official.noVersion": "رقم الإصدار غير متوفر",
     "official.version": "إصدار النتيجة: {v}",
     "official.noRows": "لا توجد نتائج يومية من الخادم.",
-    "official.composition": "تكوين الوردية",
-    "official.covered": "مغطى {pct} من الوردية",
-    "official.ofShift": "{pct} من الوردية",
     "official.overtimeSub": "معتمد من خادم TTS",
-    "official.uncovered": "غير مغطى",
-    "official.meetingNote": "اجتماعات {meeting}",
-    "official.noComposition": "الخادم لم يرسل أرقام تكوين الوردية.",
     "official.trend": "النشاط اليومي الرسمي",
     "official.trendSub": "النشط لكل يوم من خادم TTS",
     "official.legendActive": "نشط",
@@ -3734,69 +3685,11 @@ function setText(id, value) {
 
 function renderOfficialKpis(kpis) {
   const active = officialNum(kpis.activeMinutes);
-  const shift = officialNum(kpis.shiftMinutes);
   const overtime = officialNum(kpis.overtimeMinutes);
 
   setText('official-active', formatOfficialMinutes(active));
-  setText('official-shift', formatOfficialMinutes(shift));
   setText('official-overtime', formatOfficialMinutes(overtime));
-
-  // The Active sub-line used to read "…% of tracked time", which only made
-  // sense while idle was the other half of tracked time. Idle is gone, so the
-  // card states the same fact against the shift instead.
-  const covered = pickNumber(kpis, ['shiftCoveredPercent']);
-  setText('official-active-sub', shift > 0
-    ? t('official.ofShift', { pct: fmtPctValue(officialPct(active, shift)) })
-    : '');
-  setText('official-shift-sub', covered === null
-    ? ''
-    : t('official.covered', { pct: fmtPctValue(covered) }));
   setText('official-overtime-sub', t('official.overtimeSub'));
-}
-
-function renderOfficialComposition(kpis) {
-  const bar = document.getElementById('official-comp-bar');
-  const legend = document.getElementById('official-comp-legend');
-  if (!bar || !legend) return;
-
-  const active = officialNum(kpis.activeMinutes);
-  const shift = officialNum(kpis.shiftMinutes);
-  const meeting = officialNum(kpis.meetingMinutes);
-  const base = Math.max(shift, active);
-
-  if (base <= 0) {
-    bar.innerHTML = '';
-    bar.style.display = 'none';
-    legend.innerHTML = '<div class="empty-note">' + esc(t('official.noComposition')) + '</div>';
-    return;
-  }
-  bar.style.display = '';
-
-  const activePct = (active / base) * 100;
-  const uncovered = Math.max(0, base - active);
-
-  let html = '';
-  if (activePct > 0.2) {
-    html += '<span class="shift-seg-active" style="width:' + activePct.toFixed(2) + '%"></span>';
-  }
-  bar.innerHTML = html;
-
-  const parts = [
-    '<span><i style="background:var(--work)"></i>' + esc(t('official.active')) +
-      ' <b>' + esc(formatOfficialMinutes(active)) + '</b> \u00b7 <span dir="ltr">' + esc(fmtPctValue(activePct)) + '</span></span>',
-    '<span><i style="background:var(--border)"></i>' + esc(t('official.shift')) +
-      ' <b>' + esc(formatOfficialMinutes(base)) + '</b></span>'
-  ];
-  if (uncovered > 0) {
-    parts.push('<span><i style="background:transparent;box-shadow:inset 0 0 0 1px var(--text-faint)"></i>' + esc(t('official.uncovered')) +
-      ' <b>' + esc(formatOfficialMinutes(uncovered)) + '</b></span>');
-  }
-  if (meeting > 0) {
-    parts.push('<span>' + esc(t('official.meetingNote', {
-      meeting: formatOfficialMinutes(meeting)
-    })) + '</span>');
-  }
-  legend.innerHTML = parts.join('');
 }
 
 function renderOfficialPills(json) {
@@ -4086,7 +3979,6 @@ function renderOfficial(json) {
   const kpis = dashboard.kpis || {};
 
   renderOfficialKpis(kpis);
-  renderOfficialComposition(kpis);
   renderOfficialPills(json);
   renderOfficialTrend(json.trend || []);
   // Only join the tab labels when both sources describe the same day.
