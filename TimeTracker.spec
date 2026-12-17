@@ -11,12 +11,20 @@ os.environ["PATH"] = os.pathsep.join(
     if not re.search(r"(?:^|[\\/])jdk-[^\\/]+[\\/]bin[\\/]?$", entry, re.IGNORECASE)
 )
 
+_spec_dir = globals().get('SPECPATH') or os.getcwd()
+_local_server_hook = os.path.join(
+    _spec_dir, 'time_tracker', 'system', 'server_local.py'
+)
+hiddenimports = []
+if os.path.isfile(_local_server_hook):
+    hiddenimports.append('time_tracker.system.server_local')
+
 a = Analysis(
     ['main.py'],
     pathex=[],
     binaries=[],
     datas=[('assets', 'assets'), ('scripts/post_update_prompt.ps1', 'scripts')],
-    hiddenimports=[],
+    hiddenimports=hiddenimports,
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
