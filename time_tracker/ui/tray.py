@@ -3640,6 +3640,12 @@ class TrayApp:
         self._start_server_request(load_hello=True)
 
     def _on_notification(self, message: str, title: str) -> None:
+        # All Windows corner toasts funnel through here. They are off unless
+        # the employee explicitly opts in via config.json (quiet desktop by
+        # default, owner request). Every call site uses this helper so nothing
+        # can bypass the switch.
+        if not getattr(self.config, "enable_notifications", False):
+            return
         if self._icon:
             try:
                 self._icon.notify(message, title)
@@ -3997,8 +4003,9 @@ class TrayApp:
             set_autostart(new_config.autostart_enabled)
 
             self._on_tracker_state_change()
-            if self._icon:
-                self._icon.notify(t("notif_settings_saved", new_config.language), "BUSSMA_TTS")
+            self._on_notification(
+                t("notif_settings_saved", new_config.language), "BUSSMA_TTS"
+            )
 
         show_settings_dialog_async(
             self.config,
@@ -4162,11 +4169,7 @@ class TrayApp:
     def _check_update_manual(self) -> None:
         """Triggered when the user clicks 'Check for Updates' in tray menu."""
         lang = self.config.language
-        if self._icon:
-            try:
-                self._icon.notify(t("update_checking", lang), "BUSSMA_TTS")
-            except Exception:
-                logger.debug("Ignored exception on a best-effort path", exc_info=True)
+        self._on_notification(t("update_checking", lang), "BUSSMA_TTS")
 
         def _worker() -> None:
             source = self._resolve_update_source()
@@ -4235,8 +4238,7 @@ class TrayApp:
                 prompt_after_install=True,
                 language=lang,
             ):
-                if self._icon:
-                    self._icon.notify(t("update_launch_fail", lang), "BUSSMA_TTS")
+                self._on_notification(t("update_launch_fail", lang), "BUSSMA_TTS")
                 return
             logger.info("Installer launched for version %s; exiting.", info.version)
             self._quit()

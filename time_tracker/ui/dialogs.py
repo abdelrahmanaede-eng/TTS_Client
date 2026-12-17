@@ -2180,6 +2180,7 @@ def show_settings_dialog_async(
                     tick_interval_seconds=config.tick_interval_seconds,
                     autostart_enabled=True,
                     language=lang_var.get(),
+                    enable_notifications=getattr(config, "enable_notifications", False),
                     enable_stretch_reminder=True,
                     stretch_reminder_minutes=config.stretch_reminder_minutes,
                     enable_auto_weekly_backup=True,

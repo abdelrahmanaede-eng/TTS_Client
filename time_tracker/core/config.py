@@ -16,7 +16,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "1.9.7"
+APP_VERSION = "2.0.0"
 DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/abdelrahmanaede-eng/TimeTracker-Updates/main/version.json"
 
 #: Levels accepted by ``logging_setup`` / ``log_level`` in config.json.
@@ -54,6 +54,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "tick_interval_seconds": 5,
     "autostart_enabled": True,
     "language": "en",
+    "enable_notifications": False,
     "enable_stretch_reminder": True,
     "stretch_reminder_minutes": 120,
     "enable_auto_weekly_backup": True,
@@ -177,6 +178,10 @@ class Config:
     tick_interval_seconds: int = 5
     autostart_enabled: bool = True
     language: str = "en"
+    #: Windows corner toast notifications are off by default: the owner asked
+    #: for a quiet desktop. Set true in config.json to opt back in; no UI toggle
+    #: is exposed so a Settings save can never turn them back on by accident.
+    enable_notifications: bool = False
     enable_stretch_reminder: bool = True
     stretch_reminder_minutes: int = 120
     enable_auto_weekly_backup: bool = True
@@ -339,6 +344,7 @@ def load_config(path: Path | None = None) -> Config:
         tick_interval_seconds=_coerce_int(merged, "tick_interval_seconds", 5, minimum=1, maximum=300),
         autostart_enabled=_coerce_bool(merged, "autostart_enabled", True),
         language=_coerce_language(merged),
+        enable_notifications=_coerce_bool(merged, "enable_notifications", False),
         enable_stretch_reminder=_coerce_bool(merged, "enable_stretch_reminder", True),
         stretch_reminder_minutes=_coerce_int(merged, "stretch_reminder_minutes", 120, minimum=1),
         enable_auto_weekly_backup=_coerce_bool(merged, "enable_auto_weekly_backup", True),
