@@ -18,7 +18,6 @@ __pycache__/
 *.sqlite3
 *.log
 .env
-time_tracker/system/server_local.py
 *.pem
 *.pfx
 *.p12

@@ -13,9 +13,6 @@ os.environ["PATH"] = os.pathsep.join(
 )
 
 _spec_dir = globals().get('SPECPATH') or os.getcwd()
-_local_server_hook = os.path.join(
-    _spec_dir, 'time_tracker', 'system', 'server_local.py'
-)
 
 # Release builds (build_installer.bat) set TT_PROTECTED=1 after
 # scripts/compile_protected.py compiled the package to native .pyd modules.
@@ -39,9 +36,6 @@ else:
     _entry = os.path.join(_spec_dir, "main.py")
     hiddenimports = []
     pathex = []
-
-if os.path.isfile(_local_server_hook) and "time_tracker.system.server_local" not in hiddenimports:
-    hiddenimports.append('time_tracker.system.server_local')
 
 a = Analysis(
     [_entry],

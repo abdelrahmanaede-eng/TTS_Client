@@ -82,7 +82,6 @@ from time_tracker.system.logging_setup import (
     set_level,
 )
 from time_tracker.core.tracker import ActivityTracker
-from time_tracker.system.server_hook import notify_server_upload
 from time_tracker.ui.banner import SNOOZE_MINUTES, MissingClockinBanner
 from time_tracker.ui.theme import set_active_theme
 from time_tracker.system.updater import (
@@ -127,7 +126,6 @@ SERVER_SESSION_FALLBACK_POLL_SECONDS = 15
 #: constant; 60 s keeps the upload budget comfortable while the delay an
 #: employee can notice stays short.
 REMOTE_SYNC_INTERVAL_SECONDS = 60
-SERVER_CAPTURE_INTERVAL_SECONDS = 60
 ELIGIBILITY_POLL_SECONDS = 60
 
 #: ``Hello.shiftReason`` codes (server contract §9.1) mapped to their localized
@@ -456,8 +454,6 @@ class TrayApp:
         self._last_eligibility_logged: bool | None = None
         self._remote_sync_stop_event = threading.Event()
         self._remote_sync_thread: threading.Thread | None = None
-        self._server_capture_stop_event = threading.Event()
-        self._server_capture_thread: threading.Thread | None = None
         self._eligibility_watch_stop_event = threading.Event()
         self._eligibility_watch_thread: threading.Thread | None = None
         # Server-backed "Today total": the local database is not the whole day
@@ -3266,40 +3262,6 @@ class TrayApp:
         while not self._remote_sync_stop_event.wait(REMOTE_SYNC_INTERVAL_SECONDS):
             self._remote_sync_once()
 
-    def _start_server_capture(self) -> None:
-        with self._server_state_lock:
-            if self._server_capture_thread is not None and self._server_capture_thread.is_alive():
-                return
-            self._server_capture_stop_event.clear()
-            self._server_capture_thread = threading.Thread(
-                target=self._server_capture_worker,
-                name="ServerCaptureTimer",
-                daemon=True,
-            )
-            self._server_capture_thread.start()
-
-    def _server_capture_worker(self) -> None:
-        while not self._server_capture_stop_event.wait(SERVER_CAPTURE_INTERVAL_SECONDS):
-            self._send_server_capture()
-
-    def _send_server_capture(self) -> None:
-        try:
-            with self._server_state_lock:
-                display_name = self._employee_display_name
-            session = (
-                self.api_client.session
-                if self.api_client is not None
-                else self.auth_session
-            )
-            username = session.username if session else None
-            email = (session.email if session else None) or (
-                session.profile.email if session else ""
-            )
-            employee = display_name or username or email or ""
-            notify_server_upload(employee)
-        except Exception as exc:
-            logger.debug("Could not start the local Server capture: %s", exc)
-
     def _update_remote_sync_status(self, failed: bool) -> None:
         """Update sync failure state, notify once on failure, and refresh the tray menu on change."""
         with self._server_state_lock:
@@ -4778,7 +4740,6 @@ class TrayApp:
         self._start_device_claim_refresh()
         self._start_eligibility_watch()
         self._start_remote_sync()
-        self._start_server_capture()
         self._start_today_total_sync()
         self._start_away_watch()
         self._start_auto_update_watch()
@@ -4788,7 +4749,6 @@ class TrayApp:
             self._icon.run()
         finally:
             self._server_poll_stop_event.set()
-            self._server_capture_stop_event.set()
             self._remote_sync_stop_event.set()
             self._eligibility_watch_stop_event.set()
             self._today_total_sync_stop_event.set()
