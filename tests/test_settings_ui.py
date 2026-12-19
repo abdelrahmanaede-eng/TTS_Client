@@ -9,6 +9,10 @@ were expensive to discover by hand:
   written back (ttk reports the variable *name* from ``cget("text")``);
 * the card layout needs the private ttk family, otherwise every checkbox paints
   the theme's grey background on a white card.
+
+Since the QUAL-01 refactor (A8) the Settings window lives in
+``time_tracker/ui/settings_dialog.py``; the ``dialogs.show_settings_dialog_async``
+entry point is a thin wrapper that must stay thin.
 """
 
 from __future__ import annotations
@@ -17,15 +21,15 @@ import unittest
 from pathlib import Path
 
 import time_tracker.ui.dialogs as dialogs
+import time_tracker.ui.settings_dialog as settings_dialog
 from time_tracker.localization.i18n import TRANSLATIONS
 
 SOURCE = Path(dialogs.__file__).read_text(encoding="utf-8")
+SETTINGS_SOURCE = Path(settings_dialog.__file__).read_text(encoding="utf-8")
 
 
 def _settings_source() -> str:
-    start = SOURCE.index("def show_settings_dialog_async(")
-    end = SOURCE.index("\ndef ", start + 1)
-    return SOURCE[start:end]
+    return SETTINGS_SOURCE
 
 
 class TestScrollJump(unittest.TestCase):
@@ -68,11 +72,11 @@ class TestSettingsLayout(unittest.TestCase):
     def test_cards_use_a_private_ttk_family(self) -> None:
         self.assertIn('SELECT_STYLE = "SettingsRTL"', self.src)
         self.assertIn("style_prefix=SELECT_STYLE", self.src)
-        self.assertIn("background=CARD", self.src)
+        self.assertIn("background=self.CARD", self.src)
         # A live language switch must re-apply the private family, because
         # apply_rtl() only reconfigures the shared one.
         self.assertIn(
-            "configure_rtl_widget_styles(lang, prefix=SELECT_STYLE, background=CARD)",
+            "configure_rtl_widget_styles(self.lang, prefix=SELECT_STYLE, background=self.CARD)",
             self.src,
         )
 
@@ -85,12 +89,12 @@ class TestSettingsLayout(unittest.TestCase):
         self.assertIsNone(re.search(r"(?<!t)tk\.Spinbox\(", self.src))
 
     def test_every_label_is_registered_for_retranslation(self) -> None:
-        self.assertIn("def _reg(", self.src)
-        self.assertIn("def _retranslate(", self.src)
-        # The header is built before the registry exists and used to stay in
+        self.assertIn("def _reg(self", self.src)
+        self.assertIn("def _retranslate(self", self.src)
+        # The header is built before the cards exist and used to stay in
         # the previous language after a switch.
-        self.assertIn('_reg(header_title, "settings_title")', self.src)
-        self.assertIn('_reg(header_sub, "server_schedule_note")', self.src)
+        self.assertIn('_reg(self.header_title, "settings_title")', self.src)
+        self.assertIn('_reg(self.header_sub, "server_schedule_note")', self.src)
 
     def test_scroll_position_survives_a_language_switch(self) -> None:
         self.assertIn("_restore_scroll(position)", self.src)
@@ -100,6 +104,32 @@ class TestSettingsLayout(unittest.TestCase):
         # The retention field label was used as the section heading, so the
         # card read "Retention (days, 0 = keep forever):" twice.
         self.assertIn('_card("sec_data"', self.src)
+
+    def test_one_builder_per_card(self) -> None:
+        """QUAL-01: the window is assembled from per-card builders, not one
+        giant function; every builder must exist and be called from ``build``."""
+        for builder in (
+            "_build_language_card",
+            "_build_theme_card",
+            "_build_features_card",
+            "_build_data_card",
+            "_build_update_card",
+            "_build_projects_card",
+            "_build_action_bar",
+        ):
+            self.assertIn(f"def {builder}(self", self.src)
+            self.assertIn(f"self.{builder}()", self.src)
+
+    def test_dialogs_entry_point_is_only_a_wrapper(self) -> None:
+        """The old ~800-line body must not come back into dialogs.py."""
+        start = SOURCE.index("def show_settings_dialog_async(")
+        end = SOURCE.index("\ndef ", start + 1)
+        wrapper = SOURCE[start:end]
+        self.assertLess(len(wrapper.splitlines()), 40)
+        self.assertIn(
+            "from time_tracker.ui.settings_dialog import show_settings_dialog_async",
+            wrapper,
+        )
 
 
 class TestSectionTitles(unittest.TestCase):

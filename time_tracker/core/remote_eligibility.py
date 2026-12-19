@@ -320,7 +320,7 @@ def _zone(time_zone_id: object):
         from zoneinfo import ZoneInfo
 
         return ZoneInfo(name)
-    except Exception:
+    except (KeyError, ValueError):  # ZoneInfoNotFoundError is a KeyError
         if name not in _logged_bad_zones:
             _logged_bad_zones.add(name)
             logger.warning(

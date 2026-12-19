@@ -28,6 +28,7 @@ from time_tracker.system.tts_api import (
     parse_session_closed,
     parse_settings,
 )
+from time_tracker.system.tts_auth import validate_server_url
 
 logger = logging.getLogger(__name__)
 
@@ -424,7 +425,11 @@ class TrackerSignalRClient:
             ) from exc
 
     def _connect_once(self, access_token: str) -> HubConnection:
-        url = self.api_client.session.profile.server_url.rstrip("/") + HUB_PATH
+        try:
+            server_url = validate_server_url(self.api_client.session.profile.server_url)
+        except ValueError as exc:
+            raise TrackerApiError(400, "tracker.server_url_invalid", str(exc)) from exc
+        url = server_url + HUB_PATH
         connection = self._connection_factory(url, access_token)
         self._closed_event.clear()
         connection.on(SESSION_CHANGED, self.handle_session_changed)

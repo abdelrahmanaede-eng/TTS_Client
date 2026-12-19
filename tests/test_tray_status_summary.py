@@ -99,11 +99,12 @@ def test_show_status_summary_passes_tracker_and_erp_fields(monkeypatch) -> None:
     app = _make_tray_app(lang="ar", signalr_status="connected")
     captured: dict[str, object] = {}
 
-    def fake_dialog(*, summary, lang, on_open_dashboard, on_retry):
+    def fake_dialog(*, summary, lang, on_open_dashboard, on_retry, **extra):
         captured["summary"] = summary
         captured["lang"] = lang
         captured["on_open_dashboard"] = on_open_dashboard
         captured["on_retry"] = on_retry
+        captured.update(extra)
 
     monkeypatch.setattr(tray_module, "show_status_summary_dialog_async", fake_dialog)
 
@@ -121,6 +122,17 @@ def test_show_status_summary_passes_tracker_and_erp_fields(monkeypatch) -> None:
     assert summary["recording_ok"] is True
     assert callable(captured["on_open_dashboard"])
     assert callable(captured["on_retry"])
+    # My Day 2.0 wiring (A1/A2/A3): the window gets the pause action, refresh,
+    # events controls and the optional history/events/outbox sections.
+    assert callable(captured["on_pause"])
+    assert captured["pause_label"] == "إيقاف مؤقت"
+    assert callable(captured["on_refresh"])
+    assert callable(captured["on_mark_events_read"])
+    assert callable(captured["on_clear_events"])
+    assert captured["on_sync_now"] is None  # no uploader on the bare app
+    assert captured["history"] == []  # no database on the bare app
+    assert captured["events"] == []
+    assert captured["outbox"] is None
 
 
 def test_status_summary_dialog_renders_and_centers_when_tk_available(monkeypatch) -> None:

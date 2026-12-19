@@ -326,11 +326,16 @@ class TestDatabaseScenarios(unittest.TestCase):
         self.assertEqual(s["reason"], "schedule")
 
     def test_database_backup_creates_readable_sqlite(self):
-        """backup_database() produces a valid SQLite file that can be opened."""
+        """backup_database() produces an encrypted backup that decrypts to SQLite."""
+        from time_tracker.core import crypto
+
         self.db.record_input_event(999)
         backup_path = self.db.backup_database(Path(self.tmp.name))
         self.assertTrue(backup_path.exists())
         self.assertGreater(backup_path.stat().st_size, 0)
+        # The backup is encrypted at rest; a raw copy is not a readable DB.
+        self.assertTrue(crypto.is_encrypted_file(backup_path))
+        self.assertTrue(crypto.decrypt_file_in_place(backup_path))
         # Must be a valid SQLite3 database
         conn = sqlite3.connect(str(backup_path))
         tables = conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()

@@ -103,7 +103,9 @@ class TestSec07Residual(unittest.TestCase):
             db.record_input_event(_ts(d, 10), app_name="chrome.exe")
             html = generate_dashboard_html(build_dashboard_data(db, Config(), d))
             self.assertIn("history.replaceState", html)
-            self.assertIn("token=", html)  # the initial auth token itself
+            self.assertIn("params.get('token')", html)  # the initial auth token itself
+            self.assertIn("/s/", html)  # reload path carries the token, not a cookie
+            self.assertNotIn("document.cookie", html)
             self.assertNotIn("/api/data?token=", html)  # API uses Authorization now
 
         source = Path(

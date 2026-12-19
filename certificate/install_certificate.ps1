@@ -29,7 +29,7 @@ if (-not $isAdmin -and -not $Elevated) {
     Write-Host 'Click Yes. If you cannot, it is installed for your user account instead.'
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Elevated'
     try {
-        $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+        $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -Verb RunAs -Wait -PassThru
         if ($process.ExitCode -eq 0) {
             Write-Host ''
             Write-Host '[OK] The Bussma certificate is installed for this computer.' -ForegroundColor Green

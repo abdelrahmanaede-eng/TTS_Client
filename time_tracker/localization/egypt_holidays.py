@@ -45,7 +45,7 @@ def load_holiday_data(path: Path | None = None) -> dict[str, Any]:
         if not isinstance(data, dict):
             raise ValueError("holiday data must be a JSON object")
         return data
-    except Exception as exc:
+    except (OSError, ValueError) as exc:  # unreadable file, bad UTF-8 or bad JSON
         logger.warning("Could not load Egyptian holidays data from %s: %s", data_path, exc)
         return {"fixed": [], "years": {}}
 

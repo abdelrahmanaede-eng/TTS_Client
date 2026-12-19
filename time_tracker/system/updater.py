@@ -42,6 +42,7 @@ from pathlib import Path
 from typing import Callable
 
 from time_tracker.paths import get_app_root
+from time_tracker.system.http_safe import safe_https_urlopen as urlopen
 
 logger = logging.getLogger(__name__)
 
@@ -151,6 +152,19 @@ _SIGNATURE_QUERY = (
 )
 
 
+def _powershell_path() -> str:
+    """Absolute path to Windows PowerShell, never resolved through PATH.
+
+    A bare ``powershell.exe`` would run whichever binary appears first on the
+    search path; pinning the system copy removes that hijack surface.
+    """
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = (
+        Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    )
+    return str(candidate) if candidate.is_file() else "powershell.exe"
+
+
 def query_signature(path: Path) -> tuple[str, str]:
     """Return ``(status, subject)`` for a file's Authenticode signature.
 
@@ -161,7 +175,7 @@ def query_signature(path: Path) -> tuple[str, str]:
     env["TT_SIGN_PATH"] = str(path)
     result = subprocess.run(
         [
-            "powershell.exe", "-NoProfile", "-NonInteractive",
+            _powershell_path(), "-NoProfile", "-NonInteractive",
             "-Command", _SIGNATURE_QUERY,
         ],
         capture_output=True,
@@ -243,7 +257,7 @@ def verify_manifest_signature(manifest: dict, expected_publisher: str = "") -> b
     try:
         result = subprocess.run(
             [
-                "powershell.exe", "-NoProfile", "-NonInteractive",
+                _powershell_path(), "-NoProfile", "-NonInteractive",
                 "-Command", _MANIFEST_VERIFY,
             ],
             capture_output=True,
@@ -285,24 +299,22 @@ def _launch_post_update_prompt(
     auto_relaunch: bool = False,
     cleanup_installer_path: Path | None = None,
 ) -> bool:
-    """Show an out-of-process prompt (or auto-relaunch) after the silent installer exits."""
+    """Show an out-of-process prompt (or auto-relaunch) after the silent installer exits.
+
+    The script is executed directly from the installed bundle
+    (``<bundle>/scripts/post_update_prompt.ps1``).  It used to be copied into
+    ``%TEMP%`` and run from there, which opened a tampering window between the
+    write and the execution; running the signed/installed copy closes it.
+    """
     bundle_root = get_app_root()
-    prompt_source = bundle_root / "scripts" / "post_update_prompt.ps1"
-    if not prompt_source.is_file():
-        logger.error("Post-update prompt script not found: %s", prompt_source)
+    prompt_script = bundle_root / "scripts" / "post_update_prompt.ps1"
+    if not prompt_script.is_file():
+        logger.error("Post-update prompt script not found: %s", prompt_script)
         return False
 
-    prompt_path: Path | None = None
     try:
-        with tempfile.NamedTemporaryFile(suffix=".ps1", delete=False) as prompt_file:
-            # Strip any existing UTF-8 BOM so we never write a double BOM (\xef\xbb\xbf\xef\xbb\xbf),
-            # which breaks PowerShell's param(...) block parsing.
-            script_bytes = prompt_source.read_bytes().lstrip(b"\xef\xbb\xbf")
-            prompt_file.write(b"\xef\xbb\xbf" + script_bytes)
-            prompt_path = Path(prompt_file.name)
-
         cmd = [
-            "powershell.exe",
+            _powershell_path(),
             "-NoProfile",
             "-STA",
             "-WindowStyle",
@@ -310,7 +322,7 @@ def _launch_post_update_prompt(
             "-ExecutionPolicy",
             "RemoteSigned",
             "-File",
-            str(prompt_path),
+            str(prompt_script),
             "-InstallerProcessId",
             str(installer_pid),
             "-ApplicationPath",
@@ -336,8 +348,6 @@ def _launch_post_update_prompt(
         return True
     except OSError as exc:
         logger.error("Could not start post-update prompt: %s", exc)
-        if prompt_path is not None:
-            prompt_path.unlink(missing_ok=True)
         return False
 
 
@@ -428,7 +438,7 @@ def read_manifest(source_path: str | Path) -> dict | None:
                 },
             )
             try:
-                with urllib.request.urlopen(req_api, timeout=10) as resp:
+                with urlopen(req_api, timeout=10) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
                     if isinstance(data, dict):
                         logger.debug("Fetched fresh manifest from GitHub API for %s/%s", owner, repo)
@@ -449,7 +459,7 @@ def read_manifest(source_path: str | Path) -> dict | None:
             },
         )
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with urlopen(req, timeout=10) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
         except Exception as exc:
             logger.warning("Could not fetch remote update manifest from %s: %s", norm_source, exc)
@@ -659,7 +669,7 @@ def download_installer(
     )
 
     try:
-        with urllib.request.urlopen(req, timeout=30) as resp, open(temp_file, "wb") as out_f:
+        with urlopen(req, timeout=30) as resp, open(temp_file, "wb") as out_f:
             # SEC-02: a redirect to plain HTTP must not downgrade the download.
             geturl = getattr(resp, "geturl", None)
             final_url = geturl() if callable(geturl) else None

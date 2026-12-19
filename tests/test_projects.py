@@ -466,7 +466,12 @@ class TestV9ToV10Migration(unittest.TestCase):
         backups = sorted(backup_dir.glob(f"pre_migration_v9_to_v{db_mod.SCHEMA_VERSION}_*.db"))
         self.assertEqual(len(backups), 1, f"expected one backup, found {backups}")
 
-        # The backup is a faithful copy of the *pre*-migration schema.
+        # The backup is a faithful copy of the *pre*-migration schema, stored
+        # encrypted at rest (decrypt before inspecting it as SQLite).
+        from time_tracker.core import crypto
+
+        self.assertTrue(crypto.is_encrypted_file(backups[0]))
+        crypto.decrypt_file_in_place(backups[0])
         conn = sqlite3.connect(backups[0])
         try:
             version = conn.execute("SELECT version FROM schema_version LIMIT 1").fetchone()[0]

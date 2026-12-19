@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import platform
+import sys
 import uuid
 from ctypes import wintypes
 from dataclasses import dataclass, replace
@@ -14,23 +15,38 @@ from pathlib import Path
 from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
 from time_tracker.core.config import get_app_dir
+from time_tracker.system.http_safe import safe_api_urlopen as urlopen
 
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TRACKER_API_BASE_URL = "https://apiv2.bussma.com"
 #: Optional override for test environments (INT-005). Set before the app
 #: starts; only absolute HTTPS URLs are accepted, so the production default
-#: stands whenever the variable is missing or unsafe.
+#: stands whenever the variable is missing or unsafe.  Ignored in the frozen
+#: (installed) build: an environment variable must never be able to redirect
+#: employee credentials to another server in production.
 TRACKER_API_BASE_URL_OVERRIDE_ENV = "TTS_TRACKER_API_BASE_URL"
 
 
 def _resolve_tracker_api_base_url() -> str:
-    """Return the API base URL, honouring a safe HTTPS-only env override."""
+    """Return the API base URL, honouring a safe HTTPS-only env override.
+
+    The override is a development/test affordance only.  In the installed
+    (frozen) build it is ignored so no local process or startup script can
+    point the tracker at a different server and harvest sign-in credentials.
+    """
     raw = (os.environ.get(TRACKER_API_BASE_URL_OVERRIDE_ENV) or "").strip().rstrip("/")
     if not raw:
+        return _DEFAULT_TRACKER_API_BASE_URL
+    if getattr(sys, "frozen", False):
+        logger.warning(
+            "Ignoring %s in the installed build: the API base URL is fixed to %s.",
+            TRACKER_API_BASE_URL_OVERRIDE_ENV,
+            _DEFAULT_TRACKER_API_BASE_URL,
+        )
         return _DEFAULT_TRACKER_API_BASE_URL
     parts = urlsplit(raw)
     if parts.scheme != "https" or not parts.netloc or parts.username or parts.password:
@@ -124,7 +140,7 @@ def _protect(plaintext: bytes) -> bytes:
         None,
         None,
         None,
-        0,
+        0x01,  # CRYPTPROTECT_UI_FORBIDDEN: never show a UI prompt
         ctypes.byref(blob_out),
     ):
         raise ctypes.WinError(ctypes.get_last_error())
@@ -159,17 +175,44 @@ def credentials_path() -> Path:
     return get_app_dir() / _CREDENTIALS_FILE
 
 
+def validate_server_url(server_url: str) -> str:
+    """Return a cleaned absolute HTTPS server URL or raise ``ValueError``.
+
+    Shared by sign-in, profile storage and every request path so a stored or
+    typed ``http://`` address can never receive credentials or bearer tokens.
+    """
+    cleaned = (server_url or "").strip()
+    try:
+        parts = urlsplit(cleaned)
+        valid = (
+            parts.scheme.lower() == "https"
+            and bool(parts.hostname)
+            and not parts.username
+            and not parts.password
+            and not parts.query
+            and not parts.fragment
+            and not any(char.isspace() for char in cleaned)
+        )
+        parts.port
+    except ValueError:
+        valid = False
+    if not valid:
+        raise ValueError("Enter a valid HTTPS server URL.")
+    return cleaned.rstrip("/")
+
+
 def save_profile(profile: TrackerAuthProfile) -> Path:
     """Encrypt the server and device profile with the current user's DPAPI key."""
     if not profile.device_id.strip():
         raise ValueError("A device id is required.")
+    server_url = validate_server_url(profile.server_url)
     data = json.dumps(
         {
             "tenant": profile.tenant.strip(),
             "email": profile.email.strip(),
             "device_id": profile.device_id.strip(),
             "device_token": profile.device_token.strip(),
-            "server_url": profile.server_url.strip(),
+            "server_url": server_url,
         },
         ensure_ascii=False,
         separators=(",", ":"),
@@ -207,7 +250,7 @@ def load_profile() -> TrackerAuthProfile | None:
             email=values[1],
             device_id=values[2],
             device_token=values[3],
-            server_url=values[4],
+            server_url=validate_server_url(values[4]),
         )
         if not profile.device_id.strip():
             raise ValueError("Stored tracker profile has no device id.")
@@ -249,28 +292,15 @@ class TrackerAuthClient:
         base_url: str = TRACKER_API_BASE_URL,
         timeout: int = TRACKER_AUTH_TIMEOUT_SECONDS,
     ) -> None:
-        server_url = base_url.strip()
         try:
-            parts = urlsplit(server_url)
-            valid = (
-                parts.scheme.lower() == "https"
-                and bool(parts.hostname)
-                and not parts.username
-                and not parts.password
-                and not parts.query
-                and not parts.fragment
-                and not any(char.isspace() for char in server_url)
-            )
-            parts.port
-        except ValueError:
-            valid = False
-        if not valid:
+            server_url = validate_server_url(base_url)
+        except ValueError as exc:
             raise TrackerAuthError(
                 400,
                 "tracker.server_url_invalid",
                 "Enter a valid HTTPS server URL.",
-            )
-        self.base_url = server_url.rstrip("/")
+            ) from exc
+        self.base_url = server_url
         self.timeout = timeout
 
     def login(self, profile: TrackerAuthProfile, password: str) -> TrackerAuthSession:

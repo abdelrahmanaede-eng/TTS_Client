@@ -233,8 +233,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "erp_status_active_session": "Active",
         "erp_status_inactive_session": "No active session",
         "erp_retry": "Retry server connection/session",
-        "status_summary_title": "Current Status Summary",
-        "status_summary_subtitle": "Live tracker & BUSSMA ERP overview",
+        "status_summary_title": "My Day",
+        "status_summary_subtitle": "Today at a glance — tracker, sessions & events",
         "status_summary_tracker_section": "Tracker",
         "status_summary_erp_section": "BUSSMA ERP",
         "status_summary_lbl_tracker_state": "Tracker state",
@@ -322,6 +322,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tracker_login_server_url_hide": "▾ Server URL",
         "tracker_login_server_url_required": "Enter the server URL.",
         "tracker_login_server_url_invalid": "Enter a valid HTTPS server URL, for example https://apiv2.bussma.com.",
+        "tracker_login_custom_server_warning": "Custom server: your sign-in details will be sent to this address, not the official Bussma server.",
+        "tracker_login_custom_server_title": "Confirm server address",
+        "tracker_login_custom_server_confirm": "You are signing in to a non-official server:\n{server}\n\nYour email and password will be sent to that address. Continue?",
         "tracker_login_submit": "Sign in",
         "tracker_login_exit": "Exit application",
         "tracker_login_server_unavailable": "Could not reach the ERP server. Check your internet connection and server URL, then try again.",
@@ -555,8 +558,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "erp_status_active_session": "نشطة",
         "erp_status_inactive_session": "لا توجد جلسة نشطة",
         "erp_retry": "إعادة الاتصال بالخادم والجلسة",
-        "status_summary_title": "ملخص الحالة الحالية",
-        "status_summary_subtitle": "ملخص حالة التراكر و BUSSMA ERP",
+        "status_summary_title": "يومي",
+        "status_summary_subtitle": "ملخص يومك — التتبع والجلسات والأحداث",
         "status_summary_tracker_section": "التراكر",
         "status_summary_erp_section": "BUSSMA ERP",
         "status_summary_lbl_tracker_state": "حالة التراكر",
@@ -644,6 +647,9 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "tracker_login_server_url_hide": "▾ رابط السيرفر",
         "tracker_login_server_url_required": "أدخل رابط السيرفر.",
         "tracker_login_server_url_invalid": "أدخل رابط HTTPS صحيحاً، مثل https://apiv2.bussma.com.",
+        "tracker_login_custom_server_warning": "سيرفر غير رسمي: بيانات الدخول هتتبعت للعنوان ده مش لسيرفر Bussma الرسمي.",
+        "tracker_login_custom_server_title": "تأكيد عنوان السيرفر",
+        "tracker_login_custom_server_confirm": "أنت تسجّل الدخول لسيرفر غير رسمي:\n{server}\n\nالبريد الإلكتروني وكلمة المرور هيتّبعوا للعنوان ده. تكمل؟",
         "tracker_login_submit": "تسجيل الدخول",
         "tracker_login_exit": "إغلاق البرنامج",
         "tracker_login_server_unavailable": "تعذّر الاتصال بخادم ERP. تحقق من الإنترنت ورابط السيرفر ثم حاول مرة أخرى.",
@@ -823,7 +829,7 @@ def t(key: str, lang: str = "en", **kwargs: Any) -> str:
     if kwargs:
         try:
             return text.format(**kwargs)
-        except Exception:
+        except (KeyError, IndexError, ValueError):  # missing/odd placeholder in a translation
             return text
     return text
 
@@ -846,4 +852,128 @@ TRANSLATIONS["ar"].update({
     "theme_warm": "دافي",
     "theme_hint": "يُطبَّق على داشبورد الويب. أعد فتح الداشبورد بعد الحفظ.",
     "sec_data": "البيانات والاحتفاظ",
+})
+
+
+# ── My Day window, Events Center, event dialog, hotkeys (2026-12-19) ─────────
+TRANSLATIONS["en"].update({
+    # My Day (A1)
+    "myday_today": "Today",
+    "myday_worked": "Worked",
+    "myday_meetings": "Meetings",
+    "myday_project": "Project",
+    "myday_week_title": "Last 7 days (local estimate)",
+    "myday_week_empty": "No history yet",
+    "myday_digest_title": "Summary",
+    "myday_digest_worked": "Worked today: {worked}",
+    "myday_digest_meetings": "Meetings: {duration}",
+    "myday_digest_top_app": "Top app: {app}",
+    "myday_digest_best_day": "Best day this week: {day} ({duration})",
+    "myday_digest_avg": "7-day average: {duration}",
+    "myday_digest_none": "No activity recorded yet today.",
+    "myday_pause": "Pause tracking",
+    "myday_resume": "Resume tracking",
+    "myday_refresh": "Refresh",
+    "myday_updated": "Updated {time}",
+    "myday_unread": "{count} new event(s)",
+    # Upload queue (A3)
+    "myday_outbox_title": "Upload queue",
+    "myday_outbox_waiting": "{count} item(s) waiting to upload",
+    "myday_outbox_failed": "{count} item(s) failed",
+    "myday_outbox_empty": "Everything is uploaded",
+    "myday_outbox_oldest": "Oldest waiting since {time}",
+    "myday_outbox_error": "Last error: {code}",
+    "myday_sync_now": "Upload now",
+    "erp_outbox_waiting": "Upload queue: {count} pending",
+    # Events Center (A2)
+    "events_title": "Recent events",
+    "events_empty": "No events yet.",
+    "events_show_all": "Show all ({count})",
+    "events_show_less": "Show less",
+    "events_mark_read": "Mark all as read",
+    "events_clear": "Clear",
+    "events_unread": "{count} new",
+    # Weekday short names for the 7-day bars
+    "weekday_mon": "Mon",
+    "weekday_tue": "Tue",
+    "weekday_wed": "Wed",
+    "weekday_thu": "Thu",
+    "weekday_fri": "Fri",
+    "weekday_sat": "Sat",
+    "weekday_sun": "Sun",
+    # Settings switches
+    "feat_event_dialog": "Show important events as a dialog (OK / X)",
+    "hint_event_dialog": "Connection loss, failed uploads, automatic clock-out and session closures pop a normal dialog you can dismiss. They are also kept under My Day → Recent events.",
+    "feat_hotkeys": "Global keyboard shortcuts: Ctrl+Alt+P pause/resume, Ctrl+Alt+D dashboard, Ctrl+Alt+S My Day",
+    "hint_hotkeys": "Work while TimeTracker is in the background. A shortcut already used by another app is skipped.",
+})
+TRANSLATIONS["ar"].update({
+    # My Day (A1)
+    "myday_today": "النهاردة",
+    "myday_worked": "وقت العمل",
+    "myday_meetings": "الاجتماعات",
+    "myday_project": "المشروع",
+    "myday_week_title": "آخر 7 أيام (تقديري محلي)",
+    "myday_week_empty": "لا يوجد سجل بعد",
+    "myday_digest_title": "الملخص",
+    "myday_digest_worked": "اشتغلت النهاردة: {worked}",
+    "myday_digest_meetings": "الاجتماعات: {duration}",
+    "myday_digest_top_app": "أكثر تطبيق: {app}",
+    "myday_digest_best_day": "أفضل يوم الأسبوع: {day} ({duration})",
+    "myday_digest_avg": "متوسط 7 أيام: {duration}",
+    "myday_digest_none": "لسه مفيش نشاط متسجل النهاردة.",
+    "myday_pause": "إيقاف مؤقت",
+    "myday_resume": "استئناف التتبع",
+    "myday_refresh": "تحديث",
+    "myday_updated": "آخر تحديث {time}",
+    "myday_unread": "{count} حدث جديد",
+    # Upload queue (A3)
+    "myday_outbox_title": "قائمة الرفع",
+    "myday_outbox_waiting": "{count} عنصر في انتظار الرفع",
+    "myday_outbox_failed": "{count} عنصر فشل رفعه",
+    "myday_outbox_empty": "كل حاجة اترفعت",
+    "myday_outbox_oldest": "أقدم عنصر من {time}",
+    "myday_outbox_error": "آخر خطأ: {code}",
+    "myday_sync_now": "ارفع الآن",
+    "erp_outbox_waiting": "قائمة الرفع: {count} في الانتظار",
+    # Events Center (A2)
+    "events_title": "آخر الأحداث",
+    "events_empty": "لا توجد أحداث لسه.",
+    "events_show_all": "عرض الكل ({count})",
+    "events_show_less": "عرض أقل",
+    "events_mark_read": "تعليم الكل كمقروء",
+    "events_clear": "مسح",
+    "events_unread": "{count} جديد",
+    # Weekday short names for the 7-day bars
+    "weekday_mon": "إثنين",
+    "weekday_tue": "ثلاثاء",
+    "weekday_wed": "أربعاء",
+    "weekday_thu": "خميس",
+    "weekday_fri": "جمعة",
+    "weekday_sat": "سبت",
+    "weekday_sun": "أحد",
+    # Settings switches
+    "feat_event_dialog": "عرض الأحداث المهمة كنافذة تنبيه (موافق / إغلاق)",
+    "hint_event_dialog": "انقطاع الاتصال، فشل الرفع، الإغلاق التلقائي وإغلاق الجلسة بيظهروا كنافذة عادية تقدر تقفلها. وبتتحفظ كمان في يومي → آخر الأحداث.",
+    "feat_hotkeys": "اختصارات لوحة مفاتيح عامة: Ctrl+Alt+P إيقاف/استئناف، Ctrl+Alt+D الداشبورد، Ctrl+Alt+S يومي",
+    "hint_hotkeys": "بتشتغل والتطبيق في الخلفية. أي اختصار مستخدم في برنامج تاني بيتم تخطيه.",
+})
+
+
+# ── Settings window: search, language hint, reset to defaults (A8) ───────────
+TRANSLATIONS["en"].update({
+    "settings_search_label": "Search settings:",
+    "settings_search_hint": "Type a word from a setting's name or description — cards that do not match are hidden.",
+    "settings_no_results": "No setting matches your search.",
+    "btn_reset_defaults": "Reset to defaults",
+    "settings_reset_done": "Defaults restored in the form — click Save to apply.",
+    "hint_language": "Language of the tray, dialogs and the dashboard language toggle.",
+})
+TRANSLATIONS["ar"].update({
+    "settings_search_label": "ابحث في الإعدادات:",
+    "settings_search_hint": "اكتب كلمة من اسم الإعداد أو الوصف — الكروت اللي مش مطابقة بتختفي.",
+    "settings_no_results": "لا يوجد إعداد مطابق للبحث.",
+    "btn_reset_defaults": "إعادة الضبط الافتراضي",
+    "settings_reset_done": "تمت إعادة القيم الافتراضية — اضغط حفظ للتطبيق.",
+    "hint_language": "لغة التراى والنوافذ ومفتاح اللغة في لوحة البيانات.",
 })

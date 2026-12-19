@@ -282,6 +282,78 @@ class TestTrayAutoClockOut:
         # the employee's decision and it already has its own wording.
         assert "900" in app._clockout_notifications_seen
 
+    def test_worker_keeps_one_message_when_state_poll_arrives_mid_request(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # Field report 2026-12-19: the Server closes the session and /state (or
+        # SignalR) delivers the news before clock_out_remote returns. That used
+        # to pop "The TTS Server confirmed your mobile clock-out" on top of the
+        # "Auto Clock-out" dialog. Only the Auto Clock-out message may remain.
+        app, notifications = _make_tray(tmp_path, monkeypatch)
+        app.tracker.set_clocked_in(True)
+        closed_at = "2026-12-19T10:00:00Z"
+
+        def fake_clock_out(*_args, **_kwargs):
+            app._apply_attendance_clock(
+                tts_api.TrackerAttendanceState(
+                    state="clocked_out",
+                    attendance_id="900",
+                    clock_out_at_utc=closed_at,
+                    evaluated_at_utc=closed_at,
+                ),
+                authoritative=True,
+            )
+            return tts_api.TrackerClockOutResult(
+                success=True,
+                attendance_id="900",
+                clock_out_at_utc=closed_at,
+                message=None,
+            )
+
+        app.api_client.clock_out_remote.side_effect = fake_clock_out
+
+        app._auto_clockout_worker("900", AUTO_CLOCKOUT_GRACE_SECONDS)
+
+        assert notifications == [
+            (
+                t("notif_auto_clockout_away", "en", minutes=GRACE // 60),
+                t("notif_auto_clockout_title", "en"),
+            )
+        ]
+
+    def test_worker_keeps_one_message_when_signalr_closed_arrives_mid_request(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        app, notifications = _make_tray(tmp_path, monkeypatch)
+        closed_at = "2026-12-19T10:00:00Z"
+
+        def fake_clock_out(*_args, **_kwargs):
+            app._on_signalr_session_closed(
+                tts_api.TrackerSessionClosed(
+                    attendance_id="900",
+                    clock_out_utc=closed_at,
+                    close_reason=None,
+                    close_source=None,
+                )
+            )
+            return tts_api.TrackerClockOutResult(
+                success=True,
+                attendance_id="900",
+                clock_out_at_utc=closed_at,
+                message=None,
+            )
+
+        app.api_client.clock_out_remote.side_effect = fake_clock_out
+
+        app._auto_clockout_worker("900", AUTO_CLOCKOUT_GRACE_SECONDS)
+
+        assert notifications == [
+            (
+                t("notif_auto_clockout_away", "en", minutes=GRACE // 60),
+                t("notif_auto_clockout_title", "en"),
+            )
+        ]
+
     def test_worker_releases_the_in_progress_flag_on_failure(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -301,6 +373,8 @@ class TestTrayAutoClockOut:
             )
         ]
         assert app._mc_state_machine._auto_closed is None
+        # The failed attempt must not silence a later genuine clock-out.
+        assert "900" not in app._clockout_notifications_seen
 
     def test_worker_ignores_a_non_numeric_attendance_id(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

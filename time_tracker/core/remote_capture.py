@@ -23,6 +23,7 @@ reported but no longer filters anything.
 from __future__ import annotations
 
 import logging
+import sqlite3
 import uuid
 from datetime import datetime, timezone
 from typing import Any
@@ -241,7 +242,7 @@ class RemoteSegmentCollector:
         """
         try:
             sessions = self.db.get_sessions_between(int(start_epoch), int(end_epoch))
-        except Exception as exc:  # pragma: no cover - best effort
+        except (sqlite3.Error, OSError) as exc:  # pragma: no cover - best effort
             logger.debug("Could not read meeting sessions for a Segment: %s", exc)
             return None
         lowered = None

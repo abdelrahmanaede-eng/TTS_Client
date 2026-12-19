@@ -22,7 +22,7 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <meta http-equiv="Referrer-Policy" content="no-referrer">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; script-src-elem 'unsafe-inline'; script-src-attr 'none'; style-src 'unsafe-inline'; img-src data:; connect-src http://127.0.0.1:* http://localhost:*; font-src data:">
+<meta http-equiv="Content-Security-Policy" content="__TT_CSP__">
 <title>BUSSMA_TTS — Time Tracking System | Bussma</title>
 <style>
   /* Three selectable palettes. `data-theme` on <html> switches every token. */
@@ -332,6 +332,8 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
     margin-bottom: 16px;
     box-shadow: var(--shadow);
   }
+  .digest-list { margin: 0; padding-inline-start: 18px; display: grid; gap: 6px; font-size: 13px; line-height: 1.55; color: var(--text); }
+  .digest-list li::marker { color: var(--accent); }
   .card-title {
     display: flex; align-items: center; justify-content: space-between;
     gap: 12px; flex-wrap: wrap;
@@ -867,12 +869,21 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
   var qToken = params.get('token');
   if (qToken) {
     try { sessionStorage.setItem('tt_dash_token', qToken); } catch (e) {}
-    // The navigation reload sends cookies but cannot send an Authorization
-    // header, so keep a loopback-only, Strict cookie for page reloads.
-    try { document.cookie = 'tt_dash_token=' + encodeURIComponent(qToken) + '; Path=/; SameSite=Strict'; } catch (e) {}
-  }
-  if (location.search && location.search.indexOf('token=') !== -1) {
-    try { history.replaceState(null, '', location.pathname); } catch (e) {}
+    // Reloads are navigations and cannot send an Authorization header. Move
+    // the token into a server-scoped path (/s/<token>/) instead of a cookie:
+    // a 127.0.0.1 cookie is sent to every local port, while this path only
+    // exists on this dashboard's own port.
+    try {
+      var keep = [];
+      params.forEach(function (v, k) {
+        if (k !== 'token') keep.push(encodeURIComponent(k) + '=' + encodeURIComponent(v));
+      });
+      history.replaceState(
+        null,
+        '',
+        '/s/' + encodeURIComponent(qToken) + '/' + (keep.length ? '?' + keep.join('&') : '')
+      );
+    } catch (e) {}
   }
 })();
 </script>
@@ -977,6 +988,14 @@ DASHBOARD_TEMPLATE = r"""<!DOCTYPE html>
       <div class="kpi-val" id="kpi-val-meeting">__TT_MEETING__</div>
       <div class="kpi-sub" id="kpi-sub-meeting" data-i18n="kpi.meeting.sub">Confirmed meetings, not counted as Worked Time</div>
     </div>
+  </div>
+
+  <!-- Daily digest (A4): rule-based summary of the selected day -->
+  <div class="card" id="digest-card" role="region" aria-labelledby="digest-title">
+    <div class="card-title">
+      <span><span id="digest-title" data-i18n="digest.title">Today at a Glance</span> <span class="card-sub" data-i18n="digest.sub">Rule-based summary — figures from the TTS Server</span></span>
+    </div>
+    <ul class="digest-list" id="digest-list"></ul>
   </div>
 
   <!-- 14-Day History Volume Bar -->
@@ -1195,6 +1214,15 @@ const SERVER_TOKEN = __TT_SERVER_TOKEN__;
 const I18N = {
   en: {
     "app.subtitle": "Official TTS Server Dashboard (Authoritative)",
+    "digest.title": "Today at a Glance",
+    "digest.sub": "Rule-based summary — figures from the TTS Server",
+    "digest.worked": "Worked {worked}",
+    "digest.meetings": "Meetings: {n} ({dur})",
+    "digest.topApp": "Top app: {app} ({dur})",
+    "digest.focus": "Longest focus block: {start} – {end} ({dur})",
+    "digest.vsAvg": "Compared with your 7-day average: {delta}",
+    "digest.vsAvgNone": "No 7-day average yet",
+    "digest.empty": "No activity recorded on this day.",
     "action.refresh": "Refresh",
     "action.refresh.title": "Refresh from the TTS Server",
     "action.print": "Print",
@@ -1349,6 +1377,15 @@ const I18N = {
   },
   ar: {
     "app.subtitle": "لوحة خادم TTS الرسمي (معتمدة)",
+    "digest.title": "نظرة سريعة على اليوم",
+    "digest.sub": "ملخص بقواعد ثابتة — الأرقام من خادم TTS",
+    "digest.worked": "وقت العمل: {worked}",
+    "digest.meetings": "الاجتماعات: {n} ({dur})",
+    "digest.topApp": "أكثر تطبيق: {app} ({dur})",
+    "digest.focus": "أطول فترة تركيز: {start} – {end} ({dur})",
+    "digest.vsAvg": "مقارنة بمتوسط آخر 7 أيام: {delta}",
+    "digest.vsAvgNone": "مفيش متوسط لآخر 7 أيام لسه",
+    "digest.empty": "لا يوجد نشاط مسجل في اليوم ده.",
     "action.refresh": "تحديث",
     "action.refresh.title": "تحديث البيانات من خادم TTS",
     "action.print": "طباعة",
@@ -1680,10 +1717,31 @@ let OFFICIAL_ERROR = null;
 // Monotonic request id: a slow response for an older date must never overwrite
 // the figures of the date the user is looking at now.
 let OFFICIAL_FETCH_SEQ = 0;
-let LIVE_FETCH_IN_FLIGHT = false;
+let LIVE_FETCH_SEQ = 0;
+let LIVE_FETCHES = 0;
+let LIVE_SEQ_BY_DATE = {};
 let LIVE_LOADING_DATE = null;
 let PREVIOUS_DATE = null;
 let OFFICIAL_RESULT_VERSION = null;
+
+/* True when the payload already tells us the day has no activity.
+   The Server's `days` map carries every day with records and omits days with
+   none, so a date inside the covered range (or after today) that is missing
+   from the map is an empty day, not a missing page. Fetching it from the
+   Server took seconds and used to leave the page stuck on "Syncing…". */
+function dayIsKnownEmpty(dateStr) {
+  if (!dateStr || DAYS[dateStr]) return false;
+  const keys = Object.keys(DAYS || {});
+  const avail = Array.isArray(ROOT_DATA.available_dates) ? ROOT_DATA.available_dates : [];
+  if (!keys.length && !avail.length) return false;
+  const today = serverToday();
+  if (dateStr > today) return true;
+  let minKey = '';
+  keys.concat(avail).forEach(k => {
+    if (/^\d{4}-\d{2}-\d{2}$/.test(k) && (!minKey || k < minKey)) minKey = k;
+  });
+  return !minKey || dateStr >= minKey;
+}
 
 function getEmptyDay(dateStr) {
   const d = parseDay(dateStr);
@@ -2095,6 +2153,29 @@ function hmString(seconds) {
   return hours + 'h ' + String(minutes).padStart(2, '0') + 'm';
 }
 
+/* Local tab labels for an app whose Server rows carry no `context`.
+   `app_contexts` is display-only (see visualizer._attach_local_app_contexts):
+   the weights are local sample counts, scaled to the Server's total for the
+   app, so the row's total and percentage never change. */
+function localAppSlices(appName, totalSeconds) {
+  const map = (CURRENT_DATA && CURRENT_DATA.app_contexts) || null;
+  if (!map || !appName) return [];
+  const want = String(appName).trim().toLowerCase();
+  let rows = null;
+  Object.keys(map).forEach(key => {
+    if (String(key).trim().toLowerCase() === want) rows = map[key];
+  });
+  if (!Array.isArray(rows) || !rows.length) return [];
+  const weights = rows.map(r => Math.max(0, Number(r && r.weight) || 0));
+  const sum = weights.reduce((a, b) => a + b, 0);
+  if (!(sum > 0)) return [];
+  const total = Math.max(0, Math.round(Number(totalSeconds) || 0));
+  return rows.map((r, i) => {
+    const sec = Math.max(1, Math.round(total * weights[i] / sum));
+    return { context: String((r && r.context) || '').trim(), seconds: sec, active_seconds: sec };
+  }).filter(s => s.context);
+}
+
 /* The Server reports a browser as one row *per tab*. This card is about
    applications, so the rows are rolled up per executable before the top-8 cut:
    slicing the raw rows first let a browser with six tabs take six of the eight
@@ -2123,7 +2204,10 @@ function groupAppUsage(appUsage) {
 
   const rows = Array.from(groups.values());
   rows.forEach(group => {
-    group.slices.sort((a, b) => b.active_seconds - a.active_seconds);
+    if (!group.slices.length) {
+      group.slices = localAppSlices(group.app_name, group.active_seconds);
+    }
+    group.slices.sort((a, b) => (b.active_seconds || b.seconds || 0) - (a.active_seconds || a.seconds || 0));
     group.percentage = total > 0
       ? Math.round((group.active_seconds / total) * 1000) / 10
       : Math.round(group.percentage * 10) / 10;
@@ -3068,6 +3152,80 @@ function renderPendingApprovals() {
   ).join('');
 }
 
+/* =====================================================================
+   Daily digest (A4): a rule-based summary of the selected day.
+   No AI here: every number comes from the Server payload the cards already
+   use, the sentences are fixed templates in both languages.
+   ===================================================================== */
+function digestDeltaText(deltaSec) {
+  if (deltaSec === null || deltaSec === undefined || isNaN(deltaSec)) return '';
+  const sign = deltaSec > 0 ? '+' : (deltaSec < 0 ? '-' : '');
+  return sign + hmString(Math.abs(deltaSec));
+}
+
+function renderDigest() {
+  const list = document.getElementById('digest-list');
+  if (!list) return;
+  const split = dayNetSplit(CURRENT_DATA);
+  const workedSec = split.workedSec;
+  const meetingSec = split.meetingSec;
+  const items = [];
+  if (!(workedSec > 0) && !(meetingSec > 0)) {
+    items.push(t('digest.empty'));
+  } else {
+    items.push(t('digest.worked', { worked: hmString(workedSec) }));
+    if (meetingSec > 0) {
+      const meetingBlocks = (CURRENT_DATA.status_blocks || []).filter(b => blockTypeOf(b) === 'meeting');
+      const meetingsCount = meetingBlocks.length
+        || (Array.isArray(CURRENT_DATA.meetings) ? CURRENT_DATA.meetings.length : 0)
+        || 1;
+      items.push(t('digest.meetings', { n: meetingsCount, dur: hmString(meetingSec) }));
+    }
+    const apps = (CURRENT_DATA.app_usage || []).slice().sort(
+      (a, b) => (Number(b && b.active_seconds) || 0) - (Number(a && a.active_seconds) || 0)
+    );
+    if (apps.length && Number(apps[0].active_seconds) > 0) {
+      items.push(t('digest.topApp', {
+        app: String(apps[0].app_name || ''),
+        dur: hmString(Number(apps[0].active_seconds))
+      }));
+    }
+    let best = null;
+    (CURRENT_DATA.status_blocks || []).forEach(b => {
+      if (blockTypeOf(b) !== 'work') return;
+      const s = Number(b && b.start_ts) || 0;
+      const e = Number(b && b.end_ts) || 0;
+      if (e > s && (!best || (e - s) > best.d)) best = { s: s, e: e, d: e - s };
+    });
+    if (best) {
+      items.push(t('digest.focus', {
+        start: fmtClockTs(best.s, ''),
+        end: fmtClockTs(best.e, ''),
+        dur: hmString(best.d)
+      }));
+    }
+    const days = DAYS || ROOT_DATA.days || {};
+    const anchor = parseIsoDateLocal(ACTIVE_DATE);
+    if (anchor) {
+      let sum = 0, count = 0;
+      for (let i = 1; i <= 7; i++) {
+        const key = isoDateLocal(addDaysLocal(anchor, -i));
+        const day = days[key];
+        if (!day || !hasData(day)) continue;
+        const sec = dayNetSplit(day).workedSec;
+        if (sec > 0) { sum += sec; count += 1; }
+      }
+      if (count > 0) {
+        const avg = Math.round(sum / count);
+        items.push(t('digest.vsAvg', { delta: digestDeltaText(workedSec - avg) }));
+      } else {
+        items.push(t('digest.vsAvgNone'));
+      }
+    }
+  }
+  list.innerHTML = items.map(line => '<li>' + esc(line) + '</li>').join('');
+}
+
 function renderSelectedDay() {
   const picker = document.getElementById('date-picker-input');
   if (picker) picker.value = ACTIVE_DATE;
@@ -3098,6 +3256,7 @@ function renderSelectedDay() {
   // Meetings are re-derived from the day's segments so the card always agrees
   // with the timeline printed right below it (and updates Worked Time).
   applySegmentKpis();
+  renderDigest();
 
   const appsCount = document.getElementById('apps-active-count');
   if (appsCount) appsCount.textContent = t('card.apps.count', { n: countDistinctApps(CURRENT_DATA.app_usage) });
@@ -3143,7 +3302,7 @@ function selectDay(dateStr, opts) {
     : t('toast.noData', { date: label });
   toast(message, t('action.undo'), () => selectDay(previous), 'day');
 
-  if (!known && (SERVER_PORT || location.port)) {
+  if (!known && (SERVER_PORT || location.port) && !dayIsKnownEmpty(dateStr)) {
     LIVE_LOADING_DATE = dateStr;
     updateEmptyDayBanner();
     fetchLiveDashboardData(false);
@@ -3293,17 +3452,22 @@ function addDaysLocal(d, days) {
 }
 
 function calendarPeriodRange(kind, anchorDate) {
+  // Current period runs from its calendar start through the selected day
+  // (period-to-date); the previous period is the whole previous calendar
+  // period. So on a Sunday the current week is that Sunday only, compared
+  // with the full Sunday→Saturday week before it; on the 3rd of a month the
+  // current month is day 1→3, compared with the whole previous month.
   if (kind === 'week') {
     // getDay(): 0 = Sunday … 6 = Saturday
     const curStart = addDaysLocal(anchorDate, -anchorDate.getDay());
-    const curEnd = addDaysLocal(curStart, 6);
+    const curEnd = anchorDate;
     const prevStart = addDaysLocal(curStart, -7);
     const prevEnd = addDaysLocal(prevStart, 6);
     return { curStart, curEnd, prevStart, prevEnd };
   }
   if (kind === 'month') {
     const curStart = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 1);
-    const curEnd = new Date(anchorDate.getFullYear(), anchorDate.getMonth() + 1, 0);
+    const curEnd = anchorDate;
     const prevStart = new Date(anchorDate.getFullYear(), anchorDate.getMonth() - 1, 1);
     const prevEnd = new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 0);
     return { curStart, curEnd, prevStart, prevEnd };
@@ -3391,6 +3555,12 @@ function formatDelta(value) {
   return '<span class="' + cls + '">' + sign + esc(value) + '%</span>';
 }
 
+function cmpDateLabel(value) {
+  const iso = parseIsoDateLocal(value);
+  if (iso) return fmtDateShort(isoDateLocal(iso));
+  return localizeDateText(value || '');
+}
+
 function setPeriod(kind) {
   ACTIVE_PERIOD = kind;
   document.querySelectorAll('[data-period]').forEach(btn => {
@@ -3416,8 +3586,8 @@ function renderComparison() {
   const delta = period.delta || {};
   if (rangeEl) {
     rangeEl.textContent = t('cmp.range', {
-      start: localizeDateText(cur.start || ''),
-      end: localizeDateText(cur.end || '')
+      start: cmpDateLabel(cur.start || ''),
+      end: cmpDateLabel(cur.end || '')
     });
   }
 
@@ -3638,6 +3808,21 @@ function contextSlicesByApp(appUsage) {
     if (!map.has(key)) map.set(key, []);
     map.get(key).push({ context: context, seconds: Number(item.active_seconds) || 0 });
   });
+  // Days the Server sent without contexts can still be labelled from the local
+  // capture the dashboard attached as `app_contexts` (display only).
+  const local = (CURRENT_DATA && CURRENT_DATA.app_contexts) || null;
+  if (local) {
+    Object.keys(local).forEach(app => {
+      const key = String(app).trim().toLowerCase();
+      if (!key || map.has(key)) return;
+      const total = (appUsage || []).reduce((sum, item) => {
+        const name = appBaseName(item);
+        return name && name.toLowerCase() === key ? sum + (Number(item.active_seconds) || 0) : sum;
+      }, 0);
+      const slices = localAppSlices(app, total);
+      if (slices.length) map.set(key, slices);
+    });
+  }
   map.forEach(list => list.sort((a, b) => b.seconds - a.seconds));
   return map;
 }
@@ -3867,8 +4052,12 @@ async function fetchOfficialDashboardData(showLoading) {
 /* =====================================================================
    14. Live dashboard sync
    ===================================================================== */
-async function fetchLiveDashboardData(userTriggered) {
-  if (LIVE_FETCH_IN_FLIGHT && !userTriggered) return;
+async function fetchLiveDashboardData(userTriggered, isPoll) {
+  const requestedDate = ACTIVE_DATE;
+  // Background polling skips while a request is running and never asks the
+  // Server for a day the payload already knows is empty. A day the employee
+  // just picked is never skipped: skipping it left "Syncing…" stuck forever.
+  if (isPoll && (LIVE_FETCHES > 0 || dayIsKnownEmpty(requestedDate))) return;
   const btn = document.getElementById('live-refresh-btn');
   const badge = document.getElementById('live-status-badge');
   const port = SERVER_PORT || location.port;
@@ -3876,45 +4065,69 @@ async function fetchLiveDashboardData(userTriggered) {
   try { storedToken = sessionStorage.getItem('tt_dash_token') || ''; } catch (e) {}
   const token = SERVER_TOKEN || storedToken || (new URLSearchParams(location.search).get('token')) || '';
   if (!port || !token) {
-    LIVE_LOADING_DATE = null;
+    if (LIVE_LOADING_DATE === requestedDate) LIVE_LOADING_DATE = null;
+    updateEmptyDayBanner();
     if (badge) {
       badge.textContent = t('status.syncUnavailable');
       badge.style.color = '#f59e0b';
     }
     return;
   }
-  LIVE_FETCH_IN_FLIGHT = true;
-  if (btn) btn.disabled = true;
+  const mySeq = ++LIVE_FETCH_SEQ;
+  LIVE_FETCHES += 1;
+  // Only a user-triggered refresh puts the button into "Syncing…"; a silent
+  // background poll or a day load must not make the page look stuck.
   const label = btn ? btn.querySelector('[data-i18n="action.refresh"]') : null;
-  if (label) label.textContent = t('action.syncing');
+  if (userTriggered) {
+    if (btn) btn.disabled = true;
+    if (label) label.textContent = t('action.syncing');
+  }
   let lastStatus = 0;
   try {
     const host = location.hostname || '127.0.0.1';
     const proto = location.protocol.indexOf('http') === 0 ? location.protocol : 'http:';
     const refreshParam = userTriggered ? '&refresh=1' : '';
-    const url = proto + '//' + host + ':' + port + '/api/data?date=' + encodeURIComponent(ACTIVE_DATE) + refreshParam;
+    const url = proto + '//' + host + ':' + port + '/api/data?date=' + encodeURIComponent(requestedDate) + refreshParam;
     const resp = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token } });
     lastStatus = resp.status;
     const rawText = await resp.text();
     let json = null;
     try { json = rawText ? JSON.parse(rawText) : null; } catch (e) {}
     if (json && json.data) {
+      if (mySeq < (LIVE_SEQ_BY_DATE[requestedDate] || 0)) return;
+      LIVE_SEQ_BY_DATE[requestedDate] = mySeq;
       const freshRoot = json.data;
-      Object.assign(ROOT_DATA, freshRoot);
-      DAYS = freshRoot.days || {};
-      if (DAYS[ACTIVE_DATE]) {
-        CURRENT_DATA = DAYS[ACTIVE_DATE];
-      } else if (ACTIVE_DATE === freshRoot.selected_date) {
-        CURRENT_DATA = freshRoot;
-      } else {
-        CURRENT_DATA = getEmptyDay(ACTIVE_DATE);
+      const freshDays = (freshRoot.days && typeof freshRoot.days === 'object') ? freshRoot.days : {};
+      // Merge instead of replacing: a payload for an older date only reaches
+      // back from that date and used to erase later days, so today's data
+      // vanished after looking at yesterday.
+      const mergedDays = Object.assign({}, DAYS, freshDays);
+      DAYS = mergedDays;
+      freshRoot.days = mergedDays;
+      const dates = new Set(ROOT_DATA.available_dates || []);
+      (freshRoot.available_dates || []).forEach(d => {
+        if (typeof d === 'string' && d) dates.add(d);
+      });
+      freshRoot.available_dates = Array.from(dates).sort().reverse();
+      ROOT_DATA.available_dates = freshRoot.available_dates;
+      if (!mergedDays[requestedDate] && freshRoot.selected_date === requestedDate) {
+        const dayObj = Object.assign({}, freshRoot);
+        delete dayObj.days;
+        mergedDays[requestedDate] = dayObj;
       }
-      initDateControls();
-      withScrollAnchor(renderSelectedDay);
-      renderComparison();
-      updateServerStatusBanner(freshRoot);
-      if (userTriggered && ACTIVE_VIEW === 'official') {
-        fetchOfficialDashboardData(false);
+      // A response for another date only fills the cache; it must never
+      // repaint the day the employee is looking at now.
+      if (requestedDate === ACTIVE_DATE) {
+        Object.assign(ROOT_DATA, freshRoot);
+        ROOT_DATA.days = mergedDays;
+        CURRENT_DATA = DAYS[requestedDate] || getEmptyDay(requestedDate);
+        initDateControls();
+        withScrollAnchor(renderSelectedDay);
+        renderComparison();
+        updateServerStatusBanner(freshRoot);
+        if (userTriggered && ACTIVE_VIEW === 'official') {
+          fetchOfficialDashboardData(false);
+        }
       }
     } else if (!resp.ok) {
       throw new Error((json && (json.message || json.error)) || ('HTTP ' + resp.status));
@@ -3926,11 +4139,13 @@ async function fetchLiveDashboardData(userTriggered) {
       badge.style.color = '#f87171';
     }
   } finally {
-    LIVE_FETCH_IN_FLIGHT = false;
-    LIVE_LOADING_DATE = null;
+    LIVE_FETCHES = Math.max(0, LIVE_FETCHES - 1);
+    if (LIVE_LOADING_DATE === requestedDate) LIVE_LOADING_DATE = null;
     updateEmptyDayBanner();
-    if (btn) btn.disabled = false;
-    if (label) label.textContent = t('action.refresh');
+    if (LIVE_FETCHES === 0) {
+      if (btn) btn.disabled = false;
+      if (label) label.textContent = t('action.refresh');
+    }
   }
 }
 
@@ -3999,7 +4214,7 @@ function bindInlineHandlers() {
 if (SERVER_PORT || location.port) {
   setInterval(() => {
     if (!document.hidden) {
-      fetchLiveDashboardData(false);
+      fetchLiveDashboardData(false, true);
       if (ACTIVE_VIEW === 'official') fetchOfficialDashboardData(false);
     }
   }, 60000);

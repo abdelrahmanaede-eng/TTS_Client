@@ -19,11 +19,14 @@ historical data are retrieved from the TTS Server as the Single Source of Truth.
 
 from __future__ import annotations
 
+import base64
 import copy
+import hashlib
 import hmac
 import http.server
 import json
 import logging
+import re
 import secrets
 import socketserver
 import tempfile
@@ -42,6 +45,7 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from time_tracker.system.tts_api import TrackerApiClient
 
+from time_tracker.core import crypto
 from time_tracker.core.config import (
     DEFAULT_DASHBOARD_THEME,
     Config,
@@ -68,14 +72,13 @@ logger = logging.getLogger(__name__)
 def get_dashboard_html_path() -> Path:
     """Return path for the local visual dashboard HTML file.
 
-    The app data folder comes first: ``Documents\\TimeTracker`` is shared by
-    every profile on the machine, so a second profile (or a test run) overwrote
-    the first one's dashboard (bug F4, E2E 2026-12-11). Documents stays as the
-    fallback for an install where AppData is unwritable, and Temp last.
+    The app data folder is the only normal location: the static snapshot
+    contains the employee's activity data, so it stays in the private per-user
+    folder (never Documents, which may be shared or synced to OneDrive).
+    Temp remains a last resort for a locked-down profile.
     """
     candidates = [
         get_app_dir() / "Dashboard",
-        Path.home() / "Documents" / "TimeTracker",
         Path(tempfile.gettempdir()) / "TimeTracker",
     ]
     fallback = Path(tempfile.gettempdir()) / "TimeTracker"
@@ -613,6 +616,84 @@ def _overlay_open_meeting_on_official(
     return official
 
 
+def _attach_local_app_contexts(
+    data: dict[str, Any],
+    db: Database | None,
+) -> dict[str, Any]:
+    """Attach local browser-tab labels as a display-only fallback.
+
+    Older Server payloads (and days recorded before the Server advertised
+    ``activityContextEnabled``) return a browser row such as ``chrome.exe``
+    without any ``context``, so the Top Applications card had no tab line under
+    it even though the Desktop had captured the titles locally.  The Server
+    stays authoritative for every number: this only adds ``app_contexts``
+    weights (event counts) that the page uses to label an app whose rows carry
+    no ``context`` at all.  An app that already has Server contexts is left
+    untouched.
+    """
+    if db is None or not isinstance(data, dict):
+        return data
+    days = data.get("days")
+    if not isinstance(days, dict) or not days:
+        return data
+    dates = sorted(
+        key for key in days
+        if isinstance(key, str) and len(key) == 10 and key[4] == "-" and key[7] == "-"
+    )
+    if not dates:
+        return data
+    try:
+        counts = db.get_context_counts_by_day(dates[0], dates[-1])
+    except Exception as exc:  # noqa: BLE001 - labels are optional
+        logger.debug("Local app contexts unavailable: %s", exc)
+        return data
+    if not counts:
+        return data
+
+    attached: dict[str, dict[str, list[dict[str, Any]]]] = {}
+    for date_str, day in days.items():
+        if not isinstance(day, dict):
+            continue
+        usage = day.get("app_usage")
+        if not isinstance(usage, list) or not usage:
+            continue
+        server_apps: dict[str, bool] = {}
+        for row in usage:
+            if not isinstance(row, dict):
+                continue
+            name = str(row.get("app_name") or "").strip()
+            if not name:
+                continue
+            key = name.lower()
+            server_apps[key] = server_apps.get(key, False) or bool(
+                str(row.get("context") or "").strip()
+            )
+        day_counts = counts.get(date_str) or {}
+        local: dict[str, list[dict[str, Any]]] = {}
+        for app_name, ctx_counts in day_counts.items():
+            key = str(app_name).strip().lower()
+            if not key or key not in server_apps or server_apps[key]:
+                continue
+            rows = [
+                {"context": str(ctx), "weight": int(weight)}
+                for ctx, weight in sorted(
+                    ctx_counts.items(), key=lambda item: item[1], reverse=True
+                )
+                if str(ctx).strip() and int(weight) > 0
+            ]
+            if rows:
+                local[str(app_name)] = rows
+        if local:
+            day["app_contexts"] = local
+            attached[date_str] = local
+
+    if attached:
+        selected = str(data.get("selected_date") or "")
+        if selected in attached:
+            data["app_contexts"] = attached[selected]
+    return data
+
+
 def _empty_day_payload(target_date: date) -> dict[str, Any]:
     """Return an empty, non-authoritative placeholder day structure."""
     date_str = target_date.strftime("%Y-%m-%d")
@@ -770,17 +851,29 @@ class DashboardDataService:
         self,
         api_client: TrackerApiClient | None = None,
         *,
-        cache_ttl_seconds: float = 15.0,
+        cache_ttl_seconds: float = 30.0,
     ) -> None:
         self._api_client = api_client
         self.cache_ttl_seconds = float(cache_ttl_seconds)
         self._cache: dict[str, _CachedDashboardSnapshot] = {}
         self._cache_lock = threading.Lock()
-        self._fetch_lock = threading.Lock()
+        # One lock per cache key (identity + date): a background poll for one
+        # day must not hold up a day the employee just clicked. A single
+        # global lock serialised every Server call in the whole dashboard.
+        self._fetch_locks: dict[str, threading.Lock] = {}
+        self._fetch_locks_guard = threading.Lock()
         #: The zone the Server reported last (the employee's shift zone). It
         #: defines "today" here so the Desktop and the Admin dashboard agree,
         #: even on a device set to another zone.
         self._server_zone: str | None = None
+
+    def _fetch_lock_for(self, key: str) -> threading.Lock:
+        with self._fetch_locks_guard:
+            lock = self._fetch_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._fetch_locks[key] = lock
+            return lock
 
     @property
     def api_client(self) -> TrackerApiClient | None:
@@ -792,12 +885,16 @@ class DashboardDataService:
             if value is not self._api_client:
                 self._cache.clear()
                 self._server_zone = None
+                with self._fetch_locks_guard:
+                    self._fetch_locks.clear()
             self._api_client = value
 
     def clear_cache(self) -> None:
         with self._cache_lock:
             self._cache.clear()
             self._server_zone = None
+            with self._fetch_locks_guard:
+                self._fetch_locks.clear()
 
     def today(self) -> date:
         """Today in the Server's zone, falling back to the device date.
@@ -889,7 +986,7 @@ class DashboardDataService:
                 if cached is not None and (now_mono - cached.fetched_monotonic) < self.cache_ttl_seconds:
                     return copy.deepcopy(cached.payload)
 
-        with self._fetch_lock:
+        with self._fetch_lock_for(key):
             now_mono = _time.monotonic()
             if not force_refresh:
                 with self._cache_lock:
@@ -987,6 +1084,42 @@ def build_dashboard_data(
     )
 
 
+_INLINE_SCRIPT_RE = re.compile(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", re.IGNORECASE | re.DOTALL)
+
+
+def _inline_script_hashes(html: str) -> list[str]:
+    """CSP source expressions (``'sha256-...'``) for every inline script block.
+
+    Hashing the blocks lets the page run its own inline scripts while the CSP
+    refuses any other inline script, which removes the XSS hole that
+    ``'unsafe-inline'`` opened.
+    """
+    hashes: list[str] = []
+    for match in _INLINE_SCRIPT_RE.finditer(html):
+        body = match.group(1)
+        digest = hashlib.sha256(body.encode("utf-8")).digest()
+        token = "'sha256-" + base64.b64encode(digest).decode("ascii") + "'"
+        if token not in hashes:
+            hashes.append(token)
+    return hashes
+
+
+def build_dashboard_csp(html: str) -> str:
+    """Build the page's Content-Security-Policy for the given generated HTML."""
+    script_sources = " ".join(_inline_script_hashes(html)) or "'none'"
+    return (
+        "default-src 'none'; "
+        f"script-src {script_sources}; "
+        f"script-src-elem {script_sources}; "
+        "script-src-attr 'none'; "
+        "style-src 'unsafe-inline'; "
+        "img-src data:; "
+        "connect-src http://127.0.0.1:* http://localhost:*; "
+        "font-src data:; "
+        "object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+    )
+
+
 def generate_dashboard_html(
     data: dict[str, Any],
     server_port: int | None = None,
@@ -1018,6 +1151,8 @@ def generate_dashboard_html(
     html = html.replace("__TT_WORKED__", _txt("worked_formatted", "0h 00m"))
     html = html.replace("__TT_MEETING__", _txt("meeting_formatted", "0h 00m"))
     html = html.replace("__TT_DATA_JSON__", data_json)
+    # The CSP is computed last, from the final inline script bodies.
+    html = html.replace("__TT_CSP__", build_dashboard_csp(html))
     return html
 
 
@@ -1079,6 +1214,19 @@ def _is_client_disconnect(exc: BaseException) -> bool:
 
 
 class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
+    #: A stalled client cannot pin a worker thread forever (slowloris guard).
+    timeout = 15
+
+    def end_headers(self) -> None:
+        # Added to every response (including send_error) in one place.
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("X-Frame-Options", "DENY")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        self.send_header("Cross-Origin-Opener-Policy", "same-origin")
+        self.send_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
     def log_message(self, format: str, *args: Any) -> None:
         # SEC-07: never write the bearer token to the dashboard access log.
         safe = tuple(
@@ -1124,19 +1272,22 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
 
         parsed = urllib.parse.urlparse(self.path)
         params = urllib.parse.parse_qs(parsed.query)
+        # The page reload path carries the token in a server-specific path
+        # prefix (/s/<token>/...).  It is scoped to this server's port, unlike
+        # a 127.0.0.1 cookie which the browser sends to *every* local port.
+        route = parsed.path
+        path_token = ""
+        if route.startswith("/s/"):
+            candidate, _, remainder = route[3:].partition("/")
+            path_token = urllib.parse.unquote(candidate)
+            route = "/" + remainder
         # Prefer the Authorization header; query tokens leak into history/logs.
         auth = (self.headers.get("Authorization") or "").strip()
         token = auth[7:].strip() if auth.lower().startswith("bearer ") else ""
         if not token:
-            token = params.get("token", [""])[0]
+            token = path_token
         if not token:
-            # Page reloads are navigations: they carry cookies, not auth headers.
-            cookie_header = self.headers.get("Cookie") or ""
-            for part in cookie_header.split(";"):
-                name, sep, value = part.strip().partition("=")
-                if sep and name == "tt_dash_token":
-                    token = urllib.parse.unquote(value).strip()
-                    break
+            token = params.get("token", [""])[0]
 
         expected_token = getattr(srv, "token", "")
         # Constant-time comparison: a plain ``!=`` leaks how many leading bytes
@@ -1149,7 +1300,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
             self.wfile.write(b'{"error": "Unauthorized: invalid or missing token"}')
             return
 
-        if parsed.path in ("/", "/dashboard"):
+        if route in ("/", "/dashboard"):
             date_str = params.get("date", [None])[0]
             try:
                 # No date asked: let the service resolve "today" in the Server's
@@ -1165,6 +1316,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     _dashboard_day_for(data, target_d, srv.dashboard_service),
                     getattr(srv, "db", None),
                 )
+                _attach_local_app_contexts(data, getattr(srv, "db", None))
                 html_str = generate_dashboard_html(
                     data,
                     server_port=srv.port,
@@ -1185,12 +1337,12 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     return
                 logger.error("Error generating live dashboard HTML: %s", exc, exc_info=True)
                 try:
-                    self.send_error(500, f"Error: {exc}")
+                    self.send_error(500, "Error generating the dashboard")
                 except OSError:
                     logger.debug("Dashboard client was already gone when the 500 was sent.")
             return
 
-        if parsed.path == "/api/official":
+        if route == "/api/official":
             date_str = params.get("date", [None])[0]
             try:
                 target_d = (
@@ -1279,7 +1431,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 body = json.dumps({
                     "success": False,
                     "error": code,
-                    "message": str(exc),
+                    "message": "The TTS Server dashboard is unavailable.",
                 }).encode("utf-8")
                 logger.warning("Official TTS Dashboard unavailable (%s): %s", code, exc)
                 self.send_response(status)
@@ -1290,7 +1442,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(body)
             return
 
-        if parsed.path == "/api/data":
+        if route == "/api/data":
             date_str = params.get("date", [None])[0]
             try:
                 target_d = date.fromisoformat(date_str) if date_str else None
@@ -1318,6 +1470,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     _dashboard_day_for(data, target_d, srv.dashboard_service),
                     getattr(srv, "db", None),
                 )
+                _attach_local_app_contexts(data, getattr(srv, "db", None))
                 dash_status = data.get("status", "ok")
                 is_available = dash_status in ("ok", "stale")
                 http_status = 200 if is_available else (401 if dash_status == "unauthenticated" else 503)
@@ -1341,7 +1494,11 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     logger.debug("Dashboard client left before /api/data was sent: %s", exc)
                     return
                 logger.error("Error retrieving live dashboard data: %s", exc, exc_info=True)
-                body = json.dumps({"success": False, "error": "official_dashboard_error", "message": str(exc)}).encode("utf-8")
+                body = json.dumps({
+                    "success": False,
+                    "error": "official_dashboard_error",
+                    "message": "The dashboard data is unavailable.",
+                }).encode("utf-8")
                 try:
                     self.send_response(500)
                     self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1352,7 +1509,7 @@ class _DashboardHttpHandler(http.server.BaseHTTPRequestHandler):
                     logger.debug("Dashboard client was already gone when the 500 was sent.")
             return
 
-        if parsed.path == "/api/ping":
+        if route == "/api/ping":
             body = b'{"status": "ok"}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -1480,13 +1637,25 @@ def open_dashboard(
         except Exception as exc:
             logger.warning("Could not start DashboardServer (%s); fallback to static file.", exc)
 
+    # Open the browser before the Server round-trip: the page request and this
+    # thread then share one fetch (per-key lock + cache) while the tab appears
+    # immediately instead of after the whole Server call.
+    browser_opened = False
+    if open_browser and server is not None:
+        try:
+            webbrowser.open(server.get_url(target_date))
+            browser_opened = True
+        except Exception as exc:
+            logger.warning("Could not automatically launch browser for dashboard: %s", exc)
+
     if server is not None:
-        data = server.dashboard_service.get_dashboard_data(target_date=target_date, force_refresh=True)
+        data = server.dashboard_service.get_dashboard_data(target_date=target_date)
         _overlay_open_meeting_on_payload(
             data,
             _dashboard_day_for(data, target_date, server.dashboard_service),
             db,
         )
+        _attach_local_app_contexts(data, db)
     else:
         data = DashboardDataService(api_client).get_dashboard_data(target_date=target_date, force_refresh=True)
         _overlay_open_meeting_on_payload(
@@ -1494,6 +1663,7 @@ def open_dashboard(
             _dashboard_day_for(data, target_date),
             db,
         )
+        _attach_local_app_contexts(data, db)
 
     server_port = server.port if server else None
     server_token = server.token if server else None
@@ -1505,24 +1675,34 @@ def open_dashboard(
     )
 
     # SEC-07: the on-disk dashboard is a static snapshot; never persist the
-    # live 128-bit server token there. The live copy is served by DashboardServer.
+    # live 128-bit server token there. Regenerate without the token/port so the
+    # CSP hashes match the final script bodies too.
     static_content = html_content
     if server_token:
-        static_content = html_content.replace(server_token, "")
+        static_content = generate_dashboard_html(
+            data,
+            server_port=None,
+            server_token=None,
+            theme=getattr(config, "dashboard_theme", DEFAULT_DASHBOARD_THEME),
+        )
 
     out_path = get_dashboard_html_path()
     try:
         out_path.write_text(static_content, encoding="utf-8")
+        crypto.restrict_to_current_user(out_path)
         logger.info("Visual Dashboard written to %s", out_path)
     except (OSError, PermissionError) as exc:
         logger.warning(
-            "Failed writing dashboard to %s (%s). Attempting temp file fallback...",
+            "Failed writing dashboard to %s (%s); retrying in the app data folder...",
             out_path,
             exc,
         )
-        temp_out = Path(tempfile.gettempdir()) / "TimeTracker_Dashboard.html"
+        fallback_dir = get_app_dir() / "Dashboard"
+        fallback_dir.mkdir(parents=True, exist_ok=True)
+        temp_out = fallback_dir / "Dashboard.html"
         try:
             temp_out.write_text(static_content, encoding="utf-8")
+            crypto.restrict_to_current_user(temp_out)
             out_path = temp_out
             logger.info("Visual Dashboard written to fallback: %s", out_path)
         except Exception as inner_exc:
@@ -1533,7 +1713,7 @@ def open_dashboard(
             logger.error(error_msg)
             raise OSError(error_msg) from exc
 
-    if open_browser:
+    if open_browser and not browser_opened:
         try:
             if server:
                 webbrowser.open(server.get_url(target_date))

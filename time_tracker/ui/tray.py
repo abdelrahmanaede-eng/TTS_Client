@@ -6,12 +6,14 @@ import ctypes
 import json
 import logging
 import os
+import sqlite3
 import sys
 import tempfile
 import threading
 import time
 import traceback
 import uuid
+from collections import deque
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -30,6 +32,7 @@ from time_tracker.core.config import (
     get_opt_out_state_path,
 )
 from time_tracker.core.database import Database
+from time_tracker.core.event_center import EventCenter, get_events_path
 from time_tracker.core.away_clockout import (
     AUTO_CLOCKOUT_GRACE_SECONDS,
     AUTO_CLOCKOUT_MAX_ATTEMPTS,
@@ -60,6 +63,7 @@ from time_tracker.ui.dialogs import (
     get_ui_root,
     show_about_dialog_async,
     show_download_progress_dialog,
+    show_event_dialog_async,
     show_info_dialog_async,
     show_opt_out_confirm_dialog_async,
     show_pause_dialog_async,
@@ -127,6 +131,46 @@ SERVER_SESSION_FALLBACK_POLL_SECONDS = 15
 #: employee can notice stays short.
 REMOTE_SYNC_INTERVAL_SECONDS = 60
 ELIGIBILITY_POLL_SECONDS = 60
+
+#: Notification titles that deserve a dismissible dialog (A2) — on top of
+#: being stored in the Events Center. Keyed by i18n title key; matched against
+#: the translated title in BOTH languages so switching language cannot turn a
+#: dialog off. Value: ``(level, kind)``.
+_DIALOG_NOTIFICATION_TITLES: dict[str, tuple[str, str]] = {
+    "notif_connection_lost_title": ("warning", "connection"),
+    "notif_sync_failed_title": ("error", "sync"),
+    "notif_offline_capture_stopped_title": ("warning", "connection"),
+    "notif_auto_clockout_title": ("warning", "session"),
+    "notif_session_closed_title": ("warning", "session"),
+    "notif_shift_end_title": ("info", "session"),
+    "notif_remote_clockout_title": ("info", "session"),
+}
+
+
+def _build_notification_title_index() -> dict[str, tuple[str, str]]:
+    index: dict[str, tuple[str, str]] = {}
+    for key, meta in _DIALOG_NOTIFICATION_TITLES.items():
+        for lang_code in ("en", "ar"):
+            index[t(key, lang_code).strip().casefold()] = meta
+    return index
+
+
+_NOTIFICATION_TITLE_INDEX: dict[str, tuple[str, str]] = _build_notification_title_index()
+
+
+def classify_notification(title: str, message: str) -> tuple[str, str, bool]:
+    """Return ``(level, kind, wants_dialog)`` for one notification.
+
+    Only the curated titles in ``_DIALOG_NOTIFICATION_TITLES`` pop a dialog;
+    everything else is still recorded in the Events Center as a plain info
+    entry (settings saved, dashboard opened, pause toggled, ...).
+    """
+    _ = message
+    meta = _NOTIFICATION_TITLE_INDEX.get(str(title or "").strip().casefold())
+    if meta is not None:
+        return meta[0], meta[1], True
+    return "info", "general", False
+
 
 #: ``Hello.shiftReason`` codes (server contract §9.1) mapped to their localized
 #: messages. An unknown code is shown verbatim rather than dropped, so a newer
@@ -547,6 +591,14 @@ class TrayApp:
         #: unreachable for `OFFLINE_CAPTURE_CUTOFF_SECONDS`.
         self._offline_capture_notified: bool = False
         self._remote_sync_failed: bool = False
+        # Events Center (A2): every notification is recorded here; important
+        # ones also pop a normal dialog, one at a time (queue below).
+        self._events = EventCenter(get_events_path())
+        self._event_dialog_lock = threading.Lock()
+        self._event_dialog_queue: deque[tuple[str, str, str]] = deque()
+        self._event_dialog_open: bool = False
+        # Global keyboard shortcuts (A5); started by ``run`` when enabled.
+        self._hotkeys: Any = None
         self._official_day_timelines: dict[str, TrackerDayTimeline] = {}
         #: Last ``(isFinal, resultVersion)`` seen per work date in ``Hello.days``,
         #: so only a day the Server actually changed is fetched again.
@@ -861,6 +913,15 @@ class TrayApp:
         ]
         if erp["shift_reason_text"]:
             items.insert(4, MenuItem(erp["shift_reason_text"], None, enabled=False))
+        outbox = self._outbox_status()
+        if outbox and int(outbox.get("waiting") or 0) > 0:
+            items.append(
+                MenuItem(
+                    mt("erp_outbox_waiting", count=int(outbox["waiting"])),
+                    None,
+                    enabled=False,
+                )
+            )
         items.extend([
             Menu.SEPARATOR,
             MenuItem(
@@ -880,28 +941,133 @@ class TrayApp:
         return Menu(*items)
 
     def _show_status_summary(self) -> None:
-        """Open the centered status summary dialog (triggered by tray left-click)."""
+        """Open the "My Day" window (triggered by tray left-click)."""
         lang = self.config.language
         erp = self._collect_erp_status(lang)
         raw_status = self.tracker.current_status
         status_key = f"status_{raw_status.lower().replace(' ', '_')}"
         localized_status = t(status_key, lang)
 
+        today_meetings = ""
+        metrics = getattr(self.tracker, "today_metrics", None)
+        if metrics is not None:
+            today_meetings = str(getattr(metrics, "meeting_formatted", "") or "")
+
+        paused = False
+        is_paused = getattr(self.tracker, "is_paused", None)
+        if callable(is_paused):
+            try:
+                paused = bool(is_paused())
+            except Exception:
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
+        can_pause = bool(getattr(self.tracker, "can_pause_tracking", False))
+        can_resume = bool(getattr(self.tracker, "can_resume_tracking", False))
+
         summary: dict[str, Any] = {
             **erp,
             "tracker_state_raw": raw_status,
             "tracker_status": localized_status,
             "today_worked": self.tracker.today_worked_formatted,
+            "today_meetings": today_meetings,
             "current_app": self.tracker.cached_app_label,
             "top_app": self.tracker.top_app_formatted,
         }
         on_retry = self._retry_server_session if self._server_retry_enabled() else None
+        on_pause = self._toggle_pause if (can_pause or can_resume) else None
+        pause_label = (
+            t("myday_resume" if paused else "myday_pause", lang) if on_pause else None
+        )
+        on_sync_now = (
+            self._retry_remote_sync
+            if getattr(self, "_remote_uploader", None) is not None
+            else None
+        )
         show_status_summary_dialog_async(
             summary=summary,
             lang=lang,
             on_open_dashboard=self._open_dashboard,
             on_retry=on_retry,
+            on_pause=on_pause,
+            pause_label=pause_label,
+            on_sync_now=on_sync_now,
+            on_refresh=self._show_status_summary,
+            on_mark_events_read=self._mark_events_read,
+            on_clear_events=self._clear_events,
+            history=self._seven_day_history(),
+            events=self._events_recent(),
+            outbox=self._outbox_status(),
         )
+
+    def _seven_day_history(self) -> list[dict[str, Any]]:
+        """Last 7 days (oldest first) of worked time from the local database.
+
+        Local capture is an estimate — the TTS Server stays authoritative for
+        official figures; the My Day window labels the bars accordingly.
+        """
+        db = getattr(self, "db", None)
+        if db is None:
+            return []
+        try:
+            from time_tracker.core import retention
+
+            today = date.today()
+            rows: list[dict[str, Any]] = []
+            for offset in range(6, -1, -1):
+                d = today - timedelta(days=offset)
+                try:
+                    metrics = retention.get_day_metrics(db, self.config, d)
+                    seconds = int(getattr(metrics, "worked_seconds", 0) or 0)
+                except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+                    logger.debug("Could not read metrics for %s", d, exc_info=True)
+                    seconds = 0
+                rows.append(
+                    {
+                        "date": d.isoformat(),
+                        "weekday": d.weekday(),
+                        "seconds": seconds,
+                        "is_today": offset == 0,
+                    }
+                )
+            return rows
+        except (sqlite3.Error, OSError, ValueError, KeyError, TypeError):
+            logger.debug("Could not build the 7-day history", exc_info=True)
+            return []
+
+    def _events_recent(self, limit: int = 50) -> list[dict[str, Any]]:
+        center = getattr(self, "_events", None)
+        if center is None:
+            return []
+        try:
+            return center.as_dicts(limit)
+        except (TypeError, ValueError):
+            logger.debug("Could not read the Events Center", exc_info=True)
+            return []
+
+    def _mark_events_read(self) -> None:
+        center = getattr(self, "_events", None)
+        if center is not None:
+            try:
+                center.mark_all_read()
+            except (OSError, TypeError, ValueError):
+                logger.debug("Could not mark events as read", exc_info=True)
+
+    def _clear_events(self) -> None:
+        center = getattr(self, "_events", None)
+        if center is not None:
+            try:
+                center.clear()
+            except (OSError, TypeError, ValueError):
+                logger.debug("Could not clear the Events Center", exc_info=True)
+
+    def _outbox_status(self) -> dict[str, Any] | None:
+        db = getattr(self, "db", None)
+        if db is None:
+            return None
+        try:
+            return db.get_outbox_status()
+        except (sqlite3.Error, OSError):
+            logger.debug("Could not read the outbox status", exc_info=True)
+            return None
 
     def _build_menu(self) -> Menu:
         worked_text = self.tracker.today_worked_formatted
@@ -2837,6 +3003,25 @@ class TrayApp:
             daemon=True,
         ).start()
 
+    def _claim_auto_clockout_announcement(self, attendance_id: str) -> None:
+        """Reserve the clock-out announcement before the Server call starts.
+
+        The Server pushes ``SessionChanged``/``SessionClosed`` — and the /state
+        poll can land — while ``clock_out_remote`` is still in flight, before
+        the worker records its own success. Those paths would then raise the
+        generic "The TTS Server confirmed your mobile clock-out" dialog on top
+        of the "Auto Clock-out" one (field report 2026-12-19). Claiming the
+        attendance first makes every other path stay silent; the worker itself
+        still announces once the Server confirms.
+        """
+        with self._server_state_lock:
+            self._clockout_notifications_seen.add(attendance_id)
+
+    def _release_auto_clockout_announcement(self, attendance_id: str) -> None:
+        """Undo the claim when the clock-out failed, so a later close speaks."""
+        with self._server_state_lock:
+            self._clockout_notifications_seen.discard(attendance_id)
+
     def _auto_clockout_worker(self, attendance_id: str, away_seconds: int) -> None:
         """Flush -> clock out -> upload -> refresh."""
         lang = self.config.language
@@ -2853,6 +3038,11 @@ class TrayApp:
                     attendance_id,
                 )
                 return
+
+            # Claim before flushing/calling: the Server may push the close
+            # before the HTTP response returns, and the generic dialog must
+            # never race the "Auto Clock-out" one.
+            self._claim_auto_clockout_announcement(attendance_id)
 
             try:
                 self._remote_collector.flush(int(time.time()), attendance_id)
@@ -2878,6 +3068,7 @@ class TrayApp:
                         result.message or "The server did not confirm the clock-out.",
                     )
             except TrackerApiError as exc:
+                self._release_auto_clockout_announcement(attendance_id)
                 logger.warning(
                     "AwayClockOut: clock-out rejected (%s): %s", exc.code, exc.message
                 )
@@ -2912,6 +3103,7 @@ class TrayApp:
                     )
                 return
             except Exception:
+                self._release_auto_clockout_announcement(attendance_id)
                 logger.exception("AwayClockOut: unexpected failure during the clock-out.")
                 attempts = self._record_auto_clockout_attempt(attendance_id)
                 if attempts < AUTO_CLOCKOUT_MAX_ATTEMPTS:
@@ -3617,10 +3809,21 @@ class TrayApp:
         self._start_server_request(load_hello=True)
 
     def _on_notification(self, message: str, title: str) -> None:
-        # All Windows corner toasts funnel through here. They are off unless
-        # the employee explicitly opts in via config.json (quiet desktop by
-        # default, owner request). Every call site uses this helper so nothing
-        # can bypass the switch.
+        """Single funnel for every app event (A2).
+
+        * Every event is recorded in the Events Center, so "why did recording
+          stop?" has an answer at any time inside the My Day window.
+        * Important events (connection lost, sync failed, auto clock-out,
+          session closed, ...) also pop a normal dismissible dialog (OK / X)
+          when ``config.event_dialog_enabled`` is on (default) — that replaces
+          the Windows corner toast as the live alert.
+        * The legacy Windows toast stays opt-in behind ``enable_notifications``
+          (off by default, owner request).
+        """
+        level, kind, wants_dialog = classify_notification(title, message)
+        self._record_event(title, message, level=level, kind=kind)
+        if wants_dialog and bool(getattr(self.config, "event_dialog_enabled", True)):
+            self._queue_event_dialog(title, message, level)
         if not getattr(self.config, "enable_notifications", False):
             return
         if self._icon:
@@ -3628,6 +3831,100 @@ class TrayApp:
                 self._icon.notify(message, title)
             except Exception as exc:
                 logger.warning("Notification error: %s", exc)
+
+    def _record_event(
+        self, title: str, message: str, *, level: str = "info", kind: str = "general"
+    ) -> None:
+        center = getattr(self, "_events", None)
+        if center is None:
+            # Bare TrayApp instances (object.__new__ in tests) keep the events
+            # in memory only; the real app persists them in the app folder.
+            center = EventCenter(path=None)
+            self._events = center
+        try:
+            center.add(title, message, level=level, kind=kind)
+        except (OSError, TypeError, ValueError):
+            logger.debug("Could not record an event", exc_info=True)
+
+    def _queue_event_dialog(self, title: str, message: str, level: str) -> None:
+        lock = getattr(self, "_event_dialog_lock", None)
+        if lock is None:
+            lock = threading.Lock()
+            self._event_dialog_lock = lock
+        with lock:
+            queue = getattr(self, "_event_dialog_queue", None)
+            if queue is None:
+                queue = deque()
+                self._event_dialog_queue = queue
+            # Bound the queue: an outage can raise several events in a row.
+            if len(queue) >= 5:
+                queue.popleft()
+            queue.append((title, message, level))
+        self._pump_event_dialogs()
+
+    def _pump_event_dialogs(self) -> None:
+        lock = getattr(self, "_event_dialog_lock", None)
+        if lock is None:
+            return
+        with lock:
+            if getattr(self, "_event_dialog_open", False):
+                return
+            queue = getattr(self, "_event_dialog_queue", None)
+            if not queue:
+                return
+            title, message, level = queue.popleft()
+            self._event_dialog_open = True
+        try:
+            show_event_dialog_async(
+                title,
+                message,
+                lang=getattr(self.config, "language", "en"),
+                level=level,
+                on_close=self._on_event_dialog_closed,
+            )
+        except Exception:
+            logger.debug("Could not show the event dialog", exc_info=True)
+            self._on_event_dialog_closed()
+
+    def _on_event_dialog_closed(self) -> None:
+        lock = getattr(self, "_event_dialog_lock", None)
+        if lock is None:
+            return
+        with lock:
+            self._event_dialog_open = False
+        self._pump_event_dialogs()
+
+    def _start_hotkeys(self) -> None:
+        """Register the global shortcuts (A5) when the setting is on."""
+        if not bool(getattr(self.config, "enable_hotkeys", True)):
+            return
+        try:
+            from time_tracker.system.hotkeys import GlobalHotkeyManager
+
+            if getattr(self, "_hotkeys", None) is None:
+                self._hotkeys = GlobalHotkeyManager(
+                    {
+                        "pause": self._hotkey_toggle_pause,
+                        "dashboard": self._open_dashboard,
+                        "status": self._show_status_summary,
+                    }
+                )
+            self._hotkeys.start()
+        except Exception as exc:
+            logger.warning("Global hotkeys could not start: %s", exc)
+
+    def _stop_hotkeys(self) -> None:
+        manager = getattr(self, "_hotkeys", None)
+        if manager is None:
+            return
+        try:
+            manager.stop()
+        except Exception:
+            logger.debug("Could not stop the global hotkeys", exc_info=True)
+
+    def _hotkey_toggle_pause(self) -> None:
+        # Runs on the hotkey thread: the same entry point the tray menu uses.
+        self._toggle_pause()
 
     def _active_session_project(self) -> tuple[str | None, str | None]:
         """Return ``(project_id, project_name)`` of the session in progress.
@@ -4743,11 +5040,13 @@ class TrayApp:
         self._start_today_total_sync()
         self._start_away_watch()
         self._start_auto_update_watch()
+        self._start_hotkeys()
         if self.api_client is not None:
             self._start_server_request(load_hello=True)
         try:
             self._icon.run()
         finally:
+            self._stop_hotkeys()
             self._server_poll_stop_event.set()
             self._remote_sync_stop_event.set()
             self._eligibility_watch_stop_event.set()

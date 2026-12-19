@@ -52,6 +52,14 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 Name: "autostart"; Description: "Run TimeTracker automatically when Windows starts"; GroupDescription: "Startup Options:"; Flags: checkedonce
 
+[InstallDelete]
+; 2.0.2 shipped two local-server hook modules that were removed from the
+; source (commit 3a30e61). Inno Setup overwrites the files listed in [Files]
+; but never deletes files that are no longer part of the build, so remove the
+; legacy modules explicitly on upgrade.
+Type: files; Name: "{app}\_internal\time_tracker\system\server_hook*.pyd"
+Type: files; Name: "{app}\_internal\time_tracker\system\server_local*.pyd"
+
 [Files]
 Source: "dist\TimeTracker\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
@@ -71,8 +79,9 @@ function InitializeSetup(): Boolean;
 var
   ResultCode: Integer;
 begin
-  // Terminate any running instance of TimeTracker before installing or updating
-  Exec('taskkill.exe', '/F /IM TimeTracker.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  // Terminate any running instance of TimeTracker before installing or updating.
+  // Absolute path: never let PATH decide which taskkill.exe runs.
+  Exec('{sys}\taskkill.exe', '/F /IM TimeTracker.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := True;
 end;
 
@@ -81,6 +90,6 @@ var
   ResultCode: Integer;
 begin
   // Terminate running instance before uninstalling
-  Exec('taskkill.exe', '/F /IM TimeTracker.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
+  Exec('{sys}\taskkill.exe', '/F /IM TimeTracker.exe', '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Result := True;
 end;

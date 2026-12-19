@@ -10,12 +10,13 @@ from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from typing import Any, Callable, Literal, overload
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from tzlocal import get_localzone_name
 
 from time_tracker.core.config import APP_VERSION
+from time_tracker.system.http_safe import safe_api_urlopen as urlopen
 from time_tracker.system.tts_auth import (
     TRACKER_AUTH_TIMEOUT_SECONDS,
     TrackerAuthClient,
@@ -24,6 +25,7 @@ from time_tracker.system.tts_auth import (
     TrackerCredentialStoreError,
     problem_details,
     save_profile,
+    validate_server_url,
 )
 
 logger = logging.getLogger(__name__)
@@ -1169,8 +1171,14 @@ class TrackerApiClient:
         }
         if body is not None:
             headers["Content-Type"] = "application/json"
+        try:
+            # Re-validate on every request: a stored profile or in-memory
+            # session must never send the bearer token over cleartext HTTP.
+            server_url = validate_server_url(session.profile.server_url)
+        except ValueError as exc:
+            raise TrackerApiError(400, "tracker.server_url_invalid", str(exc)) from exc
         request = Request(
-            session.profile.server_url.rstrip("/") + route,
+            server_url + route,
             data=body,
             headers=headers,
             method=method,

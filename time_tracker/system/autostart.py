@@ -51,7 +51,7 @@ def is_autostart_enabled() -> bool:
             return bool(val)
     except FileNotFoundError:
         return False
-    except Exception as exc:
+    except OSError as exc:  # winreg raises OSError (incl. PermissionError)
         logger.warning("Error checking autostart registry key: %s", exc)
         return False
 
@@ -71,6 +71,6 @@ def set_autostart(enabled: bool) -> bool:
                 except FileNotFoundError:
                     pass
         return True
-    except Exception as exc:
+    except OSError as exc:  # winreg raises OSError (incl. PermissionError)
         logger.error("Failed to set autostart in registry: %s", exc)
         return False

@@ -6,8 +6,10 @@ import unittest
 from pathlib import Path
 
 import time_tracker.ui.dialogs as dialogs
+import time_tracker.ui.settings_dialog as settings_dialog
 
 SOURCE = Path(dialogs.__file__).read_text(encoding="utf-8")
+SETTINGS_SOURCE = Path(settings_dialog.__file__).read_text(encoding="utf-8")
 
 
 class TestSelectionLayout(unittest.TestCase):
@@ -37,21 +39,22 @@ class TestRtlWiring(unittest.TestCase):
 
     def test_all_selection_widgets_use_rtl_factory(self) -> None:
         # No classic tk.Checkbutton / tk.Radiobutton constructions remain: they
-        # cannot put the indicator on the right for Arabic.
+        # cannot put the indicator on the right for Arabic. The Settings window
+        # moved to ui/settings_dialog.py (QUAL-01/A8), so both modules count.
         import re
 
-        self.assertIsNone(re.search(r"(?<!t)tk\.Checkbutton\(", SOURCE))
-        self.assertIsNone(re.search(r"(?<!t)tk\.Radiobutton\(", SOURCE))
-        # The settings feature checkboxes and the overtime dialogs were retired,
-        # so the factory call count dropped from 7 to 4.
-        self.assertGreaterEqual(SOURCE.count('make_selection_widget('), 4)
+        combined = SOURCE + "\n" + SETTINGS_SOURCE
+        self.assertIsNone(re.search(r"(?<!t)tk\.Checkbutton\(", combined))
+        self.assertIsNone(re.search(r"(?<!t)tk\.Radiobutton\(", combined))
+        # dialogs.py keeps the factory + its own caller; the settings cards add
+        # their radios and checkboxes through the same factory.
+        self.assertGreaterEqual(combined.count("make_selection_widget("), 4)
 
     def test_settings_dialog_builds_with_factory(self) -> None:
-        start = SOURCE.index("def show_settings_dialog_async(")
-        end = SOURCE.index("\ndef ", start + 1)
-        settings = SOURCE[start:end]
-        self.assertIn('make_selection_widget(', settings)
-        self.assertIn("apply_rtl(root, lang)", settings)
+        # The Settings window lives in ui/settings_dialog.py since A8.
+        settings = SETTINGS_SOURCE
+        self.assertIn("make_selection_widget(", settings)
+        self.assertIn("apply_rtl(self.root, self.lang)", settings)
 
 
 if __name__ == "__main__":

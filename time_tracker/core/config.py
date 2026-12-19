@@ -16,7 +16,7 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-APP_VERSION = "2.0.1"
+APP_VERSION = "2.0.6"
 DEFAULT_UPDATE_SOURCE = "https://raw.githubusercontent.com/abdelrahmanaede-eng/TimeTracker-Updates/main/version.json"
 
 #: Levels accepted by ``logging_setup`` / ``log_level`` in config.json.
@@ -55,6 +55,14 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "autostart_enabled": True,
     "language": "en",
     "enable_notifications": False,
+    #: Important tracker events (connection lost, sync failed, auto clock-out,
+    #: session closed, ...) pop a normal in-app dialog the employee dismisses
+    #: with OK / X. It replaces the Windows corner toast as the default alert;
+    #: the toast stays opt-in behind ``enable_notifications``.
+    "event_dialog_enabled": True,
+    #: System-wide keyboard shortcuts (Ctrl+Alt+P pause/resume, Ctrl+Alt+D
+    #: dashboard, Ctrl+Alt+S My Day). Registered with Win32 RegisterHotKey.
+    "enable_hotkeys": True,
     "enable_stretch_reminder": True,
     "stretch_reminder_minutes": 120,
     "enable_auto_weekly_backup": True,
@@ -182,6 +190,11 @@ class Config:
     #: for a quiet desktop. Set true in config.json to opt back in; no UI toggle
     #: is exposed so a Settings save can never turn them back on by accident.
     enable_notifications: bool = False
+    #: Show important tracker events as a normal in-app dialog (OK / X) instead
+    #: of a Windows toast. On by default: the dialog is the replacement alert.
+    event_dialog_enabled: bool = True
+    #: System-wide keyboard shortcuts (Ctrl+Alt+P / Ctrl+Alt+D / Ctrl+Alt+S).
+    enable_hotkeys: bool = True
     enable_stretch_reminder: bool = True
     stretch_reminder_minutes: int = 120
     enable_auto_weekly_backup: bool = True
@@ -308,7 +321,7 @@ def load_config(path: Path | None = None) -> Config:
     try:
         with open(config_path, "r", encoding="utf-8") as f:
             data = json.load(f)
-    except Exception as exc:
+    except (OSError, ValueError) as exc:  # unreadable file, bad UTF-8 or bad JSON
         logger.warning("Config unreadable (%s); recreating defaults.", exc)
         cfg = Config()
         cfg.save(config_path)
@@ -345,6 +358,10 @@ def load_config(path: Path | None = None) -> Config:
         autostart_enabled=_coerce_bool(merged, "autostart_enabled", True),
         language=_coerce_language(merged),
         enable_notifications=_coerce_bool(merged, "enable_notifications", False),
+        # Absent key means "on": existing installs get the dialog alert and the
+        # shortcuts when they upgrade; a stored ``false`` is the explicit opt-out.
+        event_dialog_enabled=_coerce_bool(merged, "event_dialog_enabled", True),
+        enable_hotkeys=_coerce_bool(merged, "enable_hotkeys", True),
         enable_stretch_reminder=_coerce_bool(merged, "enable_stretch_reminder", True),
         stretch_reminder_minutes=_coerce_int(merged, "stretch_reminder_minutes", 120, minimum=1),
         enable_auto_weekly_backup=_coerce_bool(merged, "enable_auto_weekly_backup", True),

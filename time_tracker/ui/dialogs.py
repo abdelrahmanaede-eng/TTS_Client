@@ -25,15 +25,31 @@ import time
 import uuid
 import tkinter as tk
 from tkinter import messagebox, ttk
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from time_tracker.core.calculator import format_duration_hm
 from time_tracker.core.config import Config
+from time_tracker.localization.clock import fmt_clock
 from time_tracker.localization.i18n import t
 from time_tracker.system.tts_api import TrackerProjectOption
 from time_tracker.system.updater import safe_version_slug
-from time_tracker.ui.theme import UI, apply_ttk_theme, palette_for
+from time_tracker.ui.theme import UI, apply_ttk_theme
+
+#: The only server host the sign-in dialog treats as official.  Any other host
+#: triggers a visible warning and an explicit confirmation before credentials
+#: are sent to it (phishing / typo protection).
+OFFICIAL_SERVER_HOST = "apiv2.bussma.com"
+
+
+def _is_official_server(url: str) -> bool:
+    try:
+        from urllib.parse import urlsplit
+
+        return (urlsplit(url).hostname or "").lower() == OFFICIAL_SERVER_HOST
+    except ValueError:
+        return False
 
 logger = logging.getLogger(__name__)
 
@@ -1602,18 +1618,8 @@ def show_pause_dialog_async(
 
 
 # =====================================================================
-# 5. Full Settings Dialog
+# 5. Full Settings Dialog — lives in ``ui/settings_dialog.py`` (A8 / QUAL-01)
 # =====================================================================
-
-def _short_error(exc: BaseException) -> str:
-    """One-line, user-safe rendering of an exception for a status label.
-
-    Server messages can be long or contain URLs; the status line only has room
-    for a hint, so the cap keeps the dialog layout intact.
-    """
-    text = str(exc).strip().splitlines()[0] if str(exc).strip() else exc.__class__.__name__
-    return text if len(text) <= 120 else text[:117] + "…"
-
 
 def show_settings_dialog_async(
     config: Config,
@@ -1622,619 +1628,21 @@ def show_settings_dialog_async(
     server_presence_check_minutes: int | None = None,
     api_client: Any | None = None,
 ) -> None:
-    """Full visual settings window for local preferences and maintenance.
+    """Open the Settings window.
 
-    ``db`` is optional and only used by the Projects section.
-
-    ``api_client`` is the authenticated TTS client. The Projects section uses it
-    to pull the Server project list; when it is ``None`` (offline / not signed
-    in) the section falls back to the last cached list and says so, rather than
-    offering any way to create a project locally.
-
-    ``server_presence_check_minutes`` is the Server-owned presence ceiling. It
-    is also the most time the Server credits per confirmation, so the interval
-    field offers 1..that value: the employee may be asked sooner, never later,
-    and never below one minute. A Server value of ``0`` means "not configured"
-    and falls back to the 3-minute default rather than disabling the prompt.
-
-    Layout: a fixed navy header, one scrollable column of white cards (one per
-    topic), and a fixed action bar. Cards are plain frames with a 1px border
-    instead of ``LabelFrame``: the notched border of a LabelFrame cannot be
-    mirrored cleanly for Arabic and reads as a form from 2005.
+    The window itself lives in :mod:`time_tracker.ui.settings_dialog` (one
+    builder per card, shared save/reset paths). This thin entry point keeps the
+    historical ``dialogs.show_settings_dialog_async`` import used by the tray.
     """
-    def _show() -> None:
-        try:
-            master = ensure_ui_thread()
-            if not _tk_available or master is None:
-                raise RuntimeError("Tkinter unavailable")
-            root = tk.Toplevel(master)
-            lang = config.language
-            family = ui_font_family(lang)
+    from time_tracker.ui.settings_dialog import show_settings_dialog_async as _show_settings
 
-            # One palette for the whole desktop: the Settings choice that paints
-            # the dashboard also paints this window, so "dark" no longer means
-            # a dark page and a bright white dialog.
-            _pal = palette_for(config)
-            BG = _pal.bg
-            CARD = _pal.card
-            BORDER = _pal.border
-            NAVY = _pal.navy
-            TEXT = _pal.text
-            MUTED = _pal.muted
-            ACCENT = _pal.accent
-            PRIMARY = _pal.primary
-            # Private ttk family: the shared "RTL" styles paint the default
-            # theme background, which shows as a grey box on a white card.
-            SELECT_STYLE = "SettingsRTL"
-
-            root.title(t("settings_title", lang))
-            root.resizable(True, True)
-            root.attributes("-topmost", True)
-            root.minsize(600, 520)
-            root.configure(bg=BG)
-            fit_dialog(root, 720, 820)
-
-            # ── Header ────────────────────────────────────────────────
-            header = tk.Frame(root, bg=NAVY)
-            header.pack(fill="x")
-            header_row = tk.Frame(header, bg=NAVY)
-            header_row.pack(fill="x", padx=20, pady=14)
-
-            badge = tk.Frame(header_row, bg=UI.navy_soft, width=40, height=40)
-            badge.pack(side="left")
-            badge.pack_propagate(False)
-            tk.Label(badge, text="⚙", font=(family, 16), bg=UI.navy_soft, fg="#ffffff").pack(expand=True)
-
-            header_text = tk.Frame(header_row, bg=NAVY)
-            header_text.pack(side="left", padx=(12, 0), fill="x", expand=True)
-            header_title = tk.Label(
-                header_text, text=t("settings_title", lang),
-                font=(family, 13, "bold"), bg=NAVY, fg="#ffffff", anchor="w",
-            )
-            header_title.pack(fill="x")
-            header_sub = tk.Label(
-                header_text, text=t("server_schedule_note", lang),
-                font=(family, 8), bg=NAVY, fg=UI.on_navy_muted,
-                anchor="w", justify="left", wraplength=520,
-            )
-            header_sub.pack(fill="x", pady=(3, 0))
-
-            # ── Scrollable card column ────────────────────────────────
-            content, outer = make_scrollable(root, bg=BG)
-            outer.pack(fill="both", expand=True)
-            canvas = getattr(outer, _SCROLL_CANVAS_ATTR, None)
-            wrap = tk.Frame(content, bg=BG)
-            wrap.pack(fill="x", padx=14, pady=14)
-
-            lang_var = tk.StringVar(value=config.language)
-            lang_change_hooks: list[Callable[[], None]] = []
-
-            # Every piece of copy is registered here so a live language switch
-            # re-translates the dialog instead of only mirroring its layout.
-            translations: list[tuple[Any, str, str, dict[str, Any]]] = []
-            hint_labels: list[tk.Label] = [header_sub]
-
-            def _reg(widget: Any, key: str, prefix: str = "", **fmt: Any) -> Any:
-                translations.append((widget, key, prefix, fmt))
-                return widget
-
-            # Header copy is built before the registry exists; register it now
-            # so a live language switch translates it too.
-            _reg(header_title, "settings_title")
-            _reg(header_sub, "server_schedule_note")
-
-            def _retranslate() -> None:
-                for widget, key, prefix, fmt in translations:
-                    try:
-                        widget.configure(text=prefix + bidi_text(t(key, lang, **fmt), lang))
-                    except Exception:
-                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-            def _card(title_key: str, icon: str) -> tk.Frame:
-                card = tk.Frame(wrap, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-                card.pack(fill="x", pady=(0, 10))
-                head = tk.Frame(card, bg=CARD)
-                head.pack(fill="x", padx=16, pady=(10, 0))
-                tk.Label(head, text=icon, font=(family, 11), bg=CARD, fg=ACCENT).pack(side="left")
-                title = tk.Label(
-                    head, text=t(title_key, lang), font=(family, 10, "bold"),
-                    bg=CARD, fg=NAVY, anchor="w",
-                )
-                title.pack(side="left", padx=(7, 0))
-                _reg(title, title_key)
-                tk.Frame(card, bg=BORDER, height=1).pack(fill="x", padx=16, pady=(8, 0))
-                body = tk.Frame(card, bg=CARD)
-                body.pack(fill="x", padx=16, pady=(9, 12))
-                return body
-
-            def _hint(parent: tk.Misc, key: str, **fmt: Any) -> tk.Label:
-                lbl = tk.Label(
-                    parent, text=t(key, lang, **fmt), font=(family, 8),
-                    bg=CARD, fg=MUTED, anchor="w", justify="left", wraplength=560,
-                )
-                lbl.pack(fill="x", pady=(5, 0))
-                _reg(lbl, key, **fmt)
-                hint_labels.append(lbl)
-                return lbl
-
-            def _radio(parent: tk.Misc, text: str, var: tk.StringVar, value: str,
-                       command: Callable[[], None] | None = None,
-                       padx: tuple[int, int] = (0, 20)) -> Any:
-                rb = make_selection_widget(
-                    parent, "Radiobutton", text=bidi_text(text, lang),
-                    variable=var, value=value, lang=lang,
-                    font=(family, 9), command=command,
-                    style_prefix=SELECT_STYLE, background=CARD,
-                )
-                rb.pack(side="left", padx=padx)
-                return rb
-
-            def _spin(parent: tk.Misc, key: str, var: tk.StringVar, first: int, last: int,
-                      width: int = 5, unit_key: str | None = None,
-                      state: str = "normal") -> ttk.Spinbox:
-                row = tk.Frame(parent, bg=CARD)
-                row.pack(fill="x", pady=(0, 7))
-                lbl = tk.Label(row, text=t(key, lang), font=(family, 9), bg=CARD, fg=TEXT, anchor="w")
-                lbl.pack(side="left")
-                _reg(lbl, key)
-                # ttk keeps the arrows inside the field; the classic Tk
-                # spinbox draws them over the value once the box is narrow.
-                spin = ttk.Spinbox(
-                    row, from_=first, to=last, width=width, font=(family, 9),
-                    textvariable=var, justify="center", style="Settings.TSpinbox",
-                    state=state,
-                )
-                spin.pack(side="left", padx=(10, 6))
-                if unit_key:
-                    unit = tk.Label(row, text=t(unit_key, lang), font=(family, 8), bg=CARD, fg=MUTED)
-                    unit.pack(side="left")
-                    _reg(unit, unit_key)
-                return spin
-
-            def _button(parent: tk.Misc, key: str, command: Callable[[], None],
-                        *, primary: bool = False, prefix: str = "") -> tk.Button:
-                bg = PRIMARY if primary else _pal.surface_3
-                hover = "#15803d" if primary else _pal.hover
-                btn = tk.Button(
-                    parent, text=prefix + bidi_text(t(key, lang), lang), command=command,
-                    font=(family, 10, "bold" if primary else "normal"),
-                    bg=bg, fg="#ffffff" if primary else TEXT,
-                    activebackground=hover, activeforeground="#ffffff" if primary else TEXT,
-                    relief="flat", bd=0, highlightthickness=0, cursor="hand2",
-                    padx=20 if primary else 16, pady=8 if primary else 7,
-                )
-                btn.bind("<Enter>", lambda _e, b=btn, c=hover: b.configure(bg=c))
-                btn.bind("<Leave>", lambda _e, b=btn, c=bg: b.configure(bg=c))
-                _reg(btn, key, prefix)
-                return btn
-
-            def _switch_language(value: str) -> None:
-                nonlocal lang
-                lang = value
-                position = 0.0
-                try:
-                    if canvas is not None:
-                        position = canvas.yview()[0]
-                except Exception:
-                    position = 0.0
-                apply_rtl(root, lang)
-                configure_rtl_widget_styles(lang, prefix=SELECT_STYLE, background=CARD)
-                _retranslate()
-                try:
-                    root.title(t("settings_title", lang))
-                except Exception:
-                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
-                for hook in lang_change_hooks:
-                    try:
-                        hook()
-                    except Exception as exc:
-                        logger.error("Language refresh hook failed: %s", exc)
-                if canvas is not None:
-                    root.after_idle(lambda: _restore_scroll(position))
-
-            def _restore_scroll(position: float) -> None:
-                """Keep the reader where they were when the layout is mirrored."""
-                try:
-                    if canvas is not None:
-                        canvas.yview_moveto(max(0.0, min(1.0, position)))
-                except Exception:
-                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-            try:
-                ttk.Style().configure(
-                    "Settings.TSpinbox",
-                    padding=(6, 4), arrowsize=11,
-                    fieldbackground=UI.field, background=UI.surface_3,
-                    bordercolor=BORDER, lightcolor=BORDER, darkcolor=BORDER,
-                    arrowcolor=UI.text, foreground=TEXT,
-                )
-            except Exception as exc:
-                logger.debug("Could not style the settings spinboxes: %s", exc)
-
-            # ── 1. Language ───────────────────────────────────────────
-            lang_body = _card("sec_language", "🌐")
-            lang_row = tk.Frame(lang_body, bg=CARD)
-            lang_row.pack(fill="x")
-            _radio(lang_row, "English", lang_var, "en",
-                   command=lambda: _switch_language("en"), padx=(0, 24))
-            _radio(lang_row, "العربية", lang_var, "ar",
-                   command=lambda: _switch_language("ar"), padx=(0, 0))
-
-            # ── 2. Dashboard appearance ───────────────────────────────
-            theme_var = tk.StringVar(value=getattr(config, "dashboard_theme", "light"))
-            theme_body = _card("sec_dashboard", "🎨")
-            theme_row = tk.Frame(theme_body, bg=CARD)
-            theme_row.pack(fill="x")
-            for theme_key, label_key in (
-                ("light", "theme_light"),
-                ("dark", "theme_dark"),
-                ("warm", "theme_warm"),
-            ):
-                rb = make_selection_widget(
-                    theme_row, "Radiobutton", text=bidi_text(t(label_key, lang), lang),
-                    variable=theme_var, value=theme_key, lang=lang, font=(family, 9),
-                    style_prefix=SELECT_STYLE, background=CARD,
-                )
-                rb.pack(side="left", padx=(0, 22))
-                _reg(rb, label_key)
-            _hint(theme_body, "theme_hint")
-
-            # ── 3. Automation & reminders ─────────────────────────────
-            # Policy, not preferences: autostart, app-name tracking, browser
-            # site name, meeting detection, the presence check, the stretch
-            # reminder and the weekly backup are always on, so the dialog
-            # exposes no switches for them — only the check cadence stays.
-            feats_body = _card("tab_features", "🔔")
-
-            # Active check interval. The Server's value is the ceiling — it is
-            # also the credit cap per confirmation — so the field offers 1..that
-            # value and nothing outside it: a longer interval would let one
-            # confirmation credit a whole day, and below 1 minute the prompt
-            # would ask while the employee is still typing.
-            # A Server 0 means "not configured" and falls back to 3 minutes.
-            server_value = (
-                int(server_presence_check_minutes)
-                if server_presence_check_minutes is not None
-                else None
-            )
-            if server_value is None:
-                # No snapshot yet: the local fallback owns the cadence.
-                interval_ceiling = 60
-                fallback_interval = int(getattr(config, "active_check_interval_min", 3))
-            elif server_value > 0:
-                interval_ceiling = max(1, min(60, server_value))
-                fallback_interval = interval_ceiling
-            else:
-                interval_ceiling = 3
-                fallback_interval = 3
-            stored_choice = int(getattr(config, "presence_check_override_min", 0) or 0)
-            if stored_choice > 0:
-                shown_interval = max(1, min(interval_ceiling, stored_choice))
-            else:
-                shown_interval = max(1, min(interval_ceiling, fallback_interval))
-            interval_var = tk.StringVar(value=str(shown_interval))
-            _spin(
-                feats_body,
-                "lbl_active_check_interval",
-                interval_var, 1, interval_ceiling, width=4, unit_key="unit_minutes",
-            )
-            if server_value is not None and server_value > 0:
-                _hint(feats_body, "hint_active_check_server", minutes=interval_ceiling)
-            elif server_value == 0:
-                _hint(feats_body, "hint_active_check_default", minutes=interval_ceiling)
-
-            # ── 4. Data & retention ───────────────────────────────────
-            retention_var = tk.StringVar(value=str(getattr(config, "retention_days", 90)))
-            backup_keep_var = tk.StringVar(value=str(getattr(config, "backup_keep_count", 8)))
-
-            data_body = _card("sec_data", "🗄")
-            _spin(data_body, "lbl_retention_days", retention_var, 0, 3650, width=6)
-            _spin(data_body, "lbl_backup_keep", backup_keep_var, 1, 52, width=6)
-            _hint(data_body, "retention_hint")
-
-            # ── 5. Update source ──────────────────────────────────────
-            update_body = _card("sec_update", "⬆")
-            update_lbl = tk.Label(
-                update_body, text=t("lbl_update_source", lang),
-                font=(family, 9), bg=CARD, fg=TEXT, anchor="w",
-            )
-            update_lbl.pack(fill="x")
-            _reg(update_lbl, "lbl_update_source")
-            update_entry = tk.Entry(
-                update_body, font=(family, 9), relief="flat", bd=0,
-                bg=UI.field, fg=TEXT, insertbackground=TEXT,
-                highlightthickness=1, highlightbackground=BORDER, highlightcolor=ACCENT,
-            )
-            update_entry.insert(0, getattr(config, "update_source_path", ""))
-            update_entry.pack(fill="x", pady=(6, 0), ipady=5)
-            _hint(update_body, "update_source_hint")
-
-            # ── 6. Projects (read-only, Server-owned) ─────────────────
-            #
-            # BRD FR-16.10 / FR-03.5: the Server is the single source of truth
-            # for projects. The Desktop *shows* them and *caches* them, but it
-            # never creates, renames, archives or restores one.
-            #
-            # The list is "the projects this computer records": `GET
-            # api/Attendance/clock-in/options` (per-member, what the Server
-            # offers) joined with the project's `trackerAllowed` from
-            # `GET api/projects/by-employee/{me}` — the one flag that decides
-            # whether a session is recorded (DECISIONS §70). The answer is
-            # cached, so the list stays correct while the Server is unreachable.
-            proj_body = _card("tab_projects", "📁")
-            _hint(proj_body, "projects_readonly_desc")
-
-            projects_state: list[dict[str, Any]] = []
-
-            list_wrap = tk.Frame(proj_body, bg=CARD, highlightbackground=BORDER, highlightthickness=1)
-            list_wrap.pack(fill="x", pady=(7, 6))
-            project_listbox = tk.Listbox(
-                list_wrap, font=(family, 9), selectmode="single", height=6,
-                relief="flat", bd=0, highlightthickness=0, activestyle="none",
-                bg=UI.field, fg=TEXT, selectbackground=UI.surface_3, selectforeground=UI.text,
-            )
-            project_listbox.pack(fill="x", padx=2, pady=2)
-
-            proj_status_lbl = tk.Label(
-                proj_body, text="", font=(family, 8), bg=CARD, fg=MUTED,
-                anchor="w", justify="left", wraplength=560,
-            )
-            proj_status_lbl.pack(fill="x")
-
-            proj_status_state: dict[str, Any] = {"key": "", "fmt": {}, "color": MUTED}
-
-            def _set_proj_status(key: str, color: str = MUTED, **fmt: Any) -> None:
-                proj_status_state.update(key=key, fmt=fmt, color=color)
-                try:
-                    proj_status_lbl.config(text=bidi_text(t(key, lang, **fmt), lang), fg=color)
-                except Exception:
-                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-            def _render_projects() -> None:
-                """Repaint the listbox from `projects_state` (pure, no I/O)."""
-                project_listbox.delete(0, tk.END)
-                if not projects_state:
-                    project_listbox.insert(tk.END, bidi_text(t("projects_empty", lang), lang))
-                    return
-                for item in projects_state:
-                    project_listbox.insert(tk.END, bidi_text(str(item["name"]), lang))
-
-            def load_projects_from_cache() -> None:
-                nonlocal projects_state
-                if db is None:
-                    projects_state = []
-                else:
-                    try:
-                        # The list is "the projects this computer records", so it
-                        # shows exactly the projects the last Server refresh
-                        # flagged as tracker-allowed. The flags are cached, so
-                        # the list stays correct offline too.
-                        projects_state = db.list_projects(
-                            include_archived=False,
-                            include_legacy=False,
-                            tracker_allowed_only=False,
-                        )
-                    except Exception as exc:
-                        logger.error("Could not read the project cache: %s", exc)
-                        projects_state = []
-                _render_projects()
-
-            def refresh_from_server() -> None:
-                """Pull the Server project list and rewrite the local cache."""
-                if db is None:
-                    return
-                if api_client is None:
-                    _set_proj_status("projects_offline", "#b45309")
-                    load_projects_from_cache()
-                    return
-
-                _set_proj_status("projects_refreshing")
-                try:
-                    refresh_btn.config(state="disabled")
-                except Exception:
-                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-                #: Names of the projects the Server returned but whose desktop
-                #: tracker is off (`Project.TrackerAllowed`), so the empty list
-                #: can explain itself instead of blaming the connection.
-                tracker_off_projects: list[str] = []
-
-                def finish(result: tuple[bool, str | None]) -> None:
-                    ok, error = result
-                    load_projects_from_cache()
-                    try:
-                        refresh_btn.config(state="normal")
-                    except Exception:
-                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
-                    if not ok:
-                        _set_proj_status("projects_offline", "#b45309")
-                        if error:
-                            try:
-                                proj_status_lbl.config(
-                                    text=f"{t('projects_offline', lang)} ({error})"
-                                )
-                            except Exception:
-                                logger.debug("Ignored exception on a best-effort path", exc_info=True)
-                        return
-                    cached = len(projects_state)
-                    if cached == 0 and tracker_off_projects:
-                        # The Server answered, but every project it returned has
-                        # the desktop tracker switched off: that is a project
-                        # setting, not a connection problem, so say so instead of
-                        # the generic "no project allows recording".
-                        _set_proj_status(
-                            "projects_tracker_off", "#b45309",
-                            projects="، ".join(tracker_off_projects) if lang == "ar" else ", ".join(tracker_off_projects),
-                        )
-                        return
-                    _set_proj_status("projects_synced", "#047857", count=cached)
-
-                def worker() -> None:
-                    try:
-                        remote = api_client.get_my_projects()
-                        # replace_projects_cache is transactional: a partial
-                        # Server response can never leave a half-written cache.
-                        db.replace_projects_cache(remote)
-                        # Which projects can record *today* is the Server's
-                        # answer, not a local guess: the clock-in options are
-                        # per-member, and the tracker flag on each one is what
-                        # decides (DECISIONS §70).
-                        options = api_client.get_clock_in_options()
-                        tracker_flag = {
-                            str(project.project_id): project.tracker_allowed
-                            for project in remote
-                        }
-
-                        def _tracker_allowed(option: Any) -> bool | None:
-                            """The project's TTS switch: options first, list second.
-
-                            ``clock-in/options`` carries ``trackerAllowed``
-                            (``Project.TrackerAllowed``, TTS-11) so the answer
-                            no longer depends on a second endpoint; the
-                            by-employee list stays as the fallback for Servers
-                            that do not send it yet.
-                            """
-                            if option.tracker_allowed is not None:
-                                return option.tracker_allowed
-                            return tracker_flag.get(str(option.project_id))
-
-                        eligible: list[int] = [option.project_id for option in options]
-                        tracker_off_projects[:] = []
-                        db.mark_remote_eligible_projects(eligible)
-                        outcome: tuple[bool, str | None] = (True, None)
-                    except Exception as exc:  # network, auth, parse, DB
-                        logger.warning("Project refresh failed: %s", exc)
-                        outcome = (False, _short_error(exc))
-                    try:
-                        root.after(0, finish, outcome)
-                    except Exception:
-                        logger.debug("Ignored exception on a best-effort path", exc_info=True)  # dialog was closed mid-flight
-
-                threading.Thread(target=worker, name="ProjectRefresh", daemon=True).start()
-
-            # The cache is painted immediately so the section is never blank
-            # while the network call is in flight (or if it never returns).
-            load_projects_from_cache()
-
-            proj_controls = tk.Frame(proj_body, bg=CARD)
-            proj_controls.pack(fill="x", pady=(6, 0))
-
-            refresh_btn = tk.Button(
-                proj_controls, text=bidi_text(t("btn_refresh_projects", lang), lang),
-                command=refresh_from_server, font=(family, 8),
-                bg=UI.surface_3, fg=UI.text, activebackground=UI.hover,
-                relief="flat", bd=0, highlightthickness=0, cursor="hand2", padx=10, pady=4,
-            )
-            refresh_btn.pack(side="right")
-            _reg(refresh_btn, "btn_refresh_projects")
-
-            _hint(proj_body, "projects_source_hint")
-
-            # Keep the dynamic status line in the language the user switched to.
-            def _refresh_status_language() -> None:
-                state = proj_status_state
-                if state["key"]:
-                    try:
-                        proj_status_lbl.config(
-                            text=bidi_text(t(state["key"], lang, **state["fmt"]), lang),
-                            fg=state["color"],
-                        )
-                    except Exception:
-                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-            lang_change_hooks.append(_refresh_status_language)
-            lang_change_hooks.append(lambda: _render_projects())
-
-            # Pick up the Server list as soon as the dialog is on screen.
-            root.after(50, refresh_from_server)
-
-            # ── Action bar ────────────────────────────────────────────
-            bottom_frame = tk.Frame(root, bg=CARD)
-            bottom_frame.pack(fill="x", side="bottom")
-            tk.Frame(bottom_frame, bg=BORDER, height=1).pack(fill="x")
-            actions = tk.Frame(bottom_frame, bg=CARD)
-            actions.pack(fill="x", padx=18, pady=11)
-
-            def save_all() -> None:
-                try:
-                    act_int = max(1, min(interval_ceiling, int(interval_var.get().strip())))
-                except ValueError:
-                    act_int = max(1, min(interval_ceiling, shown_interval))
-                # The field is both the offline fallback and the desktop
-                # choice: what the employee sees is what the prompt uses.
-                override_int = act_int
-                try:
-                    retention_val = max(0, int(retention_var.get().strip()))
-                except ValueError:
-                    retention_val = max(0, int(getattr(config, "retention_days", 90)))
-                try:
-                    backup_keep_val = max(1, min(52, int(backup_keep_var.get().strip())))
-                except ValueError:
-                    backup_keep_val = max(1, int(getattr(config, "backup_keep_count", 8)))
-
-                # Always-on policy features: not user choices anymore, so the
-                # saved config pins them to True regardless of any stale value
-                # still sitting in the settings file.
-                updated_cfg = Config(
-                    grace_period_seconds=config.grace_period_seconds,
-                    tick_interval_seconds=config.tick_interval_seconds,
-                    autostart_enabled=True,
-                    language=lang_var.get(),
-                    enable_notifications=getattr(config, "enable_notifications", False),
-                    enable_stretch_reminder=True,
-                    stretch_reminder_minutes=config.stretch_reminder_minutes,
-                    enable_auto_weekly_backup=True,
-                    enable_app_tracking=True,
-                    enable_window_context=True,
-                    meeting_auto_detect=True,
-                    meeting_min_seconds=getattr(config, "meeting_min_seconds", 60),
-                    meeting_end_grace_seconds=getattr(config, "meeting_end_grace_seconds", 120),
-                    enable_retention_cleanup=getattr(config, "enable_retention_cleanup", True),
-                    retention_days=retention_val,
-                    active_check_enabled=True,
-                    active_check_interval_min=act_int,
-                    presence_check_override_min=override_int,
-                    update_source_path=update_entry.get().strip(),
-                    backup_keep_count=backup_keep_val,
-                    enable_dashboard_server=getattr(config, "enable_dashboard_server", True),
-                    log_level=getattr(config, "log_level", "INFO"),
-                    required_update_publisher=getattr(config, "required_update_publisher", ""),
-                    dashboard_theme=theme_var.get(),
-                )
-                updated_cfg.save()
-                root.destroy()
-                on_save(updated_cfg)
-
-            save_btn = _button(actions, "btn_save_settings", save_all, primary=True, prefix="✓  ")
-            save_btn.pack(side="right")
-            _button(actions, "btn_cancel", root.destroy).pack(side="right", padx=(0, 8))
-
-            root.bind("<Escape>", lambda _e: root.destroy())
-
-            # Keep hint text wrapped to the live card width (DPI / resize).
-            def _resize_hints(event: Any) -> None:
-                if event.widget is not root:
-                    return
-                width = max(280, int(event.width) - 80)
-                for lbl in hint_labels:
-                    try:
-                        lbl.configure(wraplength=width)
-                    except Exception:
-                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
-
-            root.bind("<Configure>", _resize_hints)
-
-            apply_rtl(root, lang)
-            root.update_idletasks()
-            req_h = root.winfo_reqheight()
-            if req_h > root.winfo_height():
-                root.geometry(f"{root.winfo_width()}x{req_h}")
-            root.lift()
-
-        except Exception as exc:
-            logger.error("Error in settings dialog: %s", exc)
-
-    dispatch_to_ui(_show)
+    _show_settings(
+        config,
+        on_save,
+        db=db,
+        server_presence_check_minutes=server_presence_check_minutes,
+        api_client=api_client,
+    )
 
 
 # =====================================================================
@@ -2992,6 +2400,30 @@ def show_tracker_login_dialog_async(
             if server_expanded[0]:
                 server_panel.pack(fill="x", pady=(0, 5))
 
+            custom_warn = tk.Label(
+                body,
+                text="",
+                font=("Segoe UI", 8),
+                bg=UI.bg,
+                fg="#b91c1c",
+                justify=align,
+                anchor=anchor,
+                wraplength=410,
+            )
+
+            def _update_custom_warning(*_args: object) -> None:
+                if not _is_official_server(server_url_var.get().strip()):
+                    custom_warn.configure(
+                        text=bidi_text(t("tracker_login_custom_server_warning", lang), lang)
+                    )
+                    if not custom_warn.winfo_manager():
+                        custom_warn.pack(fill="x", pady=(2, 0))
+                else:
+                    custom_warn.pack_forget()
+
+            server_url_var.trace_add("write", _update_custom_warning)
+            _update_custom_warning()
+
             buttons = tk.Frame(win, bg=UI.bg, padx=20, pady=10)
             buttons.pack(fill="x")
 
@@ -3023,6 +2455,14 @@ def show_tracker_login_dialog_async(
                 if not clean_server_url:
                     show_status(t("tracker_login_server_url_required", lang))
                     return
+                if not _is_official_server(clean_server_url):
+                    answer = win32_message_box(
+                        t("tracker_login_custom_server_title", lang),
+                        t("tracker_login_custom_server_confirm", lang, server=clean_server_url),
+                        MB_YESNO | MB_ICONWARNING,
+                    )
+                    if answer != IDYES:
+                        return
                 answered = True
                 win.destroy()
                 on_submit(clean_tenant, clean_email, password, clean_server_url)
@@ -3097,15 +2537,198 @@ def show_opt_out_confirm_dialog_async(
 
 
 _status_summary_win: tk.Toplevel | None = None
+_WEEKDAY_KEYS: tuple[str, ...] = (
+    "weekday_mon",
+    "weekday_tue",
+    "weekday_wed",
+    "weekday_thu",
+    "weekday_fri",
+    "weekday_sat",
+    "weekday_sun",
+)
 
+
+def _local_time_from_iso(value: Any) -> datetime | None:
+    """Parse a Server-style UTC ISO string into a local aware datetime."""
+    try:
+        text = str(value or "").strip()
+        if not text:
+            return None
+        if text.endswith("Z"):
+            text = text[:-1] + "+00:00"
+        parsed = datetime.fromisoformat(text)
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone()
+    except (TypeError, ValueError):
+        return None
+
+
+# =====================================================================
+# Event alert dialog (A2)
+# =====================================================================
+
+_event_alert_win: tk.Toplevel | None = None
+
+
+def show_event_dialog_async(
+    title: str,
+    message: str,
+    lang: str = "en",
+    level: str = "info",
+    on_close: Callable[[], None] | None = None,
+) -> None:
+    """Show one important tracker event as a normal dismissible dialog.
+
+    The Events Center keeps the full history; this dialog is the live alert
+    that replaces the Windows corner toast: a normal window with an OK button,
+    a title-bar X, Escape and Enter all dismissing it. ``on_close`` fires
+    exactly once.
+    """
+    closed = {"done": False}
+
+    def _notify_closed() -> None:
+        if closed["done"]:
+            return
+        closed["done"] = True
+        if on_close is not None:
+            try:
+                on_close()
+            except Exception as exc:
+                logger.error("Event dialog close callback failed: %s", exc)
+
+    def _fallback() -> None:
+        try:
+            win32_message_box(title, message, MB_OK | MB_ICONWARNING | MB_TOPMOST)
+        finally:
+            _notify_closed()
+
+    def _show() -> None:
+        global _event_alert_win
+        try:
+            master = ensure_ui_thread()
+            if not _tk_available or master is None:
+                raise RuntimeError("Tkinter unavailable")
+
+            root = tk.Toplevel(master)
+            _event_alert_win = root
+            root.title(title)
+            root.resizable(False, False)
+            root.attributes("-topmost", True)
+            fit_dialog(root, 470, 215)
+            root.configure(bg=UI.card)
+
+            accent = {
+                "error": UI.danger,
+                "warning": "#b45309",
+                "success": UI.primary,
+            }.get(level, UI.navy)
+            icon = {"error": "✕", "warning": "⚠", "success": "✓"}.get(level, "ℹ")
+
+            header = tk.Frame(root, bg=accent, padx=20, pady=12)
+            header.pack(fill="x")
+            tk.Label(
+                header,
+                text=f"{icon}  {title}",
+                font=("Segoe UI", 11, "bold"),
+                bg=accent,
+                fg="#ffffff",
+                anchor="w",
+                justify="left",
+                wraplength=410,
+            ).pack(anchor="w", fill="x")
+
+            card = tk.Frame(root, bg=UI.card, padx=20, pady=16)
+            card.pack(fill="both", expand=True)
+            align = "right" if lang == "ar" else "left"
+            anchor = "e" if lang == "ar" else "w"
+            tk.Label(
+                card,
+                text=message,
+                font=("Segoe UI", 10),
+                bg=UI.card,
+                fg=UI.text,
+                wraplength=415,
+                justify=align,
+                anchor=anchor,
+            ).pack(fill="both", expand=True)
+
+            btn_frame = tk.Frame(root, bg=UI.field, padx=16, pady=10)
+            btn_frame.pack(fill="x")
+
+            def _close() -> None:
+                global _event_alert_win
+                if _event_alert_win is root:
+                    _event_alert_win = None
+                try:
+                    if root.winfo_exists():
+                        root.destroy()
+                except Exception:
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
+                _notify_closed()
+
+            btn = tk.Button(
+                btn_frame,
+                text=t("btn_ok", lang),
+                font=("Segoe UI", 9, "bold"),
+                bg=accent,
+                fg="#ffffff",
+                relief="flat",
+                padx=22,
+                pady=4,
+                cursor="hand2",
+                command=_close,
+            )
+            btn.pack(side="right")
+
+            root.protocol("WM_DELETE_WINDOW", _close)
+            root.bind("<Escape>", lambda _event: _close())
+            root.bind("<Return>", lambda _event: _close())
+            apply_rtl(root, lang)
+            root.update_idletasks()
+            req_h = root.winfo_reqheight()
+            if req_h > root.winfo_height():
+                root.geometry(f"{root.winfo_width()}x{req_h}")
+            root.lift()
+            try:
+                root.focus_force()
+            except Exception:
+                logger.debug("Ignored exception on a best-effort path", exc_info=True)
+
+        except Exception as exc:
+            logger.error("Error showing event dialog: %s", exc)
+            _notify_closed()
+
+    dispatch_to_ui(_show, fallback=_fallback)
+
+
+# =====================================================================
+# "My Day" window (A1): today + 7-day bars + digest + queue + events
+# =====================================================================
 
 def show_status_summary_dialog_async(
     summary: dict[str, Any],
     lang: str = "en",
     on_open_dashboard: Callable[[], None] | None = None,
     on_retry: Callable[[], None] | None = None,
+    on_pause: Callable[[], None] | None = None,
+    pause_label: str | None = None,
+    on_sync_now: Callable[[], None] | None = None,
+    on_refresh: Callable[[], None] | None = None,
+    on_mark_events_read: Callable[[], None] | None = None,
+    on_clear_events: Callable[[], None] | None = None,
+    history: list[dict[str, Any]] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    outbox: dict[str, Any] | None = None,
 ) -> None:
-    """Show a centered summary dialog of tracker and BUSSMA ERP status."""
+    """Show the "My Day" window (left-click on the tray icon).
+
+    Sections: today's numbers (worked / meetings / project), the last 7 days
+    as small bars, a rule-based digest, the tracker and ERP status rows, the
+    upload queue (A3) and the Events Center (A2) with the latest events.
+    Every extra argument is optional so the window still renders with a plain
+    ``summary`` dict.
+    """
 
     def _show() -> None:
         global _status_summary_win
@@ -3119,7 +2742,7 @@ def show_status_summary_dialog_async(
                     if _status_summary_win.winfo_exists():
                         _status_summary_win.destroy()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
                 _status_summary_win = None
 
             root = tk.Toplevel(master)
@@ -3128,7 +2751,7 @@ def show_status_summary_dialog_async(
             root.resizable(False, False)
             root.attributes("-topmost", True)
 
-            fit_dialog(root, 490, 560)
+            fit_dialog(root, 540, 660)
             root.configure(bg=UI.bg)
 
             def _close() -> None:
@@ -3139,81 +2762,88 @@ def show_status_summary_dialog_async(
                     if root.winfo_exists():
                         root.destroy()
                 except Exception:
-                    pass
+                    logger.debug("Ignored exception on a best-effort path", exc_info=True)
 
-            # Brand header
+            def _run_and_close(callback: Callable[[], None] | None) -> Callable[[], None]:
+                def _action() -> None:
+                    _close()
+                    if callback is not None:
+                        try:
+                            callback()
+                        except Exception as exc:
+                            logger.error("My Day action failed: %s", exc)
+                return _action
+
+            # ── Brand header ────────────────────────────────────────
             header = tk.Frame(root, bg=UI.navy, padx=20, pady=14)
             header.pack(fill="x")
 
-            title_lbl = tk.Label(
+            tk.Label(
                 header,
                 text=t("status_summary_title", lang),
                 font=("Segoe UI", 13, "bold"),
                 bg=UI.navy,
                 fg=UI.on_navy,
-            )
-            title_lbl.pack(anchor="w")
+                anchor="w",
+            ).pack(anchor="w")
 
-            sub_lbl = tk.Label(
+            tk.Label(
                 header,
                 text=t("status_summary_subtitle", lang),
                 font=("Segoe UI", 9),
                 bg=UI.navy,
                 fg=UI.on_navy_muted,
-            )
-            sub_lbl.pack(anchor="w", pady=(2, 0))
+                anchor="w",
+            ).pack(anchor="w", pady=(2, 0))
 
-            # Quick status pill inside header
             conn_ok = bool(summary.get("connection_ok", False))
             rec_ok = bool(summary.get("recording_ok", False))
             pill_bg = UI.primary if (conn_ok and rec_ok) else (UI.danger if not conn_ok else UI.navy_soft)
             pill_text = f"{summary.get('tracker_status', '')}  •  {summary.get('connection_status', '')}"
-            pill = tk.Label(
+            tk.Label(
                 header,
-                text=pill_text,
+                text=bidi_text(pill_text, lang),
                 font=("Segoe UI", 8, "bold"),
                 bg=pill_bg,
                 fg="#ffffff",
                 padx=10,
                 pady=4,
-                wraplength=430,
+                wraplength=470,
                 justify="right" if lang == "ar" else "left",
-            )
-            pill.pack(anchor="w", pady=(10, 0))
+            ).pack(anchor="w", pady=(10, 0))
 
-            # Scrollable body so high-DPI screens never clip rows
+            # ── Scrollable body ─────────────────────────────────────
             inner, outer = make_scrollable(root, bg=UI.bg)
             outer.pack(fill="both", expand=True, padx=16, pady=(12, 8))
 
             align = "right" if lang == "ar" else "left"
             val_anchor = "e" if lang == "ar" else "w"
 
-            def _add_section(heading: str, rows: list[tuple[str, str]]) -> None:
-                sec_lbl = tk.Label(
+            def _section(title_text: str) -> tk.Frame:
+                tk.Label(
                     inner,
-                    text=heading,
+                    text=title_text,
                     font=("Segoe UI", 10, "bold"),
                     bg=UI.bg,
                     fg=UI.text,
                     anchor=val_anchor,
-                )
-                sec_lbl.pack(fill="x", pady=(6, 4))
-
+                ).pack(fill="x", pady=(6, 4))
                 card = tk.Frame(
                     inner,
                     bg=UI.card,
                     highlightthickness=1,
                     highlightbackground=UI.border,
                     padx=14,
-                    pady=8,
+                    pady=10,
                 )
                 card.pack(fill="x", pady=(0, 8))
+                return card
 
+            def _add_rows(card: tk.Frame, rows: list[tuple[str, str]]) -> None:
                 for idx, (label_text, value_text) in enumerate(rows):
                     row = tk.Frame(card, bg=UI.card)
                     row.pack(fill="x", pady=4)
-
-                    lbl = tk.Label(
+                    tk.Label(
                         row,
                         text=label_text,
                         font=("Segoe UI", 9),
@@ -3221,33 +2851,182 @@ def show_status_summary_dialog_async(
                         fg=UI.muted,
                         width=16,
                         anchor=val_anchor,
-                    )
-                    lbl.pack(side="left")
-
-                    val = tk.Label(
+                    ).pack(side="left")
+                    tk.Label(
                         row,
-                        text=value_text,
+                        text=bidi_text(value_text, lang),
                         font=("Segoe UI", 9, "bold"),
                         bg=UI.card,
                         fg=UI.text,
                         justify=align,
                         anchor=val_anchor,
-                        wraplength=250,
-                    )
-                    val.pack(side="left", fill="x", expand=True, padx=(8, 0))
-
+                        wraplength=300,
+                    ).pack(side="left", fill="x", expand=True, padx=(8, 0))
                     if idx < len(rows) - 1:
-                        sep = tk.Frame(card, bg=UI.border, height=1)
-                        sep.pack(fill="x")
+                        tk.Frame(card, bg=UI.border, height=1).pack(fill="x")
 
-            tracker_rows = [
-                (t("status_summary_lbl_tracker_state", lang), str(summary.get("tracker_status", ""))),
-                (t("status_summary_lbl_today_worked", lang), str(summary.get("today_worked", ""))),
-                (t("status_summary_lbl_current_app", lang), str(summary.get("current_app", ""))),
-                (t("status_summary_lbl_top_app", lang), str(summary.get("top_app", ""))),
-            ]
-            _add_section(t("status_summary_tracker_section", lang), tracker_rows)
+            # ── 1. Today hero ───────────────────────────────────────
+            hero = tk.Frame(
+                inner,
+                bg=UI.card,
+                highlightthickness=1,
+                highlightbackground=UI.border,
+                padx=16,
+                pady=12,
+            )
+            hero.pack(fill="x", pady=(0, 8))
 
+            today_worked = str(summary.get("today_worked", "") or "0h 00m")
+            meetings_text = str(summary.get("today_meetings", "") or "")
+            project_text = str(summary.get("project", "") or "")
+
+            tk.Label(
+                hero,
+                text=t("myday_worked", lang),
+                font=("Segoe UI", 8),
+                bg=UI.card,
+                fg=UI.muted,
+                anchor=val_anchor,
+            ).pack(fill="x")
+            tk.Label(
+                hero,
+                text=bidi_text(today_worked, lang),
+                font=("Segoe UI", 26, "bold"),
+                bg=UI.card,
+                fg=UI.primary if rec_ok else UI.text,
+                anchor=val_anchor,
+            ).pack(fill="x")
+
+            facts_row = tk.Frame(hero, bg=UI.card)
+            facts_row.pack(fill="x", pady=(6, 0))
+            if meetings_text:
+                tk.Label(
+                    facts_row,
+                    text=bidi_text(f"{t('myday_meetings', lang)}: {meetings_text}", lang),
+                    font=("Segoe UI", 9, "bold"),
+                    bg=UI.card,
+                    fg=UI.text,
+                    anchor=val_anchor,
+                ).pack(side="left")
+            if project_text:
+                tk.Label(
+                    facts_row,
+                    text=bidi_text(f"{t('myday_project', lang)}: {project_text}", lang),
+                    font=("Segoe UI", 9),
+                    bg=UI.card,
+                    fg=UI.muted,
+                    anchor=val_anchor,
+                ).pack(side="left", padx=(16, 0))
+
+            # ── 2. Last 7 days bars ─────────────────────────────────
+            history_rows = list(history or [])
+            if history_rows:
+                week_card = _section(t("myday_week_title", lang))
+                canvas_w, canvas_h = 470, 96
+                cvs = tk.Canvas(
+                    week_card, width=canvas_w, height=canvas_h,
+                    bg=UI.card, highlightthickness=0, bd=0,
+                )
+                cvs.pack(fill="x")
+                try:
+                    max_secs = max(
+                        [int(item.get("seconds") or 0) for item in history_rows] + [1]
+                    )
+                    slot = canvas_w / max(1, len(history_rows))
+                    bar_w = max(8.0, slot * 0.52)
+                    ordered = (
+                        list(reversed(history_rows)) if lang == "ar" else list(history_rows)
+                    )
+                    for idx, item in enumerate(ordered):
+                        secs = int(item.get("seconds") or 0)
+                        bar_h = max(2, int((secs / max_secs) * (canvas_h - 30))) if secs > 0 else 2
+                        x0 = idx * slot + (slot - bar_w) / 2
+                        y1 = canvas_h - 20
+                        y0 = y1 - bar_h
+                        is_today = bool(item.get("is_today"))
+                        fill = UI.primary if is_today else UI.navy_soft
+                        cvs.create_rectangle(x0, y0, x0 + bar_w, y1, fill=fill, outline="")
+                        try:
+                            wd = int(item.get("weekday", 0)) % 7
+                            wd_label = t(_WEEKDAY_KEYS[wd], lang)
+                        except Exception:
+                            wd_label = ""
+                        cvs.create_text(
+                            x0 + bar_w / 2, canvas_h - 10,
+                            text=wd_label, fill=UI.muted, font=("Segoe UI", 8),
+                        )
+                except Exception as exc:
+                    logger.debug("Could not draw the 7-day bars: %s", exc)
+
+            # ── 3. Digest (rule-based, no AI) ───────────────────────
+            digest_lines: list[str] = []
+            if today_worked and today_worked not in ("0h 00m", "0h 0m", "0:00"):
+                digest_lines.append(
+                    t("myday_digest_worked", lang, worked=today_worked)
+                )
+            else:
+                digest_lines.append(t("myday_digest_none", lang))
+            if meetings_text and meetings_text not in ("0h 00m", "0h 0m"):
+                digest_lines.append(t("myday_digest_meetings", lang, duration=meetings_text))
+            top_app = str(summary.get("top_app", "") or "").strip()
+            if top_app and top_app not in ("—", "-"):
+                digest_lines.append(t("myday_digest_top_app", lang, app=top_app))
+            if history_rows:
+                try:
+                    past = [
+                        int(item.get("seconds") or 0)
+                        for item in history_rows
+                        if not item.get("is_today")
+                    ]
+                    if past and sum(past) > 0:
+                        avg_secs = sum(past) // len(past)
+                        digest_lines.append(
+                            t("myday_digest_avg", lang, duration=format_duration_hm(avg_secs))
+                        )
+                    best = max(history_rows, key=lambda item: int(item.get("seconds") or 0))
+                    best_secs = int(best.get("seconds") or 0)
+                    if best_secs > 0:
+                        try:
+                            best_wd = t(_WEEKDAY_KEYS[int(best.get("weekday", 0)) % 7], lang)
+                        except Exception:
+                            best_wd = ""
+                        digest_lines.append(
+                            t(
+                                "myday_digest_best_day",
+                                lang,
+                                day=best_wd,
+                                duration=format_duration_hm(best_secs),
+                            )
+                        )
+                except Exception as exc:
+                    logger.debug("Could not build the digest averages: %s", exc)
+
+            digest_card = _section(t("myday_digest_title", lang))
+            for line in digest_lines:
+                tk.Label(
+                    digest_card,
+                    text="•  " + line if lang != "ar" else line + "  •",
+                    font=("Segoe UI", 9),
+                    bg=UI.card,
+                    fg=UI.text,
+                    anchor=val_anchor,
+                    justify=align,
+                    wraplength=430,
+                ).pack(fill="x", pady=1)
+
+            # ── 4. Tracker rows ─────────────────────────────────────
+            tracker_card = _section(t("status_summary_tracker_section", lang))
+            _add_rows(
+                tracker_card,
+                [
+                    (t("status_summary_lbl_tracker_state", lang), str(summary.get("tracker_status", ""))),
+                    (t("status_summary_lbl_current_app", lang), str(summary.get("current_app", ""))),
+                    (t("status_summary_lbl_top_app", lang), str(summary.get("top_app", ""))),
+                ],
+            )
+
+            # ── 5. ERP rows ─────────────────────────────────────────
+            erp_card = _section(t("status_summary_erp_section", lang))
             erp_rows = [
                 (t("status_summary_lbl_employee", lang), str(summary.get("employee", ""))),
                 (t("status_summary_lbl_connection", lang), str(summary.get("connection_status", ""))),
@@ -3257,23 +3036,257 @@ def show_status_summary_dialog_async(
                 (t("status_summary_lbl_recording", lang), str(summary.get("recording", ""))),
                 (t("status_summary_lbl_last_sync", lang), str(summary.get("last_sync", ""))),
             ]
-            # Hello.shiftReason explains a missing shift (contract §9.1); only
-            # add the row when the Server actually sent one, so older builds
-            # and normal shift days keep their summary unchanged.
             shift_reason = summary.get("shift_reason_text")
             if shift_reason:
                 erp_rows.append(
                     (t("status_summary_lbl_shift_reason", lang), str(shift_reason))
                 )
-            _add_section(t("status_summary_erp_section", lang), erp_rows)
+            _add_rows(erp_card, erp_rows)
 
-            # Footer buttons
+            # ── 6. Upload queue (A3) ────────────────────────────────
+            if outbox is not None:
+                outbox_card = _section(t("myday_outbox_title", lang))
+                try:
+                    waiting = int(outbox.get("waiting") or 0)
+                    failed = int(outbox.get("failed") or 0)
+                    conflict = int(outbox.get("conflict") or 0)
+                except (TypeError, ValueError):
+                    waiting = failed = conflict = 0
+                if waiting <= 0 and conflict <= 0:
+                    queue_text = t("myday_outbox_empty", lang)
+                    queue_color = UI.primary
+                else:
+                    queue_text = t("myday_outbox_waiting", lang, count=waiting)
+                    queue_color = "#b45309" if failed else UI.text
+                tk.Label(
+                    outbox_card,
+                    text="•  " + queue_text if lang != "ar" else queue_text + "  •",
+                    font=("Segoe UI", 9, "bold"),
+                    bg=UI.card,
+                    fg=queue_color,
+                    anchor=val_anchor,
+                    justify=align,
+                    wraplength=430,
+                ).pack(fill="x")
+                if failed > 0:
+                    tk.Label(
+                        outbox_card,
+                        text=t("myday_outbox_failed", lang, count=failed),
+                        font=("Segoe UI", 9),
+                        bg=UI.card,
+                        fg=UI.danger,
+                        anchor=val_anchor,
+                        justify=align,
+                    ).pack(fill="x", pady=(2, 0))
+                if conflict > 0:
+                    tk.Label(
+                        outbox_card,
+                        text=t("myday_outbox_failed", lang, count=conflict),
+                        font=("Segoe UI", 9),
+                        bg=UI.card,
+                        fg=UI.danger,
+                        anchor=val_anchor,
+                        justify=align,
+                    ).pack(fill="x", pady=(2, 0))
+                oldest_dt = _local_time_from_iso(outbox.get("oldest_created_utc"))
+                if oldest_dt is not None and waiting > 0:
+                    tk.Label(
+                        outbox_card,
+                        text=t(
+                            "myday_outbox_oldest",
+                            lang,
+                            time=fmt_clock(oldest_dt, lang),
+                        ),
+                        font=("Segoe UI", 8),
+                        bg=UI.card,
+                        fg=UI.muted,
+                        anchor=val_anchor,
+                        justify=align,
+                    ).pack(fill="x", pady=(2, 0))
+                last_error = str(outbox.get("last_error_code") or "").strip()
+                if last_error:
+                    tk.Label(
+                        outbox_card,
+                        text=t("myday_outbox_error", lang, code=last_error),
+                        font=("Segoe UI", 8),
+                        bg=UI.card,
+                        fg=UI.muted,
+                        anchor=val_anchor,
+                        justify=align,
+                        wraplength=430,
+                    ).pack(fill="x", pady=(2, 0))
+                if on_sync_now is not None and (waiting > 0 or failed > 0):
+                    tk.Button(
+                        outbox_card,
+                        text=t("myday_sync_now", lang),
+                        font=("Segoe UI", 9),
+                        bg=UI.surface_3,
+                        fg=UI.text,
+                        relief="flat",
+                        padx=12,
+                        pady=3,
+                        cursor="hand2",
+                        command=_run_and_close(on_sync_now),
+                    ).pack(anchor=val_anchor, pady=(8, 0))
+
+            # ── 7. Events Center (A2) ───────────────────────────────
+            events_list = list(events or [])
+            events_card = _section(t("events_title", lang))
+            events_state = {"expanded": False}
+
+            events_head = tk.Frame(events_card, bg=UI.card)
+            events_head.pack(fill="x")
+            events_box = tk.Frame(events_card, bg=UI.card)
+            events_box.pack(fill="x", pady=(4, 0))
+
+            toggle_btn_ref: dict[str, Any] = {}
+
+            def _render_events() -> None:
+                for child in events_box.winfo_children():
+                    child.destroy()
+                if not events_list:
+                    tk.Label(
+                        events_box,
+                        text=t("events_empty", lang),
+                        font=("Segoe UI", 9),
+                        bg=UI.card,
+                        fg=UI.muted,
+                        anchor=val_anchor,
+                    ).pack(fill="x")
+                    return
+                limit = 50 if events_state["expanded"] else 5
+                side = flip_side("left", lang)
+                for ev in events_list[:limit]:
+                    lvl = str(ev.get("level") or "info").strip().lower()
+                    dot_color = {
+                        "error": UI.danger,
+                        "warning": "#b45309",
+                        "success": UI.primary,
+                    }.get(lvl, UI.navy_soft)
+                    row = tk.Frame(events_box, bg=UI.card)
+                    row.pack(fill="x", pady=3)
+                    tk.Label(
+                        row, text="●", font=("Segoe UI", 9), bg=UI.card, fg=dot_color,
+                    ).pack(side=side, anchor="n")
+                    text_col = tk.Frame(row, bg=UI.card)
+                    text_col.pack(side=side, fill="x", expand=True, padx=(6, 0))
+                    try:
+                        when = fmt_clock(datetime.fromtimestamp(float(ev.get("ts") or 0)), lang)
+                    except (TypeError, ValueError, OSError, OverflowError):
+                        when = ""
+                    title_text = str(ev.get("title") or "").strip()
+                    msg_text = str(ev.get("message") or "").strip()
+                    head = f"{when}  ·  {title_text}" if title_text else when
+                    tk.Label(
+                        text_col,
+                        text=bidi_text(head, lang),
+                        font=("Segoe UI", 9, "bold"),
+                        bg=UI.card,
+                        fg=UI.text,
+                        anchor=val_anchor,
+                        justify=align,
+                    ).pack(fill="x")
+                    if msg_text:
+                        tk.Label(
+                            text_col,
+                            text=bidi_text(msg_text, lang),
+                            font=("Segoe UI", 9),
+                            bg=UI.card,
+                            fg=UI.muted,
+                            anchor=val_anchor,
+                            justify=align,
+                            wraplength=400,
+                        ).pack(fill="x")
+                toggle = toggle_btn_ref.get("button")
+                if toggle is not None:
+                    try:
+                        if len(events_list) > 5:
+                            toggle.configure(
+                                text=t(
+                                    "events_show_less" if events_state["expanded"] else "events_show_all",
+                                    lang,
+                                    count=len(events_list),
+                                )
+                            )
+                        else:
+                            toggle.pack_forget()
+                    except Exception:
+                        logger.debug("Ignored exception on a best-effort path", exc_info=True)
+
+            def _toggle_events() -> None:
+                events_state["expanded"] = not events_state["expanded"]
+                _render_events()
+
+            _render_events()
+
+            actions_row = tk.Frame(events_card, bg=UI.card)
+            actions_row.pack(fill="x", pady=(6, 0))
+
+            if len(events_list) > 5:
+                toggle_btn = tk.Button(
+                    actions_row,
+                    text=t("events_show_all", lang, count=len(events_list)),
+                    font=("Segoe UI", 8),
+                    bg=UI.surface_3,
+                    fg=UI.text,
+                    relief="flat",
+                    padx=10,
+                    pady=2,
+                    cursor="hand2",
+                    command=_toggle_events,
+                )
+                toggle_btn.pack(side="left")
+                toggle_btn_ref["button"] = toggle_btn
+
+            if events_list and on_mark_events_read is not None:
+                def _mark_read() -> None:
+                    try:
+                        on_mark_events_read()
+                    except Exception as exc:
+                        logger.error("Could not mark events as read: %s", exc)
+                    _close()
+
+                tk.Button(
+                    actions_row,
+                    text=t("events_mark_read", lang),
+                    font=("Segoe UI", 8),
+                    bg=UI.surface_3,
+                    fg=UI.text,
+                    relief="flat",
+                    padx=10,
+                    pady=2,
+                    cursor="hand2",
+                    command=_mark_read,
+                ).pack(side="left", padx=(6, 0))
+
+            if events_list and on_clear_events is not None:
+                def _clear_events() -> None:
+                    try:
+                        on_clear_events()
+                    except Exception as exc:
+                        logger.error("Could not clear events: %s", exc)
+                    _close()
+
+                tk.Button(
+                    actions_row,
+                    text=t("events_clear", lang),
+                    font=("Segoe UI", 8),
+                    bg=UI.surface_3,
+                    fg=UI.text,
+                    relief="flat",
+                    padx=10,
+                    pady=2,
+                    cursor="hand2",
+                    command=_clear_events,
+                ).pack(side="left", padx=(6, 0))
+
+            # ── Footer buttons ──────────────────────────────────────
             btn_frame = tk.Frame(root, bg=UI.field, padx=16, pady=10)
             btn_frame.pack(fill="x")
 
-            close_btn = tk.Button(
+            tk.Button(
                 btn_frame,
-                text=t("about_btn_close", lang),
+                text=t("btn_close", lang),
                 font=("Segoe UI", 9, "bold"),
                 bg=UI.navy,
                 fg=UI.on_navy,
@@ -3282,15 +3295,24 @@ def show_status_summary_dialog_async(
                 pady=5,
                 cursor="hand2",
                 command=_close,
-            )
-            close_btn.pack(side="right")
+            ).pack(side="right")
+
+            if on_pause is not None:
+                tk.Button(
+                    btn_frame,
+                    text=pause_label or t("myday_pause", lang),
+                    font=("Segoe UI", 9, "bold"),
+                    bg=UI.surface_3,
+                    fg=UI.text,
+                    relief="flat",
+                    padx=12,
+                    pady=5,
+                    cursor="hand2",
+                    command=_run_and_close(on_pause),
+                ).pack(side="right", padx=(0, 8))
 
             if on_open_dashboard is not None:
-                def _open_dash() -> None:
-                    _close()
-                    on_open_dashboard()
-
-                dash_btn = tk.Button(
+                tk.Button(
                     btn_frame,
                     text=t("status_summary_btn_dashboard", lang),
                     font=("Segoe UI", 9),
@@ -3300,16 +3322,25 @@ def show_status_summary_dialog_async(
                     padx=12,
                     pady=5,
                     cursor="hand2",
-                    command=_open_dash,
-                )
-                dash_btn.pack(side="right", padx=(0, 8))
+                    command=_run_and_close(on_open_dashboard),
+                ).pack(side="right", padx=(0, 8))
+
+            if on_refresh is not None:
+                tk.Button(
+                    btn_frame,
+                    text=t("myday_refresh", lang),
+                    font=("Segoe UI", 9),
+                    bg=UI.surface_3,
+                    fg=UI.text,
+                    relief="flat",
+                    padx=12,
+                    pady=5,
+                    cursor="hand2",
+                    command=_run_and_close(on_refresh),
+                ).pack(side="right", padx=(0, 8))
 
             if on_retry is not None and (not conn_ok or bool(summary.get("sync_failed", False))):
-                def _do_retry() -> None:
-                    _close()
-                    on_retry()
-
-                retry_btn = tk.Button(
+                tk.Button(
                     btn_frame,
                     text=t("status_summary_btn_retry", lang),
                     font=("Segoe UI", 9),
@@ -3319,9 +3350,8 @@ def show_status_summary_dialog_async(
                     padx=12,
                     pady=5,
                     cursor="hand2",
-                    command=_do_retry,
-                )
-                retry_btn.pack(side="left")
+                    command=_run_and_close(on_retry),
+                ).pack(side="left")
 
             root.protocol("WM_DELETE_WINDOW", _close)
             root.bind("<Escape>", lambda _event: _close())

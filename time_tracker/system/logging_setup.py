@@ -34,6 +34,7 @@ import logging
 import logging.handlers
 import os
 import platform
+import re
 import sys
 import tempfile
 import threading
@@ -45,6 +46,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from time_tracker.core import crypto
 from time_tracker.core.config import (
     APP_VERSION,
     get_app_dir,
@@ -61,6 +63,39 @@ LOG_FORMAT = (
     "[%(session_id)s] %(name)s:%(lineno)d - %(message)s"
 )
 DATE_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+_EMAIL_RE = re.compile(r"([A-Za-z0-9._%+\-])[A-Za-z0-9._%+\-]*@([A-Za-z0-9.\-]+\.[A-Za-z]{2,})")
+_BEARER_RE = re.compile(r"(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=\-]{8,}")
+_SECRET_PAIR_RE = re.compile(
+    r"(?i)\b(token|password|passwd|pwd|secret|devicetoken|access_token|refresh_token|"
+    r"authorization|api[_-]?key)(\"?\s*[:=]\s*\"?)([^\s\"',;&}]+)"
+)
+
+
+def redact_text(text: str) -> str:
+    """Mask personal and secret values before they reach a log file or bundle.
+
+    Emails keep only their first character and domain (``a***@example.com``);
+    bearer tokens and ``key=value`` pairs for token/password-like keys are
+    replaced by ``***``.  Applied by the log formatter and again when a
+    diagnostics bundle is assembled.
+    """
+    if not text:
+        return text
+    try:
+        cleaned = _EMAIL_RE.sub(r"\1***@\2", text)
+        cleaned = _BEARER_RE.sub(r"\1 ***", cleaned)
+        cleaned = _SECRET_PAIR_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}***", cleaned)
+        return cleaned
+    except Exception:  # pragma: no cover - never break logging
+        return text
+
+
+class _RedactingFormatter(logging.Formatter):
+    """Formatter that runs every rendered line (and traceback) through redaction."""
+
+    def format(self, record: logging.LogRecord) -> str:  # noqa: A003 - stdlib name
+        return redact_text(super().format(record))
 
 MAX_LOG_BYTES = 5 * 1024 * 1024
 LOG_BACKUP_COUNT = 5
@@ -171,7 +206,7 @@ def get_fault_log_file() -> Path:
 
 
 def _build_formatter() -> logging.Formatter:
-    return logging.Formatter(LOG_FORMAT, datefmt=DATE_FORMAT)
+    return _RedactingFormatter(LOG_FORMAT, datefmt=DATE_FORMAT)
 
 
 def _new_file_handler(
@@ -561,16 +596,14 @@ def _system_report(extra: dict[str, Any] | None) -> str:
 
 
 def get_diagnostics_dir() -> Path:
-    """Where diagnostics bundles are written (app dir, Documents, temp).
+    """Where diagnostics bundles are written (app dir, temp).
 
     The app data folder comes first: ``Documents\\TimeTracker\\Diagnostics`` is
-    shared by every profile on the machine, so two profiles overwrote each
-    other's bundles (bug F4, E2E 2026-12-11). Documents stays as the fallback
-    for an install where AppData is unwritable, and Temp last.
+    shared by every profile on the machine (and may sync to OneDrive), so the
+    bundle stays in the private per-user folder; Temp is the last resort.
     """
     candidates = [
         get_app_dir() / "Diagnostics",
-        Path.home() / "Documents" / "TimeTracker" / "Diagnostics",
         Path(tempfile.gettempdir()) / "TimeTracker" / "Diagnostics",
     ]
     return resolve_writable_dir(candidates, candidates[-1])
@@ -604,20 +637,35 @@ def create_diagnostics_bundle(
     }
 
     with zipfile.ZipFile(bundle, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        archive.writestr("system.txt", _system_report(extra))
-        archive.writestr("session.json", json.dumps(session, indent=2, default=str))
+        archive.writestr("system.txt", redact_text(_system_report(extra)))
+        archive.writestr("session.json", redact_text(json.dumps(session, indent=2, default=str)))
+        archive.writestr(
+            "README.txt",
+            "TimeTracker diagnostics bundle\n"
+            "==============================\n\n"
+            "This archive contains application logs and configuration used to\n"
+            "diagnose a problem. Email addresses and tokens are masked, but the\n"
+            "logs still mention project names and application usage. Share it\n"
+            "only with the Bussma support team.\n",
+        )
         for path in _iter_log_files():
             try:
-                archive.write(path, arcname=f"logs/{path.name}")
+                # Redact again on the way in: older log lines were written
+                # before the formatter filter existed and may still hold PII.
+                content = path.read_text(encoding="utf-8", errors="replace")
+                archive.writestr(f"logs/{path.name}", redact_text(content))
             except OSError:  # a rotating file may vanish mid-copy
                 continue
         config_file = get_app_dir() / "config.json"
         if include_config and config_file.exists():
             try:
-                archive.write(config_file, arcname="config.json")
+                config_text = config_file.read_text(encoding="utf-8", errors="replace")
+                archive.writestr("config.json", redact_text(config_text))
             except OSError:
                 pass
 
+    # The bundle holds activity data: keep it readable only by this user.
+    crypto.restrict_to_current_user(bundle)
     logging.getLogger(__name__).info("Diagnostics bundle created: %s", bundle)
     return bundle
 

@@ -13,8 +13,8 @@ import sys
 import threading
 
 from time_tracker.system.autostart import is_autostart_enabled, is_autostart_launch, set_autostart
-from time_tracker.core.config import Config, load_config
-from time_tracker.core.database import Database
+from time_tracker.core.config import Config, get_app_dir, load_config
+from time_tracker.core.database import Database, get_backups_dir
 from time_tracker.system.logging_setup import (
     create_diagnostics_bundle,
     handle_fatal,
@@ -79,6 +79,50 @@ def enforce_single_instance() -> None:
     # If mutex creation failed completely, log and continue
     logging.warning("Could not acquire named singleton mutex.")
 
+
+
+def _restore_local_data_access() -> bool:
+    """Re-grant this Windows user access to the data folder (ACL repair).
+
+    A build whose ACL hardening left files with an empty DACL (see
+    ``crypto.restrict_to_current_user``) cannot even read ``config.json`` on
+    the next start, so the repair must happen before logging, config or the
+    database touch the folder.  Runs before ``setup_logging()`` and never
+    raises: it is best-effort, the normal path is a no-op (the files already
+    belong to this user with Full Control).
+    """
+    try:
+        from time_tracker.core import crypto
+
+        app_dir = get_app_dir()
+        ok = crypto.restrict_to_current_user(app_dir, recursive=True)
+        backups_dir = get_backups_dir()
+        if backups_dir.exists() and backups_dir != app_dir:
+            ok = crypto.restrict_to_current_user(backups_dir, recursive=True) and ok
+        return ok
+    except Exception as exc:  # pragma: no cover - best effort
+        return False
+
+
+def _harden_local_data() -> None:
+    """Best-effort EFS hardening for the per-user data folders.
+
+    The database/backups are DPAPI-encrypted at rest by ``Database``; EFS adds
+    transparent NTFS encryption while the app is running.  The ACL side is
+    handled once at startup by ``_restore_local_data_access``.  Every step is
+    best-effort: a Windows edition without EFS or a policy-restricted profile
+    must not stop the app.
+    """
+    try:
+        from time_tracker.core import crypto
+
+        app_dir = get_app_dir()
+        crypto.protect_tree_with_efs(app_dir)
+        backups_dir = get_backups_dir()
+        if backups_dir.exists() and backups_dir != app_dir:
+            crypto.protect_tree_with_efs(backups_dir)
+    except Exception as exc:  # pragma: no cover - best effort
+        logging.getLogger(__name__).debug("Local data hardening skipped: %s", exc)
 
 
 def _tracker_auth_error_text(error: TrackerAuthError, lang: str) -> str:
@@ -249,6 +293,10 @@ def _authenticate_tracker_at_startup(
 
 
 def main() -> None:
+    # Repair the data folder's ACLs before logging, config or the database
+    # touch it: a build that emptied the file DACLs must heal itself on the
+    # next launch instead of dying on config.json.
+    _restore_local_data_access()
     # Logging first: everything below can then be diagnosed from the file, and
     # the banner captures the environment before any subsystem can fail.
     verbose = "--verbose" in sys.argv or "-v" in sys.argv
@@ -258,6 +306,20 @@ def main() -> None:
     log_startup_banner()
 
     if "--diagnostics" in sys.argv:
+        # The bundle contains activity logs (redacted, but still sensitive):
+        # ask before creating it unless the caller passed --yes.
+        if is_frozen() and "--yes" not in sys.argv:
+            answer = ctypes.windll.user32.MessageBoxW(
+                0,
+                "Create a diagnostics bundle?\n\n"
+                "It contains application logs and settings. Email addresses and "
+                "tokens are masked, but project names and application usage stay "
+                "visible. Share it only with Bussma support.",
+                "TimeTracker — Diagnostics",
+                0x40 | 0x04,  # MB_ICONINFORMATION | MB_YESNO
+            )
+            if answer != 6:  # IDYES
+                sys.exit(0)
         bundle = create_diagnostics_bundle()
         logging.getLogger(__name__).info("Diagnostics bundle written to %s", bundle)
         print(f"Diagnostics bundle written to: {bundle}")
@@ -273,6 +335,7 @@ def main() -> None:
     if "--dashboard" in sys.argv or "-d" in sys.argv:
         from time_tracker.reporting.visualizer import open_dashboard
         cfg = load_config()
+        _harden_local_data()
         database = Database()
         p = open_dashboard(database, cfg)
         print(f"Visual Dashboard opened: {p}")
@@ -291,6 +354,7 @@ def main() -> None:
         # editing config.json.
         set_level("DEBUG" if verbose else config.log_level)
         logging.info("Configuration loaded: %s", config)
+        _harden_local_data()
 
         try:
             db = Database()

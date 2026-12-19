@@ -217,6 +217,13 @@ def find_signtool() -> str | None:
     return str(versioned[0])
 
 
+def _powershell_path() -> str:
+    """Absolute path to Windows PowerShell, never resolved through PATH."""
+    system_root = os.environ.get("SystemRoot") or r"C:\Windows"
+    candidate = Path(system_root) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+    return str(candidate) if candidate.is_file() else "powershell.exe"
+
+
 def _powershell(
     script: str,
     payload: str | None = None,
@@ -236,7 +243,7 @@ def _powershell(
     if env_extra:
         env.update({key: str(value) for key, value in env_extra.items()})
     return subprocess.run(
-        ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
+        [_powershell_path(), "-NoProfile", "-NonInteractive", "-Command", script],
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -410,10 +417,14 @@ def trust_certificate_on_this_machine() -> tuple[bool, str]:
         return False, f"{CERTIFICATE_DIR} is incomplete; run: python scripts/signing.py bootstrap"
     script = (
         "$a = '-NoProfile -ExecutionPolicy Bypass -File \"' + $env:TT_INSTALLER + '\" -Elevated'; "
-        "try { $p = Start-Process powershell.exe -ArgumentList $a -Verb RunAs -Wait -PassThru; "
+        "try { $p = Start-Process -FilePath $env:TT_PS -ArgumentList $a -Verb RunAs -Wait -PassThru; "
         "exit $p.ExitCode } catch { exit 5 }"
     )
-    result = _powershell(script, env_extra={"TT_INSTALLER": str(CERTIFICATE_INSTALLER)}, timeout=600)
+    result = _powershell(
+        script,
+        env_extra={"TT_INSTALLER": str(CERTIFICATE_INSTALLER), "TT_PS": _powershell_path()},
+        timeout=600,
+    )
     if result.returncode == 0:
         return True, "trusted in LocalMachine\\Root and LocalMachine\\TrustedPublisher"
     if result.returncode == 5:

@@ -137,7 +137,11 @@ class TestDialogsUseHelpers(unittest.TestCase):
         self.assertNotIn('root.geometry(f"{width}x{height}', source)
 
     def test_settings_uses_scrollable_tabs(self) -> None:
-        source = DIALOGS_PATH.read_text(encoding="utf-8")
+        # Since the QUAL-01 refactor (A8) the Settings window lives in
+        # ui/settings_dialog.py; dialogs.py keeps the thin entry wrapper.
+        import time_tracker.ui.settings_dialog as settings_dialog
+
+        source = Path(settings_dialog.__file__).read_text(encoding="utf-8")
         # Settings now uses one scrollable content area instead of three
         # per-tab scrollers; the helper must still be applied to its root.
         self.assertIn("make_scrollable(root, bg=", source)

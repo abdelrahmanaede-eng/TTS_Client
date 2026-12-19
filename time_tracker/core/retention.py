@@ -11,6 +11,7 @@ All functions here are local-only and pure Python/SQLite.
 from __future__ import annotations
 
 import logging
+import sqlite3
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 from typing import Any, Sequence
@@ -157,7 +158,7 @@ def day_attendance_windows(db: Database, d: date) -> list[Interval] | None:
     day_start_ts, day_end_ts = get_day_boundaries(d)
     try:
         windows = db.get_remote_work_session_windows(day_start_ts, day_end_ts)
-    except Exception as exc:  # never let analytics fail on a snapshot query
+    except (sqlite3.Error, OSError) as exc:  # never let analytics fail on a snapshot query
         logger.warning("Could not read attendance windows for %s: %s", d, exc)
         return None
     return windows or None
@@ -354,7 +355,7 @@ def aggregate_missing_days(
     today = today or date.today()
     try:
         changed = db.get_last_data_change_by_day()
-    except Exception as exc:
+    except (sqlite3.Error, OSError) as exc:
         logger.error("Could not inspect data changes for aggregation: %s", exc)
         return {"aggregated": 0, "days": []}
 
@@ -373,7 +374,7 @@ def aggregate_missing_days(
         summaries = {
             row["date"]: row for row in db.get_daily_summaries(min(days), max(days))
         }
-    except Exception as exc:
+    except (sqlite3.Error, OSError) as exc:
         logger.error("Could not read existing summaries for aggregation: %s", exc)
         summaries = {}
 
@@ -398,7 +399,7 @@ def aggregate_missing_days(
         try:
             aggregate_day(db, config, d, recompute=row is not None)
             aggregated.append(key)
-        except Exception as exc:  # a single bad day must not stop the rest
+        except Exception as exc:  # noqa: BLE001 - a single bad day must not stop the rest (any failure keeps its raw data)
             logger.error("Could not aggregate %s: %s", d, exc)
 
     if aggregated:

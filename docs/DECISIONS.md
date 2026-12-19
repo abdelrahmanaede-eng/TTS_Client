@@ -5149,3 +5149,163 @@ Server: "شيل كل كود و كل logic وتوثيق ... سيبة بس في ا
 - **Documentation:** README, USER_GUIDE, test_checklist, DB_SCHEMA,
   REMAINING_WORK and the Arabic features report (PDF rebuilt, version 1.9.7)
   were updated; the overtime implementation plan was deleted.
+
+---
+
+## 104. My Day 2.0, Events Center with an OK/X dialog, upload-queue visibility and global hotkeys (2026-12-19)
+
+### Report
+The future-plan review (A1–A5) asked for four things the employee can feel:
+a "My Day" window instead of the bare status summary, an in-app Events
+Center with a **normal dismissible dialog** (OK / X) for important events —
+not a Windows corner toast — visibility of the upload queue, a rule-based
+daily digest, and global keyboard shortcuts.
+
+### Decision
+- **A1 — My Day (`ui/dialogs.show_status_summary_dialog_async`)**: the
+  left-click window now shows today's worked time (hero), meetings, project,
+  last-7-day bars (local estimate), a rule-based digest, tracker + ERP rows,
+  the upload queue and the Events Center. Footer actions: Pause/Resume,
+  Open Dashboard, Refresh, Retry, Close. Extra data is passed as optional
+  keyword arguments, so the old minimal `summary` dict still renders.
+- **A2 — Events Center + dialog**:
+  - `core/event_center.py` — thread-safe, bounded (200), JSON-persisted
+    (`%LOCALAPPDATA%\TimeTracker\events.json`) list of events.
+  - `TrayApp._on_notification` is the single funnel: it records **every**
+    event in the center, and for the curated important titles (connection
+    lost, sync failed, offline capture stopped, auto clock-out, session
+    closed, shift end, mobile clock-out) it queues a dialog when
+    `config.event_dialog_enabled` is on (default **true**). Dialogs show one
+    at a time (queue capped at 5) and call the next on close.
+  - `ui/dialogs.show_event_dialog_async` — normal Tk dialog with OK, title-bar
+    X, Escape and Enter; falls back to a native message box when Tk is
+    unavailable.
+  - The legacy Windows toast stays opt-in behind `enable_notifications`
+    (still off by default, owner request).
+- **A3 — Upload queue**: `Database.get_outbox_status()` returns waiting /
+  failed / conflict counts, the oldest waiting timestamp and the last error
+  code (account-scoped like every Outbox read). Shown in My Day with an
+  "Upload now" action, and as a tray-menu row while items are waiting.
+- **A4 — Daily digest (no AI)**: a "Today at a Glance" card on the dashboard
+  (`renderDigest` in `dashboard_template.py`, EN/AR keys `digest.*`) and the
+  digest section in My Day. Every number comes from the payload already
+  used by the cards; sentences are fixed templates.
+- **A5 — Global hotkeys (`system/hotkeys.py`)**: `Ctrl+Alt+P` pause/resume,
+  `Ctrl+Alt+D` dashboard, `Ctrl+Alt+S` My Day, registered with Win32
+  `RegisterHotKey` on a dedicated thread; a shortcut already taken by another
+  app is skipped and logged. Switch: `config.enable_hotkeys` (default true).
+- **Config**: two new keys, `event_dialog_enabled` and `enable_hotkeys`, both
+  default true for existing configs (absent key = on), exposed as checkboxes
+  in Settings → Automation & reminders.
+
+### Consequences
+- Tests: `tests/test_my_day_and_events.py` (23) + updated
+  `tests/test_tray_status_summary.py`; full suite 1383 passed.
+- The local DB encryption at rest (DPAPI + EFS/ACL, A7) was already present in
+  the working tree from the security-hardening pass and its 19 tests pass.
+
+---
+
+## 105. Settings window refactor, search/description/reset, narrowed exceptions (A8, 2026-12-19)
+
+### Report
+QUAL-01: `show_settings_dialog_async` was one ~800-line function inside
+`ui/dialogs.py` — every new option grew the same closure and the risk of
+touching any of them. QUAL-02: broad `except Exception` clauses were still
+wider than the errors the guarded calls can raise. The plan (A8) asked for a
+per-card builder split with a shared save path, narrower exception types, and
+three small additions: search, descriptions, reset-to-defaults.
+
+### Decision
+- **QUAL-01 — new module `time_tracker/ui/settings_dialog.py`**:
+  - `_SettingsWindow` owns the window state; `build()` calls one builder per
+    card: `_build_header`, `_build_search`, `_build_language_card`,
+    `_build_theme_card`, `_build_features_card`, `_build_data_card`,
+    `_build_update_card`, `_build_projects_card`, `_build_action_bar`.
+  - One save path (`_save`) and one reset path (`_reset_to_defaults`); the
+    language switch / retranslation / scroll restore stay as before.
+  - `dialogs.show_settings_dialog_async` is now a thin wrapper that imports
+    and calls the new module (the historical import keeps working).
+  - `dialogs.py` shrank by ~630 lines; `_short_error` moved with the window.
+- **Additions (A8)**:
+  - **Search**: a box above the cards filters them by card title, control
+    labels and hints in the current language; a "no results" line appears
+    when nothing matches. The filter is re-applied after a language switch.
+  - **Descriptions**: a hint under the Language card (`hint_language`) and the
+    existing hints are indexed by the search.
+  - **Reset to defaults**: a "Reset to defaults" button in the action bar
+    restores the form to `Config()` defaults (language, theme, interval,
+    event dialog, hotkeys, retention, backup keep, update source); Save is
+    still required, and a status line says so.
+  - New i18n keys (EN/AR): `settings_search_label`, `settings_search_hint`,
+    `settings_no_results`, `btn_reset_defaults`, `settings_reset_done`,
+    `hint_language`.
+- **QUAL-02 — narrowed exception types** (safe, type known):
+  - `core/config.py` load_config → `(OSError, ValueError)`;
+    `localization/egypt_holidays.py` → `(OSError, ValueError)`;
+    `localization/i18n.py` formatting fallback → `(KeyError, IndexError, ValueError)`;
+    `system/autostart.py` → `OSError`.
+  - `core/database.py`: atexit close → `(sqlite3.Error, OSError)`; at-rest
+    encryption → `(OSError, DataProtectionError)`; pre-migration backup →
+    `(sqlite3.Error, OSError)`; `__del__` → `(sqlite3.Error, OSError)`;
+    migration rollback → `sqlite3.Error`; outbox scope adoption → `sqlite3.Error`.
+  - `core/retention.py`: snapshot / change / summary reads → `(sqlite3.Error, OSError)`.
+  - `core/remote_capture.py`: meeting-session read → `(sqlite3.Error, OSError)`.
+  - `core/remote_eligibility.py`: `ZoneInfo` lookup → `(KeyError, ValueError)`.
+  - New code in `settings_dialog.py` and the new tray helpers use narrow
+    types only (`tk.TclError`, `sqlite3.Error`, `TrackerApiError`, …).
+  - Documented defensive `except Exception` kept only where a worker/thread
+    or a data-safety rule must never die: the project-refresh worker and the
+    dialog entry point in `settings_dialog.py`, and the per-day aggregation
+    guard in `retention.py` (a failed day must block the purge, not crash it).
+- **SEC-01**: no credential is stored in source any more (`scripts/upload_release.py`
+  reads `--token` / `GITHUB_TOKEN` / DPAPI store). Revoking the old token on
+  GitHub is a manual step outside the code.
+
+### Consequences
+- Tests: new `tests/test_settings_refactor.py` (11) covering search matching,
+  reset, save and the narrowing guard; `tests/test_settings_ui.py`,
+  `tests/test_rtl_widgets.py`, `tests/test_layout.py` updated to scan the new
+  module; full suite **1396 passed**; smoke test 18/18.
+
+## 106. Away auto clock-out raises one dialog, not two (2026-12-19)
+
+### Report
+
+> «سيبت الجهاز no active 10 دقايق جاتلي رسالتين ... سيب الرسالة اللي فيها كلمة
+> auto clockout و شيل الثانية»
+
+After ten idle minutes the employee saw **Auto Clock-out** *and* **TTS Server —
+"The TTS Server confirmed your mobile clock-out. Activity recording has
+stopped."** The second dialog must not appear for a close the Desktop itself
+performed.
+
+### Cause
+
+`_auto_clockout_worker` added the attendance to `_clockout_notifications_seen`
+only *after* `POST /api/Attendance/clock-out` returned. The Server pushes
+`SessionChanged` / `SessionClosed` — and the `/state` poll or
+`_confirm_remote_clockout` can land — while the HTTP call is still in flight.
+Those paths saw an unclaimed attendance and raised the generic "mobile
+clock-out" dialog; the worker then raised "Auto Clock-out" as well.
+
+### Decision
+
+- `_claim_auto_clockout_announcement(attendance_id)` marks the attendance in
+  `_clockout_notifications_seen` **before** flushing and calling
+  `clock_out_remote`, so every other announcement path (`_apply_attendance_clock`,
+  `_confirm_remote_clockout`, `_on_signalr_session_closed`, Hello reports) stays
+  silent for it.
+- On a failed clock-out (`TrackerApiError` or unexpected exception)
+  `_release_auto_clockout_announcement` removes the claim again, so a later
+  genuine close still explains itself.
+- The worker's own "Auto Clock-out" notification is unchanged, and the
+  re-clock-in banner (`mark_auto_closed` + `_refresh_capture_authority`) is
+  unchanged.
+
+### Tests
+
+`tests/test_away_clockout.py`: two new cases simulate a `/state` close and a
+`SessionClosed` hub event arriving mid-request and assert exactly one
+notification (the "Auto Clock-out" wording); the failure test now asserts the
+claim is released. Targeted suites: 70 + 92 passed.

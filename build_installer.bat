@@ -106,7 +106,8 @@ if not exist "assets\setup_icon.ico" (
 )
 
 echo [2/6] Closing any running TimeTracker instance (if any)...
-powershell -NoProfile -ExecutionPolicy Bypass -File "scripts\close_running_instance.ps1"
+set "PS=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+"%PS%" -NoProfile -ExecutionPolicy Bypass -File "scripts\close_running_instance.ps1"
 if errorlevel 1 (
     echo.
     echo [ERROR] Aborting build: dist\TimeTracker\TimeTracker.exe could not be unlocked.

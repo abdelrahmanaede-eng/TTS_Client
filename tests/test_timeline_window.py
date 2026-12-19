@@ -381,7 +381,7 @@ class TestDashboardConcurrency(unittest.TestCase):
 
 
 class TestDashboardReloadAuth(unittest.TestCase):
-    def test_cookie_authenticates_page_reload(self) -> None:
+    def test_path_token_authenticates_page_reload_without_a_cookie(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db = Database(Path(tmp) / "srv.db")
             db.record_input_event(_ts(WORK_DAY, 10), app_name="chrome.exe")
@@ -392,13 +392,20 @@ class TestDashboardReloadAuth(unittest.TestCase):
                 with urllib.request.urlopen(f"{base}?token={srv.token}", timeout=5) as resp:
                     self.assertIn("BUSSMA_TTS", resp.read().decode("utf-8"))
 
-                # Reload after replaceState: no query token, but the Strict
-                # cookie set by the page keeps the navigation authenticated.
+                # The page moves the token into its own path on load; a reload
+                # navigates to /s/<token>/ and is authenticated there.  A
+                # 127.0.0.1 cookie is deliberately NOT used: it would be sent
+                # to every local port.
+                with urllib.request.urlopen(f"{base}s/{srv.token}/", timeout=5) as resp:
+                    self.assertIn("BUSSMA_TTS", resp.read().decode("utf-8"))
+
+                # A cookie with a valid token must not authenticate (removed).
                 req = urllib.request.Request(
                     base, headers={"Cookie": f"tt_dash_token={srv.token}"}
                 )
-                with urllib.request.urlopen(req, timeout=5) as resp:
-                    self.assertIn("BUSSMA_TTS", resp.read().decode("utf-8"))
+                with self.assertRaises(urllib.error.HTTPError) as cookie_ctx:
+                    urllib.request.urlopen(req, timeout=5)
+                self.assertEqual(cookie_ctx.exception.code, 401)
 
                 # No token at all is still rejected.
                 with self.assertRaises(urllib.error.HTTPError) as ctx:
@@ -612,19 +619,24 @@ class TestSegmentDrivenKpis(unittest.TestCase):
         self.assertNotIn("b.width_pct > 3.5 ? label", template)
 
     def test_period_comparison_uses_calendar_weeks_and_months(self) -> None:
-        """Owner rule (2026-12-15): week = Sunday → Saturday, month = day 1 →
-        last day — not trailing 7 / 30-day windows."""
+        """Owner rule: week = Sunday → selected day, month = day 1 → selected
+        day, compared with the whole previous calendar week/month — never
+        trailing 7 / 30-day windows. On a Sunday the current week is that day
+        only; on the 3rd of a month it is day 1→3 against the whole month before."""
         template = self._html()
         self.assertIn("function comparisonPeriod", template)
         self.assertIn("function calendarPeriodRange", template)
         self.assertIn("function periodTotalsFromDays", template)
         self.assertIn("const period = comparisonPeriod(ACTIVE_PERIOD);", template)
-        # Week starts on Sunday (getDay() === 0) and ends on Saturday.
+        # Week starts on Sunday (getDay() === 0) and the current side stops at
+        # the selected day; the previous side is the full Sunday→Saturday week.
         self.assertIn("-anchorDate.getDay()", template)
-        self.assertIn("addDaysLocal(curStart, 6)", template)
-        # Month ends on the last day of the same month (day 0 of the next one).
-        self.assertIn("new Date(anchorDate.getFullYear(), anchorDate.getMonth() + 1, 0)", template)
+        self.assertIn("const curEnd = anchorDate;", template)
+        self.assertIn("addDaysLocal(prevStart, 6)", template)
+        # Month starts on day 1; the previous month ends on its last day
+        # (day 0 of the following month).
         self.assertIn("new Date(anchorDate.getFullYear(), anchorDate.getMonth() - 1, 1)", template)
+        self.assertIn("new Date(anchorDate.getFullYear(), anchorDate.getMonth(), 0)", template)
         # The Server comparison still backs the year view (payload is ~90 days).
         self.assertIn("if (kind !== 'week' && kind !== 'month') return serverData[kind] || null;", template)
         # Period comparison uses dayNetSplit so meetings & overtime are split identically to the KPI cards and trend.

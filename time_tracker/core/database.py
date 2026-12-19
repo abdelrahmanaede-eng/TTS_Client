@@ -1,16 +1,23 @@
 """SQLite Database manager for TimeTracker.
 
 Handles input event logs, meeting/break sessions, persistent settings,
-and safe atomic backups to %USERPROFILE%\\Documents\\TimeTracker\\Backups.
+and safe atomic backups to %LOCALAPPDATA%\\TimeTracker\\Backups.
+
+The database file and every backup are encrypted at rest with Windows DPAPI
+(see :mod:`time_tracker.core.crypto`): the file is decrypted while the app is
+running and re-encrypted on close, so a copied database, a backup or another
+Windows account cannot read the stored activity data.
 Thread-safe with a single write lock and automatic retry with backoff.
 """
 
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
 import sqlite3
+import sys
 import tempfile
 import threading
 import time
@@ -22,6 +29,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, TypeVar
 
+from time_tracker.core import crypto
 from time_tracker.core.config import get_app_dir, resolve_writable_dir
 
 logger = logging.getLogger(__name__)
@@ -243,20 +251,32 @@ def get_backups_dir() -> Path:
 
     Priority:
     0. ``TIMETRACKER_BACKUPS_DIR`` (explicit override: a locked-down PC, a
-       portable install, or a test run that must not touch the user's Documents)
-    1. %USERPROFILE%\\Documents\\TimeTracker\\Backups  (default, standard user path)
-    2. %LOCALAPPDATA%\\TimeTracker\\Backups            (AppData — always writable)
+       portable install, or a test run that must not touch the user's profile).
+       Ignored in the frozen (installed) build: backups contain the employee's
+       activity data and an environment variable must not be able to move them
+       into a synced or shared folder.
+    1. %LOCALAPPDATA%\\TimeTracker\\Backups            (private per-user folder)
+    2. %USERPROFILE%\\Documents\\TimeTracker\\Backups  (legacy location)
     3. %TEMP%\\TimeTracker\\Backups                    (last resort temp folder)
+
+    ``%LOCALAPPDATA%`` comes first because ``Documents`` may be redirected to
+    OneDrive: a backup there would leave the PC through cloud sync.
     """
     override = os.environ.get("TIMETRACKER_BACKUPS_DIR", "").strip()
     if override:
-        try:
-            return Path(override).expanduser()
-        except (OSError, ValueError):
-            logger.warning("Ignoring an unusable TIMETRACKER_BACKUPS_DIR: %r", override)
+        if getattr(sys, "frozen", False):
+            logger.warning(
+                "Ignoring TIMETRACKER_BACKUPS_DIR in the installed build; "
+                "backups stay in %LOCALAPPDATA%\\TimeTracker\\Backups."
+            )
+        else:
+            try:
+                return Path(override).expanduser()
+            except (OSError, ValueError):
+                logger.warning("Ignoring an unusable TIMETRACKER_BACKUPS_DIR: %r", override)
     candidates = [
-        Path.home() / "Documents" / "TimeTracker" / "Backups",
         get_app_dir() / "Backups",
+        Path.home() / "Documents" / "TimeTracker" / "Backups",
         Path(tempfile.gettempdir()) / "TimeTracker" / "Backups",
     ]
     fallback = Path(tempfile.gettempdir()) / "TimeTracker" / "Backups"
@@ -272,6 +292,18 @@ _CLOSED_PROJECT_STATUSES: frozenset[str] = frozenset({"ProjectArchived", "Projec
 #: directory it is about to delete (tests use throw-away directories, and
 #: Windows refuses to delete a file that a cached connection still holds).
 _live_databases: "weakref.WeakSet[Database]" = weakref.WeakSet()
+
+
+def _close_and_encrypt_live_databases() -> None:  # pragma: no cover - atexit
+    """Close every open database on interpreter exit so it is encrypted at rest."""
+    for db in list(_live_databases):
+        try:
+            db.close()
+        except (sqlite3.Error, OSError):
+            pass
+
+
+atexit.register(_close_and_encrypt_live_databases)
 
 
 def close_databases_under(directory: str | os.PathLike[str]) -> int:
@@ -324,9 +356,46 @@ class Database:
         self._outbox_tenant = ""
         self._outbox_user_id = ""
         _live_databases.add(self)
+        # The file on disk may be DPAPI-encrypted from a previous run: unlock
+        # it before reading the schema or taking a pre-migration copy.
+        self._unlock_data_file()
         # Item 3: never migrate an existing database without a copy of it.
         self._backup_before_migration()
         self._init_db()
+
+    def _unlock_data_file(self) -> None:
+        """Decrypt the database file if it is encrypted at rest."""
+        try:
+            crypto.decrypt_file_in_place(self.db_path)
+        except crypto.DataProtectionError as exc:
+            logger.error("Database file %s cannot be decrypted: %s", self.db_path, exc)
+            raise
+        except OSError as exc:
+            logger.warning("Could not unlock database file %s: %s", self.db_path, exc)
+
+    def _lock_data_file(self) -> bool:
+        """Encrypt the database file at rest after a clean close.
+
+        The WAL is checkpointed first; if any un-checkpointed WAL bytes remain
+        the main file is left untouched so no committed data can be lost.
+        """
+        path = Path(self.db_path)
+        if os.name != "nt" or not path.is_file():
+            return False
+        wal = Path(self.db_path + "-wal")
+        try:
+            if wal.exists() and wal.stat().st_size > 0:
+                logger.warning(
+                    "Skipping at-rest encryption of %s: un-checkpointed WAL remains.", path
+                )
+                return False
+        except OSError:
+            return False
+        try:
+            return crypto.encrypt_file_in_place(path)
+        except (OSError, crypto.DataProtectionError) as exc:  # pragma: no cover - best effort
+            logger.debug("Could not encrypt database at rest: %s", exc)
+            return False
 
     def _existing_schema_version(self) -> int:
         """Return the schema version on disk (-1 when there is no database yet)."""
@@ -360,9 +429,13 @@ class Database:
         target: Path | None = None
         try:
             target_dir = get_backups_dir()
-            stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+            stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
             target = target_dir / f"pre_migration_v{old_version}_to_v{SCHEMA_VERSION}_{stamp}.db"
             target_dir.mkdir(parents=True, exist_ok=True)
+            try:
+                target.unlink(missing_ok=True)
+            except OSError:
+                pass
             source = sqlite3.connect(self.db_path, timeout=10.0)
             try:
                 dest = sqlite3.connect(str(target))
@@ -372,13 +445,16 @@ class Database:
                     dest.close()
             finally:
                 source.close()
-        except Exception as exc:
+        except (sqlite3.Error, OSError) as exc:
             raise RuntimeError(
                 f"Could not back up the database before the v{old_version} -> "
                 f"v{SCHEMA_VERSION} migration ({exc}). The migration was aborted "
                 "and no data was changed."
             ) from exc
 
+        # The pre-migration copy is as sensitive as the live database: encrypt
+        # it at rest like every other backup.
+        crypto.encrypt_file_in_place(target)
         logger.info("Pre-migration backup written to %s", target)
         Database.prune_pre_migration_backups(target_dir)
         return target
@@ -416,6 +492,7 @@ class Database:
         return conn
 
     def _open_connection(self) -> sqlite3.Connection:
+        self._unlock_data_file()
         conn = sqlite3.connect(
             self.db_path,
             timeout=10.0,
@@ -450,16 +527,27 @@ class Database:
             logger.debug("Rollback failed on a closed connection", exc_info=True)
 
     def close(self) -> None:
-        """Close the cached connection; the next operation reopens it."""
+        """Close the cached connection and encrypt the file at rest.
+
+        The next operation transparently decrypts it again, so callers see no
+        difference other than the file being unreadable on disk while idle.
+        """
         with self._lock:
+            conn = self._conn
+            if conn is not None:
+                try:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                except sqlite3.Error:
+                    logger.debug("WAL checkpoint before close failed", exc_info=True)
             self._discard_connection()
+            self._lock_data_file()
 
     def __del__(self) -> None:  # pragma: no cover - exercised by the GC
         try:
             conn, self._conn = getattr(self, "_conn", None), None
             if conn is not None:
                 conn.close()
-        except Exception:
+        except (sqlite3.Error, OSError):
             pass
 
     def _execute_with_retry(self, func: Callable[[sqlite3.Connection], T]) -> T:
@@ -725,7 +813,7 @@ class Database:
                     "UPDATE schema_version SET version = MAX(version, ?)", (SCHEMA_VERSION,)
                 )
                 conn.execute("COMMIT")
-            except Exception:
+            except sqlite3.Error:
                 try:
                     conn.execute("ROLLBACK")
                 except sqlite3.Error:
@@ -1158,6 +1246,40 @@ class Database:
                     )
                 )
             return rows
+
+        return self._execute_with_retry(op)
+
+    def get_context_counts_by_day(
+        self, start_day: str, end_day: str
+    ) -> dict[str, dict[str, dict[str, int]]]:
+        """Return ``{day: {app: {context: sample_count}}}`` for local events.
+
+        Display-only helper for the dashboard's tab labels: it lets the page
+        name the browser tabs captured locally on days whose Server payload
+        predates ``activityContextEnabled`` (or simply omitted the context).
+        """
+        def op(conn: sqlite3.Connection) -> dict[str, dict[str, dict[str, int]]]:
+            cursor = conn.cursor()
+            cursor.execute(
+                """
+                SELECT day, COALESCE(app_name, 'Unknown') AS app,
+                       context, COUNT(*) AS n
+                FROM input_events
+                WHERE day >= ? AND day <= ?
+                  AND context IS NOT NULL AND TRIM(context) != ''
+                GROUP BY day, COALESCE(app_name, 'Unknown'), context
+                """,
+                (str(start_day), str(end_day)),
+            )
+            result: dict[str, dict[str, dict[str, int]]] = {}
+            for row in cursor.fetchall():
+                day = str(row["day"] or "")
+                app = str(row["app"] or "").strip()
+                context = str(row["context"] or "").strip()
+                if not day or not app or not context:
+                    continue
+                result.setdefault(day, {}).setdefault(app, {})[context] = int(row["n"] or 0)
+            return result
 
         return self._execute_with_retry(op)
 
@@ -1737,6 +1859,72 @@ class Database:
 
         return self._execute_with_retry(op)
 
+    def get_outbox_status(self) -> dict[str, Any]:
+        """Summarise the Remote Work upload queue for the UI (A3).
+
+        Returns ``waiting`` (pending + uploading + failed across the three
+        Outbox tables), ``failed`` (the failed subset), ``conflict`` (Segment
+        rows kept for support), ``oldest_created_utc`` (the oldest item still
+        waiting) and ``last_error_code`` (the most recent failure code).
+        Scoped to the signed-in account like every other Outbox read.
+        """
+        def op(conn: sqlite3.Connection) -> dict[str, Any]:
+            waiting = 0
+            failed = 0
+            oldest: str | None = None
+            last_code: str | None = None
+            last_error_at: str | None = None
+            for table in (
+                "remote_segment_outbox",
+                "remote_event_outbox",
+                "remote_client_session_outbox",
+            ):
+                scope_sql, scope_params = self._outbox_scope_clause()
+                row = conn.execute(
+                    f"""
+                    SELECT
+                        COALESCE(SUM(CASE WHEN state IN ('pending', 'uploading', 'failed') THEN 1 ELSE 0 END), 0) AS waiting,
+                        COALESCE(SUM(CASE WHEN state = 'failed' THEN 1 ELSE 0 END), 0) AS failed,
+                        MIN(CASE WHEN state IN ('pending', 'uploading', 'failed') THEN created_at_utc END) AS oldest
+                    FROM {table}
+                    WHERE 1=1{scope_sql}
+                    """,
+                    scope_params,
+                ).fetchone()
+                waiting += int(row["waiting"] or 0)
+                failed += int(row["failed"] or 0)
+                row_oldest = row["oldest"]
+                if row_oldest and (oldest is None or str(row_oldest) < oldest):
+                    oldest = str(row_oldest)
+                err = conn.execute(
+                    f"""
+                    SELECT last_error_code, updated_at_utc FROM {table}
+                    WHERE state = 'failed' AND last_error_code IS NOT NULL{scope_sql}
+                    ORDER BY updated_at_utc DESC LIMIT 1
+                    """,
+                    scope_params,
+                ).fetchone()
+                if err is not None:
+                    code = str(err["last_error_code"] or "").strip()
+                    when = str(err["updated_at_utc"] or "")
+                    if code and (last_error_at is None or when > last_error_at):
+                        last_error_at = when
+                        last_code = code
+            scope_sql, scope_params = self._outbox_scope_clause()
+            conflict_row = conn.execute(
+                f"SELECT COUNT(*) AS c FROM remote_segment_outbox WHERE state = 'conflict'{scope_sql}",
+                scope_params,
+            ).fetchone()
+            return {
+                "waiting": waiting,
+                "failed": failed,
+                "conflict": int(conflict_row["c"] or 0),
+                "oldest_created_utc": oldest,
+                "last_error_code": last_code,
+            }
+
+        return self._execute_with_retry(op)
+
     def update_remote_event_outbox_state(
         self,
         *,
@@ -2166,7 +2354,7 @@ class Database:
             return
         try:
             self._adopt_unscoped_outbox_rows()
-        except Exception as exc:  # pragma: no cover - defensive
+        except sqlite3.Error as exc:  # pragma: no cover - defensive
             logger.warning("Could not adopt unscoped Remote Work Outbox rows: %s", exc)
 
     def _adopt_unscoped_outbox_rows(self) -> None:
@@ -3339,6 +3527,14 @@ class Database:
             source_conn = self._get_connection()
             # The connection is cached (PERF-02): never close it here, the next
             # operation would find a dead handle.
+            # A same-day backup may already exist and be DPAPI-encrypted:
+            # SQLite cannot open that as a destination, so start fresh.
+            try:
+                target_path.unlink(missing_ok=True)
+                Path(str(target_path) + "-wal").unlink(missing_ok=True)
+                Path(str(target_path) + "-shm").unlink(missing_ok=True)
+            except OSError:
+                pass
             dest_conn = sqlite3.connect(str(target_path))
             try:
                 source_conn.backup(dest_conn)
@@ -3346,6 +3542,9 @@ class Database:
                 dest_conn.close()
 
         logger.info("Database backup created successfully at %s", target_path)
+        # Backups carry the same activity data as the live database: encrypt
+        # them at rest (DPAPI) so a copied backup file is unreadable.
+        crypto.encrypt_file_in_place(target_path)
         if keep is not None:
             removed = self.prune_backups(target_dir, keep)
             if removed:

@@ -211,7 +211,12 @@ class TestMigrationBackup(unittest.TestCase):
             )
             files = list(backups.glob("pre_migration_v3_to_v*_*.db"))
             self.assertEqual(len(files), 1)
-            # The copy still holds the original data and can be opened.
+            # The copy still holds the original data, encrypted at rest, and
+            # decrypts back to a readable database.
+            from time_tracker.core import crypto
+
+            self.assertTrue(crypto.is_encrypted_file(files[0]))
+            crypto.decrypt_file_in_place(files[0])
             conn = sqlite3.connect(files[0])
             try:
                 self.assertEqual(conn.execute("SELECT COUNT(*) FROM input_events").fetchone()[0], 1)

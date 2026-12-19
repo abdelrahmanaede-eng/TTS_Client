@@ -17,7 +17,7 @@ $isAdmin = (New-Object Security.Principal.WindowsPrincipal $identity).IsInRole(
 if (-not $isAdmin -and -not $Elevated) {
     $arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $PSCommandPath + '" -Elevated'
     try {
-        $process = Start-Process -FilePath 'powershell.exe' -ArgumentList $arguments -Verb RunAs -Wait -PassThru
+        $process = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\WindowsPowerShell\v1.0\powershell.exe') -ArgumentList $arguments -Verb RunAs -Wait -PassThru
     } catch {
         Write-Host 'Permission was not granted - removing it for the current user only.'
     }

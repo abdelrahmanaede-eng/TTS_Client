@@ -199,13 +199,13 @@ class TestOnlineUpdateSource(unittest.TestCase):
             data = b"installer download test content"
             expected_hash = hashlib_hash = updater.hashlib.sha256(data).hexdigest()
 
-            # Mock urllib.request.urlopen
+            # Mock the updater's redirect-safe opener
             mock_resp = mock.MagicMock()
             mock_resp.headers = {"Content-Length": str(len(data))}
             mock_resp.read.side_effect = [data, b""]
             mock_resp.__enter__.return_value = mock_resp
 
-            with mock.patch("urllib.request.urlopen", return_value=mock_resp):
+            with mock.patch.object(updater, "urlopen", return_value=mock_resp):
                 # Valid hash
                 self.assertTrue(updater.download_installer("https://example.com/app.exe", dest, expected_hash))
                 self.assertTrue(dest.exists())
@@ -225,7 +225,7 @@ class TestOnlineUpdateSource(unittest.TestCase):
         mock_resp.read.return_value = manifest_data
         mock_resp.__enter__.return_value = mock_resp
 
-        with mock.patch("urllib.request.urlopen", return_value=mock_resp) as mock_urlopen:
+        with mock.patch.object(updater, "urlopen", return_value=mock_resp) as mock_urlopen:
             result = updater.read_manifest(raw_url)
             self.assertIsNotNone(result)
             self.assertEqual(result["version"], "1.5.0")
@@ -246,7 +246,7 @@ class TestOnlineUpdateSource(unittest.TestCase):
         mock_resp_fallback.read.return_value = manifest_data
         mock_resp_fallback.__enter__.return_value = mock_resp_fallback
 
-        with mock.patch("urllib.request.urlopen", side_effect=[urllib.error.HTTPError(raw_url, 403, "Rate limit", {}, None), mock_resp_fallback]) as mock_urlopen:
+        with mock.patch.object(updater, "urlopen", side_effect=[urllib.error.HTTPError(raw_url, 403, "Rate limit", {}, None), mock_resp_fallback]) as mock_urlopen:
             result = updater.read_manifest(raw_url)
             self.assertIsNotNone(result)
             self.assertEqual(result["version"], "1.5.0")
@@ -342,32 +342,42 @@ class TestAutoRelaunchAndSilentUpdate(unittest.TestCase):
             self.assertIn(str(cleanup_path), cmd)
 
     def test_post_update_prompt_strips_duplicate_bom(self) -> None:
+        """The bundled script is executed in place with exactly one UTF-8 BOM.
+
+        PowerShell 5.1 reads a BOM-less .ps1 as ANSI (mangling the Arabic
+        prompt), so the shipped file carries one BOM and is never copied to
+        %TEMP% -- running the installed copy closes the tampering window.
+        """
         with tempfile.TemporaryDirectory() as tmp_dir:
             root = Path(tmp_dir)
             scripts_dir = root / "scripts"
             scripts_dir.mkdir()
-            (scripts_dir / "post_update_prompt.ps1").write_bytes(b"\xef\xbb\xbfparam([int]$InstallerProcessId)")
-            written_ps1: list[Path] = []
+            (scripts_dir / "post_update_prompt.ps1").write_bytes(
+                b"\xef\xbb\xbfparam([int]$InstallerProcessId)"
+            )
+            launched: list[Path] = []
 
             def fake_popen(cmd, **_kwargs):
                 file_idx = cmd.index("-File") + 1
-                written_ps1.append(Path(cmd[file_idx]))
+                launched.append(Path(cmd[file_idx]))
                 return mock.Mock(pid=1)
 
-            try:
-                with (
-                    mock.patch.object(updater, "get_app_root", return_value=root),
-                    mock.patch.object(updater.subprocess, "Popen", side_effect=fake_popen),
-                ):
-                    ok = updater._launch_post_update_prompt(999, root / "TimeTracker.exe", "en", auto_relaunch=True)
-                self.assertTrue(ok)
-                self.assertEqual(len(written_ps1), 1)
-                content = written_ps1[0].read_bytes()
-                self.assertTrue(content.startswith(b"\xef\xbb\xbfparam("))
-                self.assertFalse(content.startswith(b"\xef\xbb\xbf\xef\xbb\xbf"))
-            finally:
-                for p in written_ps1:
-                    p.unlink(missing_ok=True)
+            with (
+                mock.patch.object(updater, "get_app_root", return_value=root),
+                mock.patch.object(updater.subprocess, "Popen", side_effect=fake_popen),
+            ):
+                ok = updater._launch_post_update_prompt(999, root / "TimeTracker.exe", "en", auto_relaunch=True)
+            self.assertTrue(ok)
+            self.assertEqual(launched, [scripts_dir / "post_update_prompt.ps1"])
+            content = launched[0].read_bytes()
+            self.assertTrue(content.startswith(b"\xef\xbb\xbfparam("))
+            self.assertFalse(content.startswith(b"\xef\xbb\xbf\xef\xbb\xbf"))
+
+    def test_bundled_post_update_script_has_one_bom(self) -> None:
+        script = Path(updater.__file__).resolve().parent.parent.parent / "scripts" / "post_update_prompt.ps1"
+        data = script.read_bytes()
+        self.assertTrue(data.startswith(b"\xef\xbb\xbf"))
+        self.assertFalse(data.startswith(b"\xef\xbb\xbf\xef\xbb\xbf"))
 
     def test_tray_auto_update_runs_silently_even_in_autostart(self) -> None:
         from time_tracker.core.config import Config
